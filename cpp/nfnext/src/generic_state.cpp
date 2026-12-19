@@ -53,6 +53,8 @@ GenericGraphState::GenericGraphState(const ModelIR& model, const GenericGraphSta
         }
     }
     model_ = &model;
+    dirty_tracking_ = false;
+    dirty_slots_.clear();
 }
 
 ParticleId GenericGraphState::create(TypeId type, CompartmentId comp) {
@@ -60,11 +62,13 @@ ParticleId GenericGraphState::create(TypeId type, CompartmentId comp) {
     std::uint32_t slot;
     if (!free_.empty()) {
         slot = free_.back(); free_.pop_back(); alive_[slot] = 1; types_[slot] = type;
+        bound_site_counts_[slot] = 0;
         if (slot >= compartments_.size()) compartments_.resize(slot + 1, 0);
         compartments_[slot] = comp;
     } else {
         slot = static_cast<std::uint32_t>(types_.size());
         types_.push_back(type); generations_.push_back(1); alive_.push_back(1);
+        bound_site_counts_.push_back(0);
         compartments_.push_back(comp);
         type_slot_pos_.push_back(0);
         site_states_.resize((static_cast<std::size_t>(slot) + 1) * stride_, 0);
@@ -81,11 +85,8 @@ ParticleId GenericGraphState::create(TypeId type, CompartmentId comp) {
     }
     (void)sites;
     ++live_count_;
+    markSlotDirty(slot);
     return id;
-}
-
-bool GenericGraphState::alive(ParticleId id) const noexcept {
-    return id.index < alive_.size() && alive_[id.index] != 0 && generations_[id.index] == id.generation;
 }
 
 void GenericGraphState::require(ParticleId id) const {
@@ -105,8 +106,12 @@ std::size_t GenericGraphState::offset(ParticleId id, std::uint16_t site) const {
 void GenericGraphState::destroy(ParticleId id) {
     require(id);
     const TypeId oldType = types_[id.index];
-    const auto count = typeSiteCount(oldType);
-    for (std::uint16_t s = 0; s < count; ++s) if (bound(id, s)) unbind(id, s);
+    if (bound_site_counts_[id.index] != 0) {
+        const auto count = typeSiteCount(oldType);
+        for (std::uint16_t s = 0; s < count; ++s) {
+            if (boundAtSlot(id.index, s)) unbind(id, s);
+        }
+    }
     auto& typeSlots = slots_by_type_[oldType];
     const std::uint32_t pos = type_slot_pos_[id.index];
     const std::uint32_t backSlot = typeSlots.back();
@@ -115,6 +120,7 @@ void GenericGraphState::destroy(ParticleId id) {
     typeSlots.pop_back();
     if (id.index < compartments_.size()) compartments_[id.index] = 0;
     alive_[id.index] = 0; ++generations_[id.index]; free_.push_back(id.index); --live_count_;
+    markSlotDirty(id.index);
 }
 
 TypeId GenericGraphState::type(ParticleId id) const { require(id); return types_[id.index]; }
@@ -126,9 +132,13 @@ void GenericGraphState::setCompartment(ParticleId id, CompartmentId comp) {
     require(id);
     if (id.index >= compartments_.size()) compartments_.resize(id.index + 1, 0);
     compartments_[id.index] = comp;
+    markSlotDirty(id.index);
 }
 std::int32_t GenericGraphState::siteState(ParticleId id, std::uint16_t site) const { return site_states_[offset(id, site)]; }
-void GenericGraphState::setSiteState(ParticleId id, std::uint16_t site, std::int32_t state) { site_states_[offset(id, site)] = state; }
+void GenericGraphState::setSiteState(ParticleId id, std::uint16_t site, std::int32_t state) {
+    site_states_[offset(id, site)] = state;
+    markSlotDirty(id.index);
+}
 bool GenericGraphState::bound(ParticleId id, std::uint16_t site) const { return bond_particles_[offset(id, site)].valid(); }
 
 SiteBond GenericGraphState::bond(ParticleId id, std::uint16_t site) const {
@@ -141,7 +151,11 @@ void GenericGraphState::bind(ParticleId a, std::uint16_t sa, ParticleId b, std::
     if (bond_particles_[oa].valid() || bond_particles_[ob].valid()) throw std::invalid_argument("site already bound");
     bond_particles_[oa] = b; bond_sites_[oa] = sb;
     bond_particles_[ob] = a; bond_sites_[ob] = sa;
+    ++bound_site_counts_[a.index];
+    ++bound_site_counts_[b.index];
     ++topology_version_;
+    markSlotDirty(a.index);
+    markSlotDirty(b.index);
 }
 
 void GenericGraphState::unbind(ParticleId a, std::uint16_t sa) {
@@ -149,9 +163,15 @@ void GenericGraphState::unbind(ParticleId a, std::uint16_t sa) {
     if (!bond_particles_[oa].valid()) return;
     const ParticleId b = bond_particles_[oa]; const std::uint16_t sb = bond_sites_[oa];
     bond_particles_[oa] = {}; bond_sites_[oa] = 0;
+    if (bound_site_counts_[a.index] > 0) --bound_site_counts_[a.index];
+    markSlotDirty(a.index);
     if (alive(b) && sb < typeSiteCount(types_[b.index])) {
         const auto ob = static_cast<std::size_t>(b.index) * stride_ + sb;
-        if (bond_particles_[ob] == a) { bond_particles_[ob] = {}; bond_sites_[ob] = 0; }
+        if (bond_particles_[ob] == a) {
+            bond_particles_[ob] = {}; bond_sites_[ob] = 0;
+            if (bound_site_counts_[b.index] > 0) --bound_site_counts_[b.index];
+            markSlotDirty(b.index);
+        }
     }
     ++topology_version_;
 }
@@ -168,27 +188,6 @@ const std::vector<std::uint32_t>& GenericGraphState::liveSlotsOfType(TypeId type
     static const std::vector<std::uint32_t> empty;
     if (type >= slots_by_type_.size()) return empty;
     return slots_by_type_[type];
-}
-
-bool GenericGraphState::anySiteBound(ParticleId id) const noexcept {
-    if (!alive(id)) return false;
-    const auto count = type_site_counts_[types_[id.index]];
-    const auto base = static_cast<std::size_t>(id.index) * stride_;
-    for (std::uint16_t site = 0; site < count; ++site) {
-        if (bond_particles_[base + site].valid()) return true;
-    }
-    return false;
-}
-
-std::uint16_t GenericGraphState::boundSiteCount(ParticleId id) const noexcept {
-    if (!alive(id)) return 0;
-    const auto count = type_site_counts_[types_[id.index]];
-    const auto base = static_cast<std::size_t>(id.index) * stride_;
-    std::uint16_t bound_count = 0;
-    for (std::uint16_t site = 0; site < count; ++site) {
-        if (bond_particles_[base + site].valid()) ++bound_count;
-    }
-    return bound_count;
 }
 
 std::uint32_t GenericGraphState::nextBfsEpoch() const {

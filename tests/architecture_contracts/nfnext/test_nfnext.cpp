@@ -5,7 +5,9 @@
 #include "nfnext/cache.hpp"
 #include "nfnext/compiler.hpp"
 #include "nfnext/compiled_model.hpp"
+#include "nfnext/generic_matcher.hpp"
 #include "nfnext/generic_state.hpp"
+#include "nfnext/incremental_index.hpp"
 #include "nfnext/counter_rng.hpp"
 #include "nfnext/fenwick.hpp"
 #include "nfnext/lattice.hpp"
@@ -294,6 +296,266 @@ int main() {
             threw = true;
         }
         assert(threw);
+    }
+    {
+        // GenericGraphState fast slot accessors and bound_site_counts_ consistency
+        // across bind, unbind, destroy-while-bound, and slot reuse.
+        ModelIR m;
+        m.molecule_types.push_back(MoleculeTypeIR{
+            0, "A", {SiteSpec{"x", {"u", "p"}}, SiteSpec{"y", {}}}});
+        m.molecule_types.push_back(MoleculeTypeIR{
+            1, "B", {SiteSpec{"b", {}}}});
+        GenericGraphState st(m);
+        const auto a = st.create(0, 0);
+        const auto b = st.create(1, 0);
+        assert(!st.anySiteBound(a) && st.boundSiteCount(a) == 0);
+        assert(!st.anySiteBoundAtSlot(a.index) && st.boundSiteCountAtSlot(a.index) == 0);
+        assert(st.complexIdAtSlot(a.index) == a.index);
+        st.setSiteState(a, 0, 1);
+        assert(st.siteStateAtSlot(a.index, 0) == 1);
+        assert(st.siteStateAtOffset(st.slotBase(a.index) + 0) == 1);
+
+        st.bind(a, 1, b, 0);
+        assert(st.anySiteBound(a) && st.boundSiteCount(a) == 1);
+        assert(st.anySiteBoundAtSlot(b.index) && st.boundSiteCountAtSlot(b.index) == 1);
+        assert(st.boundAtSlot(a.index, 1) && !st.boundAtSlot(a.index, 0));
+        assert(st.bondAtSlot(a.index, 1).particle == b && st.bondAtSlot(a.index, 1).site == 0);
+        assert(st.complexIdAtSlot(a.index) == st.complexIdAtSlot(b.index));
+
+        // Destroying b while bound must cleanly decrement a's bound site count.
+        st.destroy(b);
+        assert(!st.anySiteBound(a) && st.boundSiteCount(a) == 0);
+        assert(!st.anySiteBoundAtSlot(a.index));
+        assert(st.complexIdAtSlot(a.index) == a.index);
+
+        // Slot reuse must reset bound_site_counts_ to 0.
+        const auto b2 = st.create(1, 0);
+        assert(b2.index == b.index && b2.generation != b.generation);
+        assert(!st.anySiteBoundAtSlot(b2.index) && st.boundSiteCountAtSlot(b2.index) == 0);
+        st.bind(a, 1, b2, 0);
+        assert(st.boundSiteCountAtSlot(a.index) == 1 && st.boundSiteCountAtSlot(b2.index) == 1);
+        st.unbind(a, 1);
+        assert(st.boundSiteCountAtSlot(a.index) == 0 && st.boundSiteCountAtSlot(b2.index) == 0);
+    }
+    {
+        // GenericMatcher flat_site_maps and countIndependentInto consistency on duplicate-site molecules.
+        ModelIR m;
+        m.molecule_types.push_back(MoleculeTypeIR{
+            0, "L", {SiteSpec{"l", {}}, SiteSpec{"l", {}}}});
+        m.molecule_types.push_back(MoleculeTypeIR{
+            1, "R", {SiteSpec{"r", {}}}});
+        GenericGraphState st(m);
+        const auto l0 = st.create(0, 0);
+        const auto l1 = st.create(0, 0);
+        const auto r0 = st.create(1, 0);
+        st.bind(l1, 0, r0, 0); // l1 has one bound site, one free site
+
+        // Pattern: L(l,l) + R(r) with both l sites mentioned (triggers flat_site_maps).
+        PatternIR pat;
+        PatternIR::Node nL;
+        nL.molecule_type = 0;
+        nL.constraints.push_back({PatternIR::SiteConstraintKind::Free, 0, 0, {}});
+        nL.constraints.push_back({PatternIR::SiteConstraintKind::Free, 1, 0, {}});
+        PatternIR::Node nR;
+        nR.molecule_type = 1;
+        nR.constraints.push_back({PatternIR::SiteConstraintKind::Free, 0, 0, {}});
+        pat.nodes.push_back(nL);
+        pat.nodes.push_back(nR);
+
+        GenericMatcher matcher(m);
+        IndependentMatchCount out;
+        // Reusable-buffer call when R(r) has 0 free candidates.
+        assert(matcher.countIndependentInto(pat, st, nullptr, out));
+        assert(out.count == 0);
+
+        const auto r1 = st.create(1, 0);
+        assert(matcher.countIndependentInto(pat, st, nullptr, out));
+        // l0 matches in 2 site permutations ([0,1] and [1,0]); r1 matches 1 way => 2 matches.
+        assert(out.count == 2);
+        assert(out.pools[0].particles.size() == 2);
+        assert(out.pools[0].hasFlatSiteMaps() && out.pools[0].site_map_stride == 2);
+        assert(out.pools[0].flat_site_maps.size() == 4);
+        assert(out.pools[0].particles[0] == l0 && out.pools[0].particles[1] == l0);
+        assert(out.pools[1].particles.size() == 1 && out.pools[1].particles[0] == r1);
+        // Verify the two flat site maps are distinct permutations of {0, 1}.
+        const std::uint16_t a0 = out.pools[0].flat_site_maps[0];
+        const std::uint16_t a1 = out.pools[0].flat_site_maps[1];
+        const std::uint16_t b0 = out.pools[0].flat_site_maps[2];
+        const std::uint16_t b1 = out.pools[0].flat_site_maps[3];
+        assert(a0 != a1 && b0 != b1 && a0 != b0);
+    }
+    {
+        // Randomized equivalence fuzz test: IncrementalRuleIndex vs brute-force GenericMatcher
+        // across creates, destroys, slot reuse with type change, state flips, binds, unbinds,
+        // compartment moves, duplicate sites, and homodimer/heterodimer simple bonds.
+        ModelIR m;
+        m.compartments.push_back(CompartmentIR{0, "EC", 3, 1.0, std::nullopt});
+        m.compartments.push_back(CompartmentIR{1, "PM", 2, 1.0, 0});
+        m.molecule_types.push_back(MoleculeTypeIR{
+            0, "A", {SiteSpec{"s", {"u", "p"}}, SiteSpec{"b", {}}}});
+        m.molecule_types.push_back(MoleculeTypeIR{
+            1, "L", {SiteSpec{"l", {}}, SiteSpec{"l", {}}, SiteSpec{"l", {}}}});
+        m.molecule_types.push_back(MoleculeTypeIR{
+            2, "R", {SiteSpec{"r", {}}, SiteSpec{"r", {}}}});
+
+        // Patterns to track:
+        // P0: A(s~u, b) @EC
+        PatternIR p0;
+        p0.nodes.push_back({0, {{PatternIR::SiteConstraintKind::State, 0, 0, {}},
+                                {PatternIR::SiteConstraintKind::Free, 1, 0, {}}}, 0, {}});
+        // P1: A(s~p, b!+)
+        PatternIR p1;
+        p1.nodes.push_back({0, {{PatternIR::SiteConstraintKind::State, 0, 1, {}},
+                                {PatternIR::SiteConstraintKind::Bound, 1, 0, {}}}, std::nullopt, {}});
+        // P2: L(l, l) (dup-site with 2 mentioned sites)
+        PatternIR p2;
+        p2.nodes.push_back({1, {{PatternIR::SiteConstraintKind::Free, 0, 0, {}},
+                                {PatternIR::SiteConstraintKind::Free, 1, 0, {}}}, std::nullopt, {}});
+        // P3: L(l, l!+) (dup-site with 2 mentioned sites, one free one bound)
+        PatternIR p3;
+        p3.nodes.push_back({1, {{PatternIR::SiteConstraintKind::Free, 0, 0, {}},
+                                {PatternIR::SiteConstraintKind::Bound, 1, 0, {}}}, std::nullopt, {}});
+        // P4: R(r) (dup-site with 1 mentioned site)
+        PatternIR p4;
+        p4.nodes.push_back({2, {{PatternIR::SiteConstraintKind::Free, 0, 0, {}}}, std::nullopt, {}});
+        // B0: A(s~u, b!1).R(r!1) (non-dup + dup simple bond)
+        PatternIR b0;
+        b0.nodes.push_back({0, {{PatternIR::SiteConstraintKind::State, 0, 0, {}},
+                                {PatternIR::SiteConstraintKind::Bound, 1, 0, {}}}, std::nullopt, {}});
+        b0.nodes.push_back({2, {{PatternIR::SiteConstraintKind::Bound, 0, 0, {}}}, std::nullopt, {}});
+        b0.bonds.push_back({0, 1, 1, 0});
+        // B1: L(l!1).R(r!1) (dup + dup simple bond)
+        PatternIR b1;
+        b1.nodes.push_back({1, {{PatternIR::SiteConstraintKind::Bound, 0, 0, {}}}, std::nullopt, {}});
+        b1.nodes.push_back({2, {{PatternIR::SiteConstraintKind::Bound, 0, 0, {}}}, std::nullopt, {}});
+        b1.bonds.push_back({0, 0, 1, 0});
+        // B2: A(b!1).A(b!1) (homodimer self-type simple bond)
+        PatternIR b2;
+        b2.nodes.push_back({0, {{PatternIR::SiteConstraintKind::Bound, 1, 0, {}}}, std::nullopt, {}});
+        b2.nodes.push_back({0, {{PatternIR::SiteConstraintKind::Bound, 1, 0, {}}}, std::nullopt, {}});
+        b2.bonds.push_back({0, 1, 1, 1});
+
+        GenericGraphState st(m);
+        for (int i = 0; i < 6; ++i) st.create(0, static_cast<CompartmentId>(i % 2));
+        for (int i = 0; i < 4; ++i) st.create(1, 0);
+        for (int i = 0; i < 5; ++i) st.create(2, 1);
+
+        GenericMatcher matcher(m);
+        IncrementalRuleIndex idx(m);
+        const std::vector<std::uint16_t> relP2{0};
+        const auto id0 = idx.registerSingleNode(p0, 0, nullptr);
+        const auto id1 = idx.registerSingleNode(p1, 0, nullptr);
+        const auto id2 = idx.registerSingleNode(p2, 0, nullptr);
+        const auto id2Rel = idx.registerSingleNode(p2, 0, &relP2);
+        const auto id3 = idx.registerSingleNode(p3, 0, nullptr);
+        const auto id4 = idx.registerSingleNode(p4, 0, nullptr);
+        const auto bid0 = idx.registerSimpleBond(b0);
+        const auto bid1 = idx.registerSimpleBond(b1);
+        const auto bid2 = idx.registerSimpleBond(b2);
+        assert(id0 != IncrementalRuleIndex::kNone && id1 != IncrementalRuleIndex::kNone &&
+               id2 != IncrementalRuleIndex::kNone && id2Rel != IncrementalRuleIndex::kNone &&
+               id3 != IncrementalRuleIndex::kNone && id4 != IncrementalRuleIndex::kNone &&
+               bid0 != IncrementalRuleIndex::kNone && bid1 != IncrementalRuleIndex::kNone &&
+               bid2 != IncrementalRuleIndex::kNone);
+        idx.initialize(st);
+
+        auto verifySingle = [&](std::uint32_t listId, const PatternIR& pat,
+                                const std::vector<std::uint16_t>* relPtr) {
+            NodeCandidatePool ref;
+            assert(matcher.collectSingleNodeCandidates(pat, 0, st, relPtr, ref));
+            const auto& inc = idx.singleList(listId);
+            assert(inc.size() == ref.particles.size());
+            std::vector<std::pair<std::uint32_t, std::vector<std::uint16_t>>> refSet, incSet;
+            const auto& mt = m.molecule_types[pat.nodes[0].molecule_type];
+            for (std::size_t i = 0; i < ref.particles.size(); ++i) {
+                std::vector<std::uint16_t> sm;
+                if (ref.hasFlatSiteMaps()) {
+                    sm.assign(ref.flat_site_maps.begin() + static_cast<std::ptrdiff_t>(i * ref.site_map_stride),
+                              ref.flat_site_maps.begin() + static_cast<std::ptrdiff_t>((i + 1) * ref.site_map_stride));
+                } else if (ref.single_mentioned_site != 0xFFFFu) {
+                    sm.resize(mt.sites.size());
+                    std::iota(sm.begin(), sm.end(), static_cast<std::uint16_t>(0));
+                    sm[ref.single_mentioned_site] = ref.concrete_sites[i];
+                }
+                refSet.emplace_back(ref.particles[i].index, std::move(sm));
+            }
+            std::size_t refBoundCount = 0;
+            for (const auto p : ref.particles) if (st.anySiteBound(p)) ++refBoundCount;
+            assert(inc.boundParticles().size() == refBoundCount);
+            for (std::size_t i = 0; i < inc.size(); ++i) {
+                std::vector<std::uint16_t> sm;
+                if (inc.hasSiteMaps()) inc.appendSiteMapAt(i, mt, sm);
+                incSet.emplace_back(inc.particles()[i].index, std::move(sm));
+            }
+            std::sort(refSet.begin(), refSet.end());
+            std::sort(incSet.begin(), incSet.end());
+            assert(refSet == incSet);
+        };
+        auto verifyBond = [&](std::uint32_t blId, const PatternIR& pat) {
+            const auto ref = matcher.countAndSampleSimpleBond(pat, st, 0.5);
+            assert(ref.has_value());
+            const auto& bl = idx.bondList(blId);
+            assert(bl.size() == ref->first);
+            // Also verify countMatches agrees.
+            assert(bl.size() == matcher.countMatches(pat, st));
+        };
+
+        std::uint64_t rngState = 0xCAFEBABE12345678ULL;
+        auto nextRand = [&]() -> std::uint64_t {
+            rngState ^= rngState << 13;
+            rngState ^= rngState >> 7;
+            rngState ^= rngState << 17;
+            return rngState;
+        };
+
+        for (int step = 0; step < 300; ++step) {
+            const auto live = st.liveParticles();
+            const int op = static_cast<int>(nextRand() % 7);
+            if (op == 0 || live.size() < 4) {
+                const TypeId t = static_cast<TypeId>(nextRand() % 3);
+                const CompartmentId c = static_cast<CompartmentId>(nextRand() % 2);
+                st.create(t, c);
+            } else if (op == 1 && live.size() > 6) {
+                const auto p = live[nextRand() % live.size()];
+                st.destroy(p);
+                // Immediately reuse freed slot with potentially different type.
+                if (nextRand() % 2 == 0) {
+                    st.create(static_cast<TypeId>(nextRand() % 3), static_cast<CompartmentId>(nextRand() % 2));
+                }
+            } else if (op == 2) {
+                const auto p = live[nextRand() % live.size()];
+                if (st.type(p) == 0) st.setSiteState(p, 0, static_cast<std::int32_t>(nextRand() % 2));
+            } else if (op == 3) {
+                const auto p = live[nextRand() % live.size()];
+                st.setCompartment(p, static_cast<CompartmentId>(nextRand() % 2));
+            } else if (op == 4 || op == 5) {
+                const auto p1 = live[nextRand() % live.size()];
+                const auto p2 = live[nextRand() % live.size()];
+                if (p1 != p2) {
+                    const auto sc1 = m.molecule_types[st.type(p1)].sites.size();
+                    const auto sc2 = m.molecule_types[st.type(p2)].sites.size();
+                    const std::uint16_t s1 = (st.type(p1) == 0) ? 1 : static_cast<std::uint16_t>(nextRand() % sc1);
+                    const std::uint16_t s2 = (st.type(p2) == 0) ? 1 : static_cast<std::uint16_t>(nextRand() % sc2);
+                    if (!st.bound(p1, s1) && !st.bound(p2, s2)) st.bind(p1, s1, p2, s2);
+                }
+            } else {
+                const auto p = live[nextRand() % live.size()];
+                const auto sc = m.molecule_types[st.type(p)].sites.size();
+                for (std::uint16_t s = 0; s < sc; ++s) {
+                    if (st.bound(p, s)) { st.unbind(p, s); break; }
+                }
+            }
+            idx.sync(st);
+            verifySingle(id0, p0, nullptr);
+            verifySingle(id1, p1, nullptr);
+            verifySingle(id2, p2, nullptr);
+            verifySingle(id2Rel, p2, &relP2);
+            verifySingle(id3, p3, nullptr);
+            verifySingle(id4, p4, nullptr);
+            verifyBond(bid0, b0);
+            verifyBond(bid1, b1);
+            verifyBond(bid2, b2);
+        }
     }
     std::cout << "nfnext tests: PASS\n";
     return 0;

@@ -106,3 +106,64 @@ Daily profile-guided optimization ledger strictly scoped to BNG3's unique perfor
 - **Python netgen/pattern/species/compartment/energy/symmetry tests**: `1,054` passed, `22` skipped, `0` failed.
 - **Oracle parity**: `7/7` compatible benchmark models match `BNG2.pl` species and reaction counts exactly.
 - **Next alternating surface**: `NFnext` (`cpp/nfnext/`) is next so it does not starve for >2 consecutive runs.
+
+
+---
+
+## 2026-12-17 — Network-Free `NFnext` Pass (4 Optimizations)
+
+- **Branch**: `perf/daily-netgen-nfnext-2026-12-17`
+- **Base**: `main` (`dcbfa44b`)
+- **Hardware**: Apple M5 Pro, 15 CPU cores, 24 GiB RAM (macOS)
+- **Build configuration**: Identical Release builds (`cmake -B build -G Ninja -DCMAKE_BUILD_TYPE=Release`) in isolated baseline and candidate worktrees
+- **Methodology**: Per-model warmup (1 run each) followed by interleaved A/B/A/B timing (5 reps per model, alternating order per rep, isolated subprocess per run), measuring `cpp.simulate_nfnext` wall time across 10 diverse model classes, plus 32-seed ensemble Welch z-score parity against baseline and independent native `NFsim` (`/Users/akutuva/Documents/BioNetGen/nfsim/build/NFsim` fed BNG-XML from `BNG2.pl`).
+
+### Accepted Optimizations
+
+1. **`0503b344` — `perf(nfnext): add inline slot accessors, O(1) bound-site counts, and fast GenericMatcher hot paths`** (`cpp/nfnext/include/nfnext/generic_state.hpp`, `cpp/nfnext/src/generic_state.cpp`, `cpp/nfnext/include/nfnext/generic_matcher.hpp`, `cpp/nfnext/src/generic_matcher.cpp`, `tests/architecture_contracts/nfnext/test_nfnext.cpp`)
+   - Maintained `bound_site_counts_` per slot in `GenericGraphState`, making `anySiteBound` and `boundSiteCount` O(1) inline array reads instead of per-site loops, and skipped the unbind loop in `destroy()` for unbound particles.
+   - Added inline unchecked slot-indexed accessors (`typeAtSlot`, `compartmentAtSlot`, `slotBase`, `siteStateAtOffset`, `boundAtOffset`, `bondAtOffset`, `anySiteBoundAtSlot`, `complexIdAtSlot`) to eliminate cross-TU `requireSite()` / `alive()` overhead during `liveSlotsOfType` scans.
+   - Precomputed `types_by_id_` and `type_has_dup_sites_` in `GenericMatcher`, reused `bond_hits_scratch_` in `countAndSampleSimpleBond`, and removed `std::function` / per-depth allocation overhead in `enumerateCore`.
+   - Individual interleaved gain vs baseline: **+51.6% to +63.9%** on `e4`/`simple_system`/`PushPull`, **+16.3% to +17.9%** on `tlbr_gen`/`fceri_ji`, **10/10 bit-exact**.
+
+2. **`83c0851c` — `perf(nfnext): use flat site-map buffers, zero-alloc factored collapse, and hoisted per-event scratch`** (`cpp/nfnext/include/nfnext/generic_matcher.hpp`, `cpp/nfnext/src/generic_matcher.cpp`, `cpp/nfnext/src/from_bng.cpp`, `tests/architecture_contracts/nfnext/test_nfnext.cpp`)
+   - Replaced per-candidate `std::vector<std::vector<std::uint16_t>>` site maps in `NodeCandidatePool` / `IndependentMatchCount` with a flat contiguous `flat_site_maps` buffer (`site_map_stride`), eliminating ~12,000 tiny heap allocations per rule per event on duplicate-site models (`fceri_ji`, `tlbr_gen`), and unified `countIndependentInto` with `collectSingleNodeCandidates`.
+   - Replaced `std::unordered_map` and per-group `std::vector<std::size_t>` allocations in `tryFactoredDisconnected` collapse and `countDistinctPairs` with hoisted epoch-stamped flat arrays and an intrusive linked list, and precomputed `"observable_<id>"` keys outside the event loop.
+   - Cumulative interleaved gain (Opt 1 + Opt 2) vs baseline: `fceri_ji` **+57.5% (2.35x)**, `tlbr_gen` **+37.1% (1.59x)**, `CaOscillate_Func` **+12.3% (1.14x)**, **10/10 bit-exact**.
+
+3. **`b943922f` — `perf(nfnext): handle 1-node DestroyComplex, MatchOnce, and filtered rules in O(N) factored fast path`** (`cpp/nfnext/src/from_bng.cpp`)
+   - Extended `tryFactoredDisconnected` to `nReactNodes == 1` so 1-node degradation/MatchOnce/filtered rules (`Ca() -> 0`, `Cell() -> 0`) no longer fall through to full `matcher.enumerate` + `std::set<DelKey>` red-black tree allocations on every event.
+   - Cumulative interleaved gain (Opt 1–3) vs baseline: `CaOscillate_Func` **+77.8% (4.51x)**, `clonal_expansion` **+74.3% (3.89x)**, **bit-exact**.
+
+4. **`8c1d78c6` — `perf(nfnext): add IncrementalRuleIndex for O(1) per-event candidate/bond maintenance and deferred sampling`** (`cpp/nfnext/include/nfnext/generic_state.hpp`, `cpp/nfnext/src/generic_state.cpp`, `cpp/nfnext/include/nfnext/incremental_index.hpp`, `cpp/nfnext/src/from_bng.cpp`, `tests/architecture_contracts/nfnext/test_nfnext.cpp`)
+   - Added opt-in dirty-slot tracking on `GenericGraphState` across all 6 mutation entry points (`create`, `destroy`, `setCompartment`, `setSiteState`, `bind`, `unbind`).
+   - Added `IncrementalRuleIndex` maintaining O(1) swap-remove `SingleNodeList`s (for both normal and duplicate-site molecules via flat `IntrusiveSlotPool`, plus `boundParticles()` subsets for O(1) `DifferentComplex` invalid-pair skipping) and O(1) `SimpleBondList`s for 2-node 1-bond rules, shared across rules and single-node `Molecules` observables.
+   - Deferred match sampling until after `FamilyChoice` selects `selected_rule`, eliminating wasted sampling on the `R - 1` unchosen rules per event.
+   - Added a 300-step randomized C++ equivalence fuzz test in `test_nfnext.cpp` verifying 100% set-equality between `IncrementalRuleIndex` and brute-force `GenericMatcher` across all 9 pattern/bond classes after every random mutation.
+
+### Interleaved A/B/A/B Results (Cumulative vs Baseline `dcbfa44b`)
+
+| Model | Class | Events | Baseline (ms) | Candidate (ms) | Speedup | Parity vs Baseline | Native `NFsim` Oracle (N=32) |
+|---|---|---:|---:|---:|---:|---|---|
+| `fceri_ji` | Large signaling complexes | 1,137 / 1,130* | 1,060.88 | 59.52 | **+94.4%** (17.83x) | Dist. eq. (`max\|z\|=0.72`) | MATCH (`max\|z\|=0.72`) |
+| `PushPull` | Enzymatic signaling | 8,508 | 569.48 | 43.14 | **+92.4%** (13.20x) | BIT-EXACT (`max\|z\|=0.00`) | MATCH (`max\|z\|=1.20`) |
+| `simple_system` | Small binding/signaling | 3,444 | 401.14 | 44.03 | **+89.0%** (9.11x) | BIT-EXACT (`max\|z\|=0.00`) | MATCH (`max\|z\|=1.93`) |
+| `e4` | Combinatorial multisite | 1,745 | 358.57 | 43.45 | **+87.9%** (8.25x) | BIT-EXACT (`max\|z\|=0.00`) | MATCH (`max\|z\|=1.97`) |
+| `CaOscillate_Func` | Global functional rates | 1,728 | 222.37 | 40.84 | **+81.6%** (5.45x) | BIT-EXACT (`max\|z\|=0.00`) | N/A (NFsim XML) |
+| `clonal_expansion` | Immune synthesis/decay | 777 | 168.35 | 45.58 | **+72.9%** (3.69x) | BIT-EXACT | — |
+| `tlbr_gen` | Polyvalent / dup-sites | 613 | 510.00 | 187.50 | **+63.2%** (2.72x) | Dist. eq. (`max\|z\|=0.22`) | MATCH (`max\|z\|=2.26`) |
+| `test_comp_XML` | Compartmental | 2,795 | 103.67 | 98.32 | **+5.2%** (1.05x) | BIT-EXACT | — |
+| `isingspin_localfcn` | Local functions | 153 | 54.18 | 52.99 | **+2.2%** (1.02x) | BIT-EXACT | — |
+| `isingspin_energy` | Energy / Arrhenius | 2,078 | 51.79 | 50.81 | **+1.9%** (1.02x) | BIT-EXACT | — |
+
+\* On `fceri_ji` and `tlbr_gen`, swap-remove maintenance in `IncrementalRuleIndex` stores matching candidates in a permutation of the baseline scan order while preserving exact propensities, exact waiting-time/rule-choice distributions, uniform match sampling, and deterministic self-reproducibility (`10/10` models identical across repeated runs with the same seed). Both match baseline NFnext (`max|z| <= 0.72`) and independent native `NFsim` (`max|z| <= 2.26`) across 32 seeds.
+
+### Verification Summary
+- **C++ CTest**: `947/947` passed (100%, 2.95s, including new `GenericGraphState`, `flat_site_maps`, and 300-step randomized `IncrementalRuleIndex` equivalence fuzz tests).
+- **Python NFnext suites** (`tests/python/nfnext`, `test_action_nfnext_and_units.py`, `test_audit_loop2_nfnext_gpu.py`, `test_audit_loop3_nfnext_gpu.py`, `test_audit_wave2_nfnext.py`, `test_h_r{1,2,3}_stoch_nfnext.py`, `test_nfsim_nfnext_delays.py`, `tests/validation/test_nfnext_boundary.py`): `175/175` passed (100%, 45.67s).
+- **Oracle & stochastic parity**: `10/10` deterministic self-reproducibility; `8/10` bit-exact single-seed parity vs baseline; `6/6` 32-seed ensemble parity vs baseline (`max|z| <= 0.72`); `5/5` compatible models match independent native `NFsim` (`max|z| <= 2.26`).
+- **Diff hygiene**: `git diff --check` clean (no Python files modified).
+
+### Rejected / Deferred Experiments
+- None rejected on this pass.
+- **Next alternating focus**: Either **Network Generation** (`cpp/engine/`, `cpp/ast/`, `cpp/core/`) or further `NFnext` multi-molecule complex incremental matching / GPU Metal graph kernel optimization (alternating back to Network Generation next keeps both surfaces balanced).

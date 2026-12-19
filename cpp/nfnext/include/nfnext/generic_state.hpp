@@ -26,7 +26,9 @@ public:
 
     ParticleId create(TypeId type, CompartmentId comp = 0);
     void destroy(ParticleId id);
-    bool alive(ParticleId id) const noexcept;
+    bool alive(ParticleId id) const noexcept {
+        return id.index < alive_.size() && alive_[id.index] != 0 && generations_[id.index] == id.generation;
+    }
 
     TypeId type(ParticleId id) const;
     CompartmentId compartment(ParticleId id) const;
@@ -43,8 +45,52 @@ public:
     ParticleId particleAtSlot(std::uint32_t slot) const noexcept {
         return ParticleId{slot, generations_[slot]};
     }
-    bool anySiteBound(ParticleId id) const noexcept;
-    std::uint16_t boundSiteCount(ParticleId id) const noexcept;
+    // Fast unchecked slot-indexed accessors for callers holding validated live slots.
+    bool slotAlive(std::uint32_t slot) const noexcept {
+        return slot < alive_.size() && alive_[slot] != 0;
+    }
+    TypeId typeAtSlot(std::uint32_t slot) const noexcept { return types_[slot]; }
+    CompartmentId compartmentAtSlot(std::uint32_t slot) const noexcept {
+        return slot < compartments_.size() ? compartments_[slot] : 0;
+    }
+    std::size_t slotBase(std::uint32_t slot) const noexcept {
+        return static_cast<std::size_t>(slot) * stride_;
+    }
+    std::int32_t siteStateAtOffset(std::size_t off) const noexcept { return site_states_[off]; }
+    bool boundAtOffset(std::size_t off) const noexcept { return bond_particles_[off].valid(); }
+    SiteBond bondAtOffset(std::size_t off) const noexcept {
+        return SiteBond{bond_particles_[off], bond_sites_[off]};
+    }
+    std::int32_t siteStateAtSlot(std::uint32_t slot, std::uint16_t site) const noexcept {
+        return site_states_[static_cast<std::size_t>(slot) * stride_ + site];
+    }
+    bool boundAtSlot(std::uint32_t slot, std::uint16_t site) const noexcept {
+        return bond_particles_[static_cast<std::size_t>(slot) * stride_ + site].valid();
+    }
+    SiteBond bondAtSlot(std::uint32_t slot, std::uint16_t site) const noexcept {
+        const auto o = static_cast<std::size_t>(slot) * stride_ + site;
+        return SiteBond{bond_particles_[o], bond_sites_[o]};
+    }
+    bool anySiteBoundAtSlot(std::uint32_t slot) const noexcept {
+        return bound_site_counts_[slot] != 0;
+    }
+    std::uint16_t boundSiteCountAtSlot(std::uint32_t slot) const noexcept {
+        return bound_site_counts_[slot];
+    }
+    std::uint32_t complexIdAtSlot(std::uint32_t slot) const {
+        if (bound_site_counts_[slot] == 0) return slot;
+        if (slot < complex_id_version_.size() &&
+            complex_id_version_[slot] == topology_version_) {
+            return complex_id_cache_[slot];
+        }
+        return complexId(particleAtSlot(slot));
+    }
+    bool anySiteBound(ParticleId id) const noexcept {
+        return alive(id) && bound_site_counts_[id.index] != 0;
+    }
+    std::uint16_t boundSiteCount(ParticleId id) const noexcept {
+        return alive(id) ? bound_site_counts_[id.index] : 0;
+    }
     bool sameComplex(ParticleId a, ParticleId b) const;
     bool stillConnectedWithoutBond(ParticleId a, std::uint16_t sa,
                                    ParticleId b, std::uint16_t sb) const;
@@ -63,7 +109,30 @@ public:
     std::uint16_t stride() const noexcept { return stride_; }
     const ModelIR& model() const noexcept { return *model_; }
 
+    // Opt-in dirty-slot tracking for O(1) incremental rule/observable index updates.
+    void enableDirtyTracking(bool enable = true) {
+        dirty_tracking_ = enable;
+        clearDirtySlots();
+    }
+    bool dirtyTrackingEnabled() const noexcept { return dirty_tracking_; }
+    const std::vector<std::uint32_t>& dirtySlots() const noexcept { return dirty_slots_; }
+    void clearDirtySlots() noexcept {
+        dirty_slots_.clear();
+        if (++dirty_epoch_ == 0) {
+            std::fill(dirty_stamp_.begin(), dirty_stamp_.end(), 0);
+            dirty_epoch_ = 1;
+        }
+    }
+
 private:
+    void markSlotDirty(std::uint32_t slot) {
+        if (!dirty_tracking_) return;
+        if (slot >= dirty_stamp_.size()) dirty_stamp_.resize(static_cast<std::size_t>(slot) + 1, 0);
+        if (dirty_stamp_[slot] != dirty_epoch_) {
+            dirty_stamp_[slot] = dirty_epoch_;
+            dirty_slots_.push_back(slot);
+        }
+    }
     std::size_t offset(ParticleId id, std::uint16_t site) const;
     void require(ParticleId id) const;
     void requireSite(ParticleId id, std::uint16_t site) const;
@@ -76,6 +145,7 @@ private:
     std::vector<TypeId> types_;
     std::vector<std::uint32_t> generations_;
     std::vector<std::uint8_t> alive_;
+    std::vector<std::uint16_t> bound_site_counts_;
     std::vector<std::uint32_t> free_;
     std::vector<std::int32_t> site_states_;
     std::vector<ParticleId> bond_particles_;
@@ -89,6 +159,10 @@ private:
     std::uint64_t topology_version_{1};
     mutable std::vector<std::uint32_t> complex_id_cache_;
     mutable std::vector<std::uint64_t> complex_id_version_;
+    bool dirty_tracking_{false};
+    std::vector<std::uint32_t> dirty_slots_;
+    std::vector<std::uint32_t> dirty_stamp_;
+    std::uint32_t dirty_epoch_{1};
     std::size_t live_count_{0};
 };
 
