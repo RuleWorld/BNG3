@@ -96,9 +96,14 @@ struct WriterModelCache {
     std::optional<std::set<std::string>> event_parameter_targets;
     std::optional<std::unordered_map<std::string, std::pair<std::vector<std::string>, std::string>>>
         fn_lookup_with_names;
+    std::optional<bool> fn_lookup_with_names_all_plain;
+    std::optional<std::vector<std::string>> fn_lookup_with_names_ordered_keys;
     std::optional<std::unordered_map<std::string, std::pair<std::vector<std::string>, std::string>>>
         fn_lookup_ids_only;
     std::optional<bool> parameters_plain_ascii;
+    std::optional<std::vector<std::string>> parameter_names;
+    std::optional<std::set<std::string>> species_map_keys;
+    std::optional<std::set<std::string>> base_amt_collisions;
 
     // Species reference classification index (std_to_std, amt_to_std, conc_to_std)
     std::optional<std::unordered_map<std::string, std::string>> std_to_std;

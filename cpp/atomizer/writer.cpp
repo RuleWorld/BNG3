@@ -2845,9 +2845,23 @@ _seed_symbol_values(const SBMLModel& model,
             changed = set_seed_symbol_if_changed(ia_values, ia.symbol, *val) || changed;
             changed = set_compartment_size(ia_values, ia.symbol, *val) || changed;
         }
+        auto seed_values = resolved_values();
+        auto mirror_seed_symbol = [&](std::string_view name, double value) {
+            if (!std::isfinite(value) || name.empty()) {
+                return;
+            }
+            std::string text(name);
+            if (rule_values.count(text) == 0 && ia_values.count(text) == 0) {
+                seed_values[text] = value;
+            }
+            std::string norm = standardize_name(text);
+            if (rule_values.count(norm) == 0 && ia_values.count(norm) == 0) {
+                seed_values[norm] = value;
+            }
+        };
         for (const auto& seed : seed_species) {
             const std::string& identifier = seed.sbml_id;
-            auto values = resolved_values();
+            const auto& values = seed_values;
             auto sit = model.species.find(identifier);
             std::string norm_id = standardize_name(identifier);
             if (values.count(identifier) > 0 || values.count(norm_id) > 0 ||
@@ -2884,8 +2898,11 @@ _seed_symbol_values(const SBMLModel& model,
                                    dims != 0.0 && has_size && size != 0.0;
             double symbol_val = is_conc_species ? (*val / size) : *val;
             changed = add_seed_symbol(symbols, identifier, symbol_val) || changed;
+            mirror_seed_symbol(identifier, symbol_val);
             if (has_size && size != 0.0) {
-                add_seed_symbol(symbols, "_c_" + standardize_name(identifier), *val / size);
+                std::string conc_sym = "_c_" + standardize_name(identifier);
+                add_seed_symbol(symbols, conc_sym, *val / size);
+                mirror_seed_symbol(conc_sym, *val / size);
             }
         }
         if (!changed) break;
@@ -3518,6 +3535,13 @@ std::vector<std::string> write_functions(
         lines.push_back(fn_name + "() = " + body);
     }
 
+    std::vector<std::pair<std::string, std::string>> renamed_functions;
+    for (const auto& [raw_fn, safe_fn] : function_name_map) {
+        if (raw_fn != safe_fn) {
+            renamed_functions.emplace_back(raw_fn, safe_fn);
+        }
+    }
+
     for (const auto& [fid, fn] : model.function_definitions) {
         std::string name = function_name_map.contains(fid)
             ? function_name_map.at(fid)
@@ -3527,8 +3551,7 @@ std::vector<std::string> write_functions(
 
         std::vector<std::string> argument_names;
         std::string body = fn.math;
-        for (const auto& [raw_fn, safe_fn] : function_name_map) {
-            if (raw_fn == safe_fn) continue;
+        for (const auto& [raw_fn, safe_fn] : renamed_functions) {
             body = replace_call_callee(body, raw_fn, safe_fn);
         }
         for (std::size_t idx = 0; idx < fn.arguments.size(); ++idx) {
