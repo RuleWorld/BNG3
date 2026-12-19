@@ -36,7 +36,7 @@
 #include "core/List.hpp"
 #include "core/PatternMatching.hpp"
 #include "core/Ullmann.hpp"
-#include "parser/BNGAstVisitor.hpp"
+#include "parser/ParseBngl.hpp"
 #include "parser/PatternGraphBuilder.hpp"
 
 namespace bng::engine {

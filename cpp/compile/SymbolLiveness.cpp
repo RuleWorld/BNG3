@@ -7,7 +7,7 @@
 #include <unordered_map>
 
 #include "io/BnglWriter.hpp"
-#include "parser/BNGAstVisitor.hpp"
+#include "parser/ParseBngl.hpp"
 
 namespace bng::compile {
 

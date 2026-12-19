@@ -6,7 +6,7 @@
 #include <memory>
 #include <string>
 
-#include "parser/BNGAstVisitor.hpp"
+#include "parser/ParseBngl.hpp"
 #include "ast/Model.hpp"
 
 namespace py = pybind11;
