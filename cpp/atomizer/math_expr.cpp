@@ -1,4 +1,5 @@
 #include "atomizer/math_expr.hpp"
+#include "atomizer/double_format.hpp"
 
 #include <charconv>
 #include <cmath>
@@ -21,8 +22,8 @@ MathExprPtr make_number(double value, std::string raw, bool is_int) {
             is_int = true;
         } else {
             char buf[64];
-            auto r = std::to_chars(buf, buf + sizeof(buf), value);
-            raw.assign(buf, r.ptr);
+            const auto len = format_double_general(buf, sizeof(buf), value);
+            raw.assign(buf, len);
         }
     }
     return std::make_shared<MathExpr>(MathExpr{NumberExpr{value, std::move(raw), is_int}});
@@ -490,8 +491,8 @@ std::string format_python_float(double value) {
     if (value == 0.0) return std::signbit(value) ? "-0.0" : "0.0";
 
     char buf[64];
-    auto r = std::to_chars(buf, buf + sizeof(buf), value, std::chars_format::scientific);
-    std::string_view sci(buf, static_cast<std::size_t>(r.ptr - buf));
+    const auto len = format_double_scientific(buf, sizeof(buf), value);
+    std::string_view sci(buf, len);
 
     bool negative = false;
     if (!sci.empty() && sci.front() == '-') {
@@ -500,7 +501,7 @@ std::string format_python_float(double value) {
     }
     std::size_t epos = sci.find('e');
     if (epos == std::string_view::npos) {
-        return std::string(buf, r.ptr);
+        return std::string(buf, len);
     }
     std::string_view mant = sci.substr(0, epos);
     std::string_view exp_sv = sci.substr(epos + 1);

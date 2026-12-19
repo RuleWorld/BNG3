@@ -1,4 +1,5 @@
 #include "atomizer/metadata.hpp"
+#include "atomizer/double_format.hpp"
 
 #include <algorithm>
 #include <cctype>
@@ -95,8 +96,8 @@ void dump_json_into(const JsonVal& val, std::string& out, bool sort_keys) {
                 return;
             }
             char buf[64];
-            auto r = std::to_chars(buf, buf + sizeof(buf), d);
-            out.append(buf, static_cast<std::size_t>(r.ptr - buf));
+            const auto len = format_double_general(buf, sizeof(buf), d);
+            out.append(buf, len);
         }
         void operator()(const std::string& s) const { out += json_escape(s); }
         void operator()(const JsonArray& arr) const {
