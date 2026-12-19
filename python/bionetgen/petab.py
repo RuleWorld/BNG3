@@ -736,6 +736,16 @@ def load_petab(yaml_path: str | Path) -> PEtabProblem:
     return load_petab_from_strings(files, yaml_filename=path.name)
 
 
+def _model_param_env(model: Any) -> dict[str, float]:
+    """Return evaluated numeric values of all parameters declared in the BNGL model."""
+    env: dict[str, float] = {}
+    for p in getattr(model, "parameters", ()):
+        val = getattr(p, "value", None)
+        if val is not None:
+            env[p.name] = float(val)
+    return env
+
+
 def _apply_param_overrides(
     model: Any,
     param_values: Mapping[str, float],
@@ -1085,12 +1095,13 @@ def _evaluate_nll_v2(
             all_times_parts.append(p_times)
 
             if period_meas:
+                eval_params = {**current_params, **_model_param_env(model)}
                 p_nll, p_chi2, p_res = _evaluate_measurements_against_trajectory(
                     problem,
                     period_meas,
                     p_times,
                     p_cond_obs,
-                    current_params,
+                    eval_params,
                     sim_id=exp_id,
                     pre_id=",".join(pre_cids),
                 )
@@ -1256,25 +1267,30 @@ def evaluate_nll(
             cond_obs[name] = np.asarray(obs_dict[name], dtype=float)
         simulated_by_condition[(pre_id, sim_id)] = cond_obs
 
+        eval_params = {**sim_params, **_model_param_env(model)}
         for m in meas_list:
             if m.observable_id not in problem.observables:
                 raise PEtabError(f"Unknown observableId '{m.observable_id}'")
             obs_def = problem.observables[m.observable_id]
 
-            env: dict[str, float] = dict(sim_params)
+            env: dict[str, float] = dict(eval_params)
             env["time"] = m.time
             for name in obs_names:
                 env[name] = float(np.interp(m.time, sim_times, cond_obs[name]))
 
             for idx, raw_op in enumerate(m.observable_parameters, start=1):
                 val = (
-                    float(sim_params[raw_op]) if raw_op in sim_params else float(raw_op)
+                    float(eval_params[raw_op])
+                    if raw_op in eval_params
+                    else float(raw_op)
                 )
                 env[f"observableParameter{idx}_{obs_def.observable_id}"] = val
 
             for idx, raw_np in enumerate(m.noise_parameters, start=1):
                 val = (
-                    float(sim_params[raw_np]) if raw_np in sim_params else float(raw_np)
+                    float(eval_params[raw_np])
+                    if raw_np in eval_params
+                    else float(raw_np)
                 )
                 env[f"noiseParameter{idx}_{obs_def.observable_id}"] = val
 

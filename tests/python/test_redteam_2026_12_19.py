@@ -376,3 +376,95 @@ end model
     by_t_v2 = {r.time: r.simulated for r in res_v2.residuals}
     assert by_t_v2[0.5] == pytest.approx(exact_t05, rel=1e-4, abs=1e-4)
     assert by_t_v2[1.5] == pytest.approx(exact_t15, rel=1e-4, abs=1e-4)
+
+
+def test_petab_v1_and_v2_formulas_resolve_bngl_model_and_derived_parameters():
+    """RT-2026-12-19-04: observableFormula and noiseFormula must see BNGL model & derived parameters."""
+    bngl = """
+begin model
+begin parameters
+  k_base 1.0
+  scale_derived 3.0 * k_base
+  sigma_bngl 0.25
+  k_deg 0.5
+end parameters
+begin molecule types
+  A()
+end molecule types
+begin seed species
+  A() 0
+end seed species
+begin observables
+  Molecules Atot A()
+end observables
+begin reaction rules
+  0 -> A() k_base
+  A() -> 0 k_deg
+end reaction rules
+end model
+"""
+    # Condition c1 overrides k_base=2.0 -> scale_derived = 6.0, A(2) = 4*(1 - exp(-1)).
+    # observableFormula = scale_derived * Atot, noiseFormula = sigma_bngl.
+    a2 = 4.0 * (1.0 - math.exp(-1.0))
+    expected_sim = 6.0 * a2
+    expected_sigma = 0.25
+
+    files_v1 = {
+        "problem.yaml": (
+            "format_version: 1\n"
+            "parameter_file: parameters.tsv\n"
+            "problems:\n"
+            "  - condition_files: [conditions.tsv]\n"
+            "    measurement_files: [measurements.tsv]\n"
+            "    observable_files: [observables.tsv]\n"
+        ),
+        "parameters.tsv": (
+            "parameterId\tparameterScale\tlowerBound\tupperBound\tnominalValue\testimate\n"
+            "k_deg\tlin\t0.01\t10.0\t0.5\t1\n"
+        ),
+        "conditions.tsv": "conditionId\tk_base\nc1\t2.0\n",
+        "observables.tsv": (
+            "observableId\tobservableFormula\tobservableTransformation\tnoiseFormula\tnoiseDistribution\n"
+            "obs_A\tscale_derived * Atot\tlin\tsigma_bngl\tnormal\n"
+        ),
+        "measurements.tsv": (
+            "observableId\tsimulationConditionId\ttime\tmeasurement\n"
+            f"obs_A\tc1\t2.0\t{expected_sim:.12g}\n"
+        ),
+    }
+    res_v1 = petab.evaluate_nll(petab.load_petab_from_strings(files_v1), bngl)
+    assert res_v1.residuals[0].simulated == pytest.approx(expected_sim, rel=1e-5)
+    assert res_v1.residuals[0].sigma == pytest.approx(expected_sigma, rel=1e-12)
+    assert res_v1.chi2 == pytest.approx(0.0, abs=1e-6)
+
+    # PEtab v2 with mapping alias for a BNGL model parameter
+    files_v2 = {
+        "problem.yaml": (
+            'format_version: "2.0.0"\n'
+            "parameter_files: [parameters.tsv]\n"
+            "condition_files: [conditions.tsv]\n"
+            "experiment_files: [experiments.tsv]\n"
+            "mapping_files: [mappings.tsv]\n"
+            "observable_files: [observables.tsv]\n"
+            "measurement_files: [measurements.tsv]\n"
+        ),
+        "parameters.tsv": (
+            "parameterId\tlowerBound\tupperBound\tnominalValue\testimate\n"
+            "k_deg\t0.01\t10.0\t0.5\t1\n"
+        ),
+        "conditions.tsv": "conditionId\ttargetId\ttargetValue\nc1\tk_base\t2.0\n",
+        "experiments.tsv": "experimentId\ttime\tconditionId\ne1\t0.0\tc1\n",
+        "mappings.tsv": "petabEntityId\tmodelEntityId\npe_scale\tscale_derived\n",
+        "observables.tsv": (
+            "observableId\tobservableFormula\tnoiseFormula\tnoiseDistribution\n"
+            "obs_A\tpe_scale * Atot\tsigma_bngl\tnormal\n"
+        ),
+        "measurements.tsv": (
+            "observableId\texperimentId\ttime\tmeasurement\n"
+            f"obs_A\te1\t2.0\t{expected_sim:.12g}\n"
+        ),
+    }
+    res_v2 = petab.evaluate_nll(petab.load_petab_from_strings(files_v2), bngl)
+    assert res_v2.residuals[0].simulated == pytest.approx(expected_sim, rel=1e-5)
+    assert res_v2.residuals[0].sigma == pytest.approx(expected_sigma, rel=1e-12)
+    assert res_v2.chi2 == pytest.approx(0.0, abs=1e-6)
