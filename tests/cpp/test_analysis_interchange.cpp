@@ -25,6 +25,8 @@
 #include "analysis/NetworkMetrics.hpp"
 #include "analysis/QssaReducer.hpp"
 #include "analysis/ParameterEstimation.hpp"
+#include "analysis/ResidualAnalyzer.hpp"
+#include "compile/StaticValidator.hpp"
 #include "compile/SymbolLiveness.hpp"
 #include "engine/NetworkGenerator.hpp"
 #include "analysis/RuleBlocker.hpp"
@@ -3166,5 +3168,218 @@ TEST_CASE("BpslEvaluator covers all constraints, boundary windows, zero-denomina
         REQUIRE(r1.details.size() == 1);
         CHECK_FALSE(r1.allSatisfied);
         CHECK(r1.totalPenalty == Approx(10.0));
+    }
+}
+
+TEST_CASE("ResidualAnalyzer handles non-uniform times, exact metrics, skewness, and fit categories", "[analysis][residuals]") {
+    // Non-uniform simulation grid: y(t) = 10 + 2*t exactly piecewise-linear
+    const std::vector<double> simTimes = {0.0, 1.0, 4.0, 10.0};
+    const std::map<std::string, std::vector<double>> simObs = {
+        {"A", {10.0, 12.0, 18.0, 30.0}},
+        {"B", {100.0, 90.0, 60.0, 0.0}},
+    };
+
+    // Exact match on non-uniform query times (including interior points 2.5 and 7.0)
+    const std::vector<bng::analysis::ExperimentalTimePoint> exactExp = {
+        {0.0, {{"A", 10.0}, {"B", 100.0}}},
+        {2.5, {{"A", 15.0}, {"B", 75.0}}},
+        {7.0, {{"A", 24.0}, {"B", 30.0}}},
+    };
+    const auto exactRes = bng::analysis::ResidualAnalyzer::analyze(simTimes, simObs, exactExp);
+    CHECK(exactRes.overall.nPoints == 6);
+    CHECK(exactRes.overall.sse == Approx(0.0).margin(1e-12));
+    CHECK(exactRes.overall.rmse == Approx(0.0).margin(1e-12));
+    CHECK(exactRes.byObservable.at("A").statistics.rSquared == Approx(1.0).margin(1e-12));
+    CHECK(exactRes.byObservable.at("B").statistics.rSquared == Approx(1.0).margin(1e-12));
+    CHECK(exactRes.diagnostics.skewness == Approx(0.0).margin(1e-12));
+    CHECK(exactRes.interpretation.find("Good fit") != std::string::npos);
+
+    // Known nonzero residuals with strong positive skew (one large outlier)
+    const std::vector<bng::analysis::ExperimentalTimePoint> skewedExp = {
+        {0.0, {{"A", 10.0}}},
+        {1.0, {{"A", 12.0}}},
+        {2.0, {{"A", 14.0}}},
+        {3.0, {{"A", 16.0}}},
+        {4.0, {{"A", 38.0}}}, // residual = +20 vs four 0s -> skewness > 1
+    };
+    const auto skewedRes = bng::analysis::ResidualAnalyzer::analyze(simTimes, simObs, skewedExp);
+    CHECK(skewedRes.overall.nPoints == 5);
+    CHECK(skewedRes.overall.sse == Approx(400.0).margin(1e-10));
+    CHECK(skewedRes.overall.rmse == Approx(std::sqrt(80.0)).margin(1e-10));
+    CHECK(skewedRes.diagnostics.skewness > 1.0);
+    CHECK(skewedRes.diagnostics.normalityHint.find("highly skewed") != std::string::npos);
+    CHECK(skewedRes.interpretation.find("Moderate fit") != std::string::npos);
+
+    // Guard ssTot == 0 -> r_squared == 0.0
+    const std::vector<bng::analysis::ExperimentalTimePoint> flatExp = {
+        {0.0, {{"A", 10.0}}},
+        {1.0, {{"A", 10.0}}},
+    };
+    const auto flatRes = bng::analysis::ResidualAnalyzer::analyze(simTimes, simObs, flatExp);
+    CHECK(flatRes.byObservable.at("A").statistics.rSquared == Approx(0.0).margin(1e-12));
+
+    // JSON serialization contains expected keys
+    const std::string jsonOut = exactRes.toJSON();
+    CHECK(jsonOut.find("\"by_observable\"") != std::string::npos);
+    CHECK(jsonOut.find("\"r_squared\"") != std::string::npos);
+    CHECK(jsonOut.find("\"normality_hint\"") != std::string::npos);
+}
+
+TEST_CASE("ParameterEstimation posteriorPredictive produces nested credible bands for ODE and SSA", "[analysis][posterior_predictive]") {
+    const std::string decayBngl = R"bngl(
+begin model
+begin parameters
+  k1 0.25
+end parameters
+begin molecule types
+  A()
+end molecule types
+begin seed species
+  A() 100
+end seed species
+begin observables
+  Molecules A_obs A()
+end observables
+begin reaction rules
+  Decay: A() -> 0 k1
+end reaction rules
+end model
+)bngl";
+
+    auto [model, net] = buildNetwork(decayBngl);
+
+    // Weighted particles concentrated around k1 = 0.2..0.4
+    const std::vector<std::string> pnames = {"k1"};
+    const std::vector<std::vector<double>> particles = {
+        {0.10}, {0.20}, {0.30}, {0.40}, {0.50}
+    };
+    const std::vector<double> weights = {0.05, 0.20, 0.50, 0.20, 0.05};
+
+    // Deterministic systematic resampling
+    const auto idx1 = bng::analysis::ParameterEstimation::systematicResample(weights, 25, 99);
+    const auto idx2 = bng::analysis::ParameterEstimation::systematicResample(weights, 25, 99);
+    REQUIRE(idx1 == idx2);
+    REQUIRE(idx1.size() == 25);
+
+    // ODE posterior predictive
+    bng::analysis::PosteriorPredictiveOptions opts;
+    opts.nSamples = 25;
+    opts.tEnd = 4.0;
+    opts.nSteps = 8;
+    opts.credibleLevels = {0.5, 0.9, 0.95};
+    opts.method = "ode";
+    opts.seed = 12345;
+    opts.keepTrajectories = true;
+
+    const auto ppc = bng::analysis::ParameterEstimation::posteriorPredictive(
+        *model, net, pnames, particles, weights, opts);
+    CHECK(ppc.nSuccessful == 25);
+    CHECK(ppc.nFailed == 0);
+    REQUIRE(ppc.times.size() == 9);
+    REQUIRE(ppc.observables.count("A_obs") == 1);
+    const auto& pred = ppc.observables.at("A_obs");
+    REQUIRE(pred.trajectories.size() == 25);
+    REQUIRE(pred.bands.size() == 3);
+    // Nested credible bands at t_end: 95% lower <= 90% lower <= 50% lower <= median <= 50% upper <= 90% upper <= 95% upper
+    const std::size_t last = ppc.times.size() - 1;
+    CHECK(pred.bands[2].lower[last] <= pred.bands[1].lower[last] + 1e-12);
+    CHECK(pred.bands[1].lower[last] <= pred.bands[0].lower[last] + 1e-12);
+    CHECK(pred.bands[0].lower[last] <= pred.median[last] + 1e-12);
+    CHECK(pred.median[last] <= pred.bands[0].upper[last] + 1e-12);
+    CHECK(pred.bands[0].upper[last] <= pred.bands[1].upper[last] + 1e-12);
+    CHECK(pred.bands[1].upper[last] <= pred.bands[2].upper[last] + 1e-12);
+    // Original model parameter must be restored
+    CHECK(model->getParameters().evaluate("k1") == Approx(0.25).margin(1e-12));
+
+    // SSA posterior predictive with replicates
+    bng::analysis::PosteriorPredictiveOptions ssaOpts;
+    ssaOpts.nSamples = 6;
+    ssaOpts.tEnd = 2.0;
+    ssaOpts.nSteps = 4;
+    ssaOpts.method = "ssa";
+    ssaOpts.ssaReplicates = 2;
+    ssaOpts.seed = 777;
+    const auto ssaPpc = bng::analysis::ParameterEstimation::posteriorPredictive(
+        *model, net, pnames, particles, weights, ssaOpts);
+    CHECK(ssaPpc.nSuccessful == 12);
+    CHECK(ssaPpc.nFailed == 0);
+    const std::string ppcJson = ssaPpc.toJSON();
+    CHECK(ppcJson.find("\"bands\"") != std::string::npos);
+    CHECK(ppcJson.find("\"n_successful\":12") != std::string::npos);
+}
+
+TEST_CASE("StaticValidator checkMassBalance detects rule and expanded-reaction molecule imbalances", "[compile][mass_balance]") {
+    // 1. Balanced model -> zero issues
+    const std::string balanced = R"bngl(
+begin model
+begin parameters
+  kf 0.1
+  kr 0.05
+end parameters
+begin molecule types
+  A(b)
+  B(a)
+end molecule types
+begin seed species
+  A(b) 100
+  B(a) 50
+end seed species
+begin reaction rules
+  Bind: A(b) + B(a) <-> A(b!1).B(a!1) kf, kr
+end reaction rules
+end model
+)bngl";
+    {
+        auto [model, net] = buildNetwork(balanced);
+        const auto issues = bng::compile::StaticValidator::checkMassBalance(
+            *model, &net.species, &net.reactions);
+        CHECK(issues.empty());
+    }
+
+    // 2. Synthesis/degradation + whole-species complex deletion reveals hidden B destruction in expanded reaction
+    const std::string imbalanced = R"bngl(
+begin model
+begin parameters
+  kf 0.1
+  kdeg 0.05
+  ksyn 1.0
+end parameters
+begin molecule types
+  A(b)
+  B(a)
+end molecule types
+begin seed species
+  A(b) 100
+  B(a) 50
+end seed species
+begin reaction rules
+  Bind: A(b) + B(a) -> A(b!1).B(a!1) kf
+  SynthB: 0 -> B(a) ksyn
+  DegA: A() -> 0 kdeg
+end reaction rules
+end model
+)bngl";
+    {
+        auto [model, net] = buildNetwork(imbalanced);
+        const auto ruleOnly = bng::compile::StaticValidator::checkMassBalance(*model);
+        REQUIRE(ruleOnly.size() == 2);
+        CHECK(ruleOnly[0].ruleName == "SynthB");
+        CHECK(ruleOnly[0].deltas.at("B") == 1);
+        CHECK(ruleOnly[0].issue.find("B: 0 -> 1 (+1)") != std::string::npos);
+        CHECK(ruleOnly[1].ruleName == "DegA");
+        CHECK(ruleOnly[1].deltas.at("A") == -1);
+        CHECK(ruleOnly[1].issue.find("A: 1 -> 0 (-1)") != std::string::npos);
+
+        const auto withExpanded = bng::compile::StaticValidator::checkMassBalance(
+            *model, &net.species, &net.reactions);
+        bool sawComplexDeletion = false;
+        for (const auto& iss : withExpanded) {
+            if (iss.source == "reaction" &&
+                iss.deltas.count("A") && iss.deltas.at("A") == -1 &&
+                iss.deltas.count("B") && iss.deltas.at("B") == -1) {
+                sawComplexDeletion = true;
+            }
+        }
+        CHECK(sawComplexDeletion);
     }
 }

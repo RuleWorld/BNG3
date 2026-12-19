@@ -1,13 +1,24 @@
 #pragma once
 
 #include <cstdint>
+#include <map>
 #include <string>
 #include <vector>
 
 #include "ast/Model.hpp"
+#include "ast/RxnList.hpp"
+#include "ast/SpeciesList.hpp"
 #include "compile/Document.hpp"
 
 namespace bng::compile {
+
+struct MassBalanceIssue {
+    std::string ruleName;
+    std::string issue;
+    std::string severity = "warning"; // "warning" or "error"
+    std::string source = "rule";      // "rule" or "reaction"
+    std::map<std::string, int> deltas; // moleculeName -> productCount - reactantCount
+};
 
 struct StaticDiagnostic {
     std::string severity = "warning"; // "error", "warning", "info"
@@ -47,6 +58,13 @@ public:
         const ast::Model& model,
         const Document* doc = nullptr,
         const StaticValidationOptions& options = {});
+
+    // Check molecule-level stoichiometry balance across reaction rules and,
+    // when provided, expanded network reactions (ignoring null species '0').
+    static std::vector<MassBalanceIssue> checkMassBalance(
+        const ast::Model& model,
+        const ast::SpeciesList* species = nullptr,
+        const ast::RxnList* reactions = nullptr);
 };
 
 } // namespace bng::compile

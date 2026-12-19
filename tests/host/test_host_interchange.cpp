@@ -399,4 +399,28 @@ TEST_CASE("bng3_interchange analyze supports all 12 analysis kinds", "[host][int
         REQUIRE(r.json.find("\"recommendedSolver\"") != std::string::npos);
         REQUIRE(r.json.find("\"category\"") != std::string::npos);
     }
+    {
+        auto r = client.call(
+            R"({"op":"analyze","analysis":"residuals","options":{"sim_times":[0,1,4],"sim_observables":{"A_obs":[100,80,20]},"experimental_data":[{"time":0,"observables":{"A_obs":100}},{"time":2.5,"observables":{"A_obs":52}}]}})");
+        REQUIRE(r.json.find("\"ok\":true") != std::string::npos);
+        REQUIRE(r.json.find("\"by_observable\"") != std::string::npos);
+        REQUIRE(r.json.find("\"normality_hint\"") != std::string::npos);
+    }
+    {
+        auto r = client.call(
+            std::string(R"({"op":"analyze","analysis":"posterior_predictive","bngl_source":)") + bnglEsc +
+            R"(,"options":{"parameter_names":["k1"],"particles":[[0.2],[0.3],[0.4]],"weights":[0.2,0.6,0.2],"n_samples":8,"t_end":2,"n_steps":4,"credible_levels":[0.5,0.9],"method":"ode","seed":42}})");
+        REQUIRE(r.json.find("\"ok\":true") != std::string::npos);
+        REQUIRE(r.json.find("\"n_successful\":8") != std::string::npos);
+        REQUIRE(r.json.find("\"bands\"") != std::string::npos);
+    }
+    {
+        auto r = client.call(
+            std::string(R"({"op":"analyze","analysis":"mass_balance","bngl_source":)") + bnglEsc +
+            R"(,"options":{"check_expanded_reactions":true}})");
+        REQUIRE(r.json.find("\"ok\":true") != std::string::npos);
+        REQUIRE(r.json.find("\"balanced\":false") != std::string::npos);
+        REQUIRE(r.json.find("A: 1 -> 0 (-1)") != std::string::npos);
+        REQUIRE(r.json.find("B: 0 -> 1 (+1)") != std::string::npos);
+    }
 }
