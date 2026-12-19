@@ -1,6 +1,7 @@
 #include "analysis/ParameterEstimation.hpp"
 
 #include <algorithm>
+#include <cctype>
 #include <cmath>
 #include <complex>
 #include <limits>
@@ -1247,6 +1248,343 @@ SobolResult ParameterEstimation::sobolAnalyzeBngl(
     };
 
     return sobolAnalyze(scalarEval, lowerBounds, upperBounds, paramNames, options);
+}
+
+std::vector<std::size_t> ParameterEstimation::systematicResample(
+    const std::vector<double>& weights,
+    std::size_t nSamples,
+    std::uint64_t seed) {
+    if (weights.empty()) {
+        throw std::invalid_argument("ParameterEstimation::systematicResample: empty weights");
+    }
+    if (nSamples == 0) {
+        return {};
+    }
+
+    const std::size_t n = weights.size();
+    double sumW = 0.0;
+    for (double w : weights) {
+        if (!std::isfinite(w) || w < 0.0) {
+            throw std::invalid_argument(
+                "ParameterEstimation::systematicResample: weights must be finite and non-negative");
+        }
+        sumW += w;
+    }
+
+    std::vector<double> cdf(n, 0.0);
+    if (sumW > 0.0) {
+        double acc = 0.0;
+        for (std::size_t i = 0; i < n; ++i) {
+            acc += weights[i] / sumW;
+            cdf[i] = acc;
+        }
+    } else {
+        for (std::size_t i = 0; i < n; ++i) {
+            cdf[i] = static_cast<double>(i + 1) / static_cast<double>(n);
+        }
+    }
+    cdf.back() = 1.0;
+
+    std::mt19937_64 rng(seed);
+    const double step = 1.0 / static_cast<double>(nSamples);
+    const double u0 = std::uniform_real_distribution<double>(0.0, step)(rng);
+
+    std::vector<std::size_t> indices;
+    indices.reserve(nSamples);
+    std::size_t j = 0;
+    for (std::size_t k = 0; k < nSamples; ++k) {
+        const double u = u0 + static_cast<double>(k) * step;
+        while (j + 1 < n && cdf[j] < u) {
+            ++j;
+        }
+        indices.push_back(j);
+    }
+    return indices;
+}
+
+PosteriorPredictiveResult ParameterEstimation::posteriorPredictive(
+    ast::Model& model,
+    const engine::GeneratedNetwork& network,
+    const std::vector<std::string>& paramNames,
+    const std::vector<std::vector<double>>& particles,
+    const std::vector<double>& weights,
+    const PosteriorPredictiveOptions& options) {
+    if (particles.empty()) {
+        throw std::invalid_argument("Posterior contains no particles");
+    }
+    if (options.nSamples == 0) {
+        throw std::invalid_argument("PosteriorPredictive: nSamples must be positive");
+    }
+    if (!std::isfinite(options.tEnd) || options.tEnd <= 0.0) {
+        throw std::invalid_argument("PosteriorPredictive: tEnd must be finite and positive");
+    }
+    for (const auto& p : particles) {
+        if (p.size() != paramNames.size()) {
+            throw std::invalid_argument(
+                "PosteriorPredictive: particle length does not match paramNames");
+        }
+    }
+
+    std::vector<double> effWeights = weights;
+    if (effWeights.empty()) {
+        effWeights.assign(particles.size(), 1.0 / static_cast<double>(particles.size()));
+    } else if (effWeights.size() != particles.size()) {
+        throw std::invalid_argument(
+            "PosteriorPredictive: weights length does not match particles");
+    }
+
+    std::string normMethod = options.method;
+    for (char& c : normMethod) {
+        c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
+    }
+    if (normMethod != "ode" && normMethod != "ssa") {
+        throw std::invalid_argument(
+            "PosteriorPredictive: method must be 'ode' or 'ssa', got '" + options.method + "'");
+    }
+
+    for (double lvl : options.credibleLevels) {
+        if (!std::isfinite(lvl) || lvl <= 0.0 || lvl >= 1.0) {
+            throw std::invalid_argument(
+                "PosteriorPredictive: credibleLevels entries must lie in (0, 1)");
+        }
+    }
+
+    // Resolve observables to track
+    const auto& modelObs = model.getObservables();
+    std::vector<std::size_t> obsIndices;
+    std::vector<std::string> obsNames;
+    if (options.observables.empty()) {
+        obsIndices.reserve(modelObs.size());
+        obsNames.reserve(modelObs.size());
+        for (std::size_t i = 0; i < modelObs.size(); ++i) {
+            obsIndices.push_back(i);
+            obsNames.push_back(modelObs[i].getName());
+        }
+    } else {
+        for (const auto& reqName : options.observables) {
+            bool found = false;
+            for (std::size_t i = 0; i < modelObs.size(); ++i) {
+                if (modelObs[i].getName() == reqName) {
+                    obsIndices.push_back(i);
+                    obsNames.push_back(reqName);
+                    found = true;
+                    break;
+                }
+            }
+            if (!found) {
+                throw std::invalid_argument(
+                    "PosteriorPredictive: unknown observable '" + reqName + "'");
+            }
+        }
+    }
+
+    // Validate parameter names and install RAII restore guard
+    std::vector<ast::Parameter> savedParams;
+    savedParams.reserve(paramNames.size());
+    for (const auto& pname : paramNames) {
+        savedParams.push_back(model.getParameters().get(pname));
+    }
+    struct ParamGuard {
+        ast::Model& m;
+        const std::vector<ast::Parameter>& saved;
+        ~ParamGuard() {
+            for (const auto& p : saved) {
+                m.getParameters().add(p);
+            }
+            m.getParameters().evaluateAll();
+            m.refreshParameterDependentCompartments();
+        }
+    } guard{model, savedParams};
+
+    const auto sampledIndices = systematicResample(effWeights, options.nSamples, options.seed);
+    std::mt19937_64 simSeedRng(options.seed ^ 0x9e3779b97f4a7c15ULL);
+
+    PosteriorPredictiveResult result;
+    result.observableOrder = obsNames;
+    result.keepTrajectories = options.keepTrajectories;
+
+    std::vector<std::vector<std::vector<double>>> trajsByObs(obsNames.size());
+    const std::size_t replicateCount =
+        (normMethod == "ssa") ? std::max<std::size_t>(1, options.ssaReplicates) : 1;
+
+    for (std::size_t idx : sampledIndices) {
+        const auto& theta = particles[idx];
+        for (std::size_t i = 0; i < paramNames.size(); ++i) {
+            model.getParameters().add(
+                ast::Parameter(paramNames[i], ast::Expression::number(theta[i])));
+        }
+        model.getParameters().evaluateAll();
+        model.refreshParameterDependentCompartments();
+
+        for (std::size_t rep = 0; rep < replicateCount; ++rep) {
+            try {
+                engine::GeneratedNetwork netCopy = network;
+                netCopy.resetSimulationSession();
+                const auto& seeds = model.getSeedSpecies();
+                for (std::size_t k = 0; k < seeds.size() && k < netCopy.seedSpeciesIndices.size(); ++k) {
+                    const std::size_t spIdx = netCopy.seedSpeciesIndices[k];
+                    if (spIdx < netCopy.species.size()) {
+                        const double amt = seeds[k].getAmount().evaluate([&](const std::string& nm) {
+                            return model.getParameters().evaluate(nm);
+                        }, 0.0);
+                        if (std::isfinite(amt)) {
+                            netCopy.species.get(spIdx).setAmount(amt);
+                        }
+                    }
+                }
+
+                engine::OdeIntegrator integ(model, netCopy);
+                engine::OdeOptions odeOpts;
+                odeOpts.method = (normMethod == "ssa") ? "ssa" : "cvode";
+                odeOpts.tStart = 0.0;
+                odeOpts.tEnd = options.tEnd;
+                odeOpts.nSteps = std::max<std::size_t>(1, options.nSteps);
+                odeOpts.atol = 1e-8;
+                odeOpts.rtol = 1e-6;
+                if (normMethod == "ssa") {
+                    odeOpts.seed = static_cast<unsigned int>(1u + (simSeedRng() % 2147483646u));
+                }
+
+                const auto simRes = integ.integrate(odeOpts);
+                if (simRes.truncated || simRes.timePoints.empty() ||
+                    simRes.observables.size() != simRes.timePoints.size()) {
+                    ++result.nFailed;
+                    continue;
+                }
+
+                if (result.times.empty()) {
+                    result.times = simRes.timePoints;
+                }
+                const std::size_t nTime = result.times.size();
+                if (simRes.timePoints.size() != nTime) {
+                    ++result.nFailed;
+                    continue;
+                }
+
+                for (std::size_t o = 0; o < obsIndices.size(); ++o) {
+                    const std::size_t modelObsIdx = obsIndices[o];
+                    std::vector<double> series(nTime, 0.0);
+                    for (std::size_t t = 0; t < nTime; ++t) {
+                        if (modelObsIdx < simRes.observables[t].size()) {
+                            series[t] = simRes.observables[t][modelObsIdx];
+                        }
+                    }
+                    trajsByObs[o].push_back(std::move(series));
+                }
+                ++result.nSuccessful;
+            } catch (...) {
+                ++result.nFailed;
+            }
+        }
+    }
+
+    auto linearQuantile = [](const std::vector<double>& sorted, double p) -> double {
+        const std::size_t n = sorted.size();
+        if (n == 0) return 0.0;
+        if (n == 1 || p <= 0.0) return sorted.front();
+        if (p >= 1.0) return sorted.back();
+        const double index = p * static_cast<double>(n - 1);
+        const std::size_t lo = static_cast<std::size_t>(std::floor(index));
+        const std::size_t hi = std::min(n - 1, static_cast<std::size_t>(std::ceil(index)));
+        const double frac = index - static_cast<double>(lo);
+        if (lo == hi) return sorted[lo];
+        return sorted[lo] * (1.0 - frac) + sorted[hi] * frac;
+    };
+
+    const std::size_t nTime = result.times.size();
+    for (std::size_t o = 0; o < obsNames.size(); ++o) {
+        const auto& trajs = trajsByObs[o];
+        if (trajs.empty()) continue;
+
+        ObservablePrediction pred;
+        pred.mean.assign(nTime, 0.0);
+        pred.median.assign(nTime, 0.0);
+        pred.bands.reserve(options.credibleLevels.size());
+        for (double lvl : options.credibleLevels) {
+            PredictionBand band;
+            band.level = lvl;
+            band.lower.assign(nTime, 0.0);
+            band.upper.assign(nTime, 0.0);
+            pred.bands.push_back(std::move(band));
+        }
+
+        const std::size_t nTrajs = trajs.size();
+        std::vector<double> vals(nTrajs, 0.0);
+        for (std::size_t t = 0; t < nTime; ++t) {
+            double sum = 0.0;
+            for (std::size_t j = 0; j < nTrajs; ++j) {
+                const double v = (t < trajs[j].size()) ? trajs[j][t] : 0.0;
+                vals[j] = v;
+                sum += v;
+            }
+            pred.mean[t] = sum / static_cast<double>(nTrajs);
+            std::sort(vals.begin(), vals.end());
+            pred.median[t] = linearQuantile(vals, 0.5);
+            for (std::size_t b = 0; b < pred.bands.size(); ++b) {
+                const double alpha = pred.bands[b].level;
+                pred.bands[b].lower[t] = linearQuantile(vals, (1.0 - alpha) * 0.5);
+                pred.bands[b].upper[t] = linearQuantile(vals, (1.0 + alpha) * 0.5);
+            }
+        }
+        if (options.keepTrajectories) {
+            pred.trajectories = trajs;
+        }
+        result.observables.emplace(obsNames[o], std::move(pred));
+    }
+
+    return result;
+}
+
+std::string PosteriorPredictiveResult::toJSON() const {
+    auto writeArr = [](std::ostringstream& oss, const std::vector<double>& v) {
+        oss << "[";
+        for (std::size_t i = 0; i < v.size(); ++i) {
+            if (i > 0) oss << ",";
+            oss << bng::io::formatJsonDouble(v[i]);
+        }
+        oss << "]";
+    };
+
+    std::ostringstream oss;
+    oss << "{\"times\":";
+    writeArr(oss, times);
+    oss << ",\"observables\":{";
+    bool firstObs = true;
+    for (const auto& name : observableOrder) {
+        const auto it = observables.find(name);
+        if (it == observables.end()) continue;
+        if (!firstObs) oss << ",";
+        firstObs = false;
+        const auto& pred = it->second;
+        oss << "\"" << bng::io::escapeJsonString(name) << "\":{";
+        oss << "\"mean\":";
+        writeArr(oss, pred.mean);
+        oss << ",\"median\":";
+        writeArr(oss, pred.median);
+        oss << ",\"bands\":[";
+        for (std::size_t b = 0; b < pred.bands.size(); ++b) {
+            if (b > 0) oss << ",";
+            oss << "{\"level\":" << bng::io::formatJsonDouble(pred.bands[b].level)
+                << ",\"lower\":";
+            writeArr(oss, pred.bands[b].lower);
+            oss << ",\"upper\":";
+            writeArr(oss, pred.bands[b].upper);
+            oss << "}";
+        }
+        oss << "]";
+        if (keepTrajectories) {
+            oss << ",\"trajectories\":[";
+            for (std::size_t j = 0; j < pred.trajectories.size(); ++j) {
+                if (j > 0) oss << ",";
+                writeArr(oss, pred.trajectories[j]);
+            }
+            oss << "]";
+        }
+        oss << "}";
+    }
+    oss << "},\"n_successful\":" << nSuccessful
+        << ",\"n_failed\":" << nFailed << "}";
+    return oss.str();
 }
 
 } // namespace bng::analysis

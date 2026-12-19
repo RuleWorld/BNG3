@@ -13,9 +13,11 @@ import bionetgen
 from bionetgen.model import _cpp
 from bionetgen.scan import parameter_scan, parameter_scan_2d
 from bionetgen.mcp.analysis_helpers import (
+    analyze_residuals_impl,
     bayesian_inference_impl,
     bifurcation_analysis_impl,
     check_hysteresis_impl,
+    check_mass_balance_impl,
     check_phase_handoff_impl,
     compute_fim_impl,
     crnt_analysis_impl,
@@ -28,6 +30,7 @@ from bionetgen.mcp.analysis_helpers import (
     optimal_experiment_impl,
     perturbation_screen_impl,
     pkpd_impl,
+    posterior_predictive_impl,
     sobol_sensitivity_impl,
     symbolic_steady_state_impl,
     temporal_and_info_flow_impl,
@@ -43,8 +46,12 @@ from bionetgen.mcp.apps import (
     create_app_tool_meta,
 )
 from bionetgen.mcp.integrations import (
+    annotate_model_impl,
+    annotate_sbml_xml,
+    create_uniprot_resolver,
     import_petab_impl,
     query_pathway_commons_impl,
+    resolve_annotations,
 )
 from bionetgen.mcp.rulehub import search_rulehub_models
 from bionetgen.mcp.validation import (
@@ -346,6 +353,20 @@ def _handle_validate_model(args: Dict[str, Any]) -> Dict[str, Any]:
                     "severity": "warning",
                 }
             )
+        check_expanded = bool(args.get("check_expanded_reactions", False))
+        mass_balance_issues = check_mass_balance_impl(
+            model, check_expanded_reactions=check_expanded
+        )
+        for mb in mass_balance_issues:
+            warnings.append(
+                {
+                    "source": "bng3",
+                    "code": "MASS_BALANCE_IMBALANCE",
+                    "ruleName": mb["ruleName"],
+                    "message": f"Rule '{mb['ruleName']}': {mb['issue']}",
+                    "severity": mb["severity"],
+                }
+            )
         info.append(
             {
                 "source": "bng3",
@@ -361,6 +382,7 @@ def _handle_validate_model(args: Dict[str, Any]) -> Dict[str, Any]:
             "errors": errors,
             "warnings": warnings,
             "info": info,
+            "mass_balance": mass_balance_issues,
             "summary": {
                 "errors": len(errors),
                 "warnings": len(warnings),
@@ -532,6 +554,23 @@ def _handle_export_sbml(args: Dict[str, Any]) -> Dict[str, Any]:
             source_metadata=model._source_metadata or "",
         )
         sbml_xml = sbml_path.read_text(encoding="utf-8")
+    if bool(args.get("annotate", False)):
+        mol_names = [mt.name for mt in model.molecule_types if mt.name]
+        mol_comps = {
+            mt.name: list(mt.components) for mt in model.molecule_types if mt.name
+        }
+        resolver = (
+            create_uniprot_resolver()
+            if bool(args.get("resolve_online", False))
+            else None
+        )
+        anns = resolve_annotations(
+            mol_names,
+            resolver=resolver,
+            organism=str(args["organism"]) if args.get("organism") else None,
+            molecule_components=mol_comps,
+        )
+        sbml_xml = annotate_sbml_xml(sbml_xml, anns)
     return {"format": "sbml", "content": sbml_xml}
 
 
@@ -585,12 +624,7 @@ def _handle_export_model(args: Dict[str, Any]) -> Dict[str, Any]:
     if fmt == "omex":
         return _handle_export_omex(args)
     if fmt == "annotations":
-        model, _ = parse_bngl_model(code=args.get("code"))
-        return {
-            "format": "annotations",
-            "molecules": [mt.name for mt in model.molecule_types],
-            "observables": [o.name for o in model.observables],
-        }
+        return annotate_model_impl(args)
     raise ValueError(f"Unsupported export format '{fmt}'.")
 
 
@@ -605,10 +639,15 @@ def _handle_diagnose_model(args: Dict[str, Any]) -> Dict[str, Any]:
         n_steps=int(args.get("n_steps", 50)),
     )
     lna = lna_analysis_impl(model, t_end=float(args.get("t_end", 50.0)))
+    mass_balance_issues = check_mass_balance_impl(
+        model,
+        check_expanded_reactions=bool(args.get("check_expanded_reactions", False)),
+    )
     result: Dict[str, Any] = {
         "valid": True,
         "crnt": crnt,
         "lna_stable": lna["is_stable"],
+        "mass_balance": mass_balance_issues,
         "final_observables": {
             name: float(sim.observables[name][-1]) for name in sim.observable_names
         },
@@ -617,7 +656,55 @@ def _handle_diagnose_model(args: Dict[str, Any]) -> Dict[str, Any]:
         result["identifiability"] = identifiability_analysis_impl(
             model, data=args["experimental_data"]
         )
+        result["residuals"] = analyze_residuals_impl(
+            args["experimental_data"], sim_result=sim
+        )
     return result
+
+
+def _handle_analyze_residuals(args: Dict[str, Any]) -> Dict[str, Any]:
+    exp_data = args.get("experimental_data")
+    if exp_data is None:
+        exp_data = args.get("data")
+    if not exp_data:
+        raise ValueError(
+            "analyze_residuals requires non-empty 'experimental_data' or 'data'."
+        )
+    sim_payload = args.get("simulation")
+    model = None
+    if sim_payload is None:
+        model, _ = parse_bngl_model(code=args.get("code"), file_path=args.get("file"))
+    return analyze_residuals_impl(
+        exp_data,
+        sim_result=sim_payload,
+        model=model,
+        method=str(args.get("method", "ode")),
+        solver=args.get("solver"),
+        t_end=float(args["t_end"]) if args.get("t_end") is not None else None,
+        n_steps=int(args.get("n_steps", 100)),
+    )
+
+
+def _handle_posterior_predictive(args: Dict[str, Any]) -> Dict[str, Any]:
+    model, _ = parse_bngl_model(code=args.get("code"), file_path=args.get("file"))
+    particles = args.get("particles")
+    if not particles:
+        raise ValueError("posterior_predictive requires non-empty 'particles'.")
+    return posterior_predictive_impl(
+        model,
+        particles=particles,
+        weights=args.get("weights"),
+        parameter_names=args.get("parameter_names"),
+        n_samples=int(args.get("n_samples", 200)),
+        t_end=float(args.get("t_end", 100.0)),
+        n_steps=int(args.get("n_steps", 100)),
+        credible_levels=args.get("credible_levels") or (0.5, 0.9, 0.95),
+        method=str(args.get("method", "ode")),
+        ssa_replicates=int(args.get("ssa_replicates", 1)),
+        observables=args.get("observables"),
+        seed=int(args.get("seed", 12345)),
+        keep_trajectories=bool(args.get("keep_trajectories", False)),
+    )
 
 
 def _handle_explain_model(args: Dict[str, Any]) -> Dict[str, Any]:
@@ -809,8 +896,8 @@ TOOL_DEFINITIONS: List[Dict[str, Any]] = [
     ),
     _def_tool(
         "validate_model",
-        "Validate BNGL syntax and network compilation.",
-        _code_schema(),
+        "Validate BNGL syntax, network compilation, and molecule-level mass balance.",
+        _code_schema({"check_expanded_reactions": {"type": "boolean"}}),
         _handle_validate_model,
         title="Validate BNGL model",
         category="core",
@@ -919,8 +1006,22 @@ TOOL_DEFINITIONS: List[Dict[str, Any]] = [
     ),
     _def_tool(
         "bayesian_inference",
-        "ABC-SMC Bayesian parameter inference.",
-        _code_schema({"priors": {"type": "array"}, "data": {"type": "array"}}),
+        "ABC-SMC Bayesian parameter inference with optional posterior predictive simulation.",
+        _code_schema(
+            {
+                "priors": {"type": "array"},
+                "data": {"type": "array"},
+                "include_posterior_predictive": {"type": "boolean"},
+                "ppc_samples": {"type": "integer"},
+                "ppc_t_end": {"type": "number"},
+                "ppc_n_steps": {"type": "integer"},
+                "credible_levels": {"type": "array"},
+                "ppc_method": {"type": "string"},
+                "ssa_replicates": {"type": "integer"},
+                "observables": {"type": "array"},
+                "keep_trajectories": {"type": "boolean"},
+            }
+        ),
         lambda a: bayesian_inference_impl(
             parse_bngl_model(code=a.get("code"))[0],
             a["priors"],
@@ -928,7 +1029,82 @@ TOOL_DEFINITIONS: List[Dict[str, Any]] = [
             n_particles=int(a.get("n_particles", 80)),
             n_populations=int(a.get("n_populations", 4)),
             seed=int(a.get("seed", 42)),
+            include_posterior_predictive=bool(
+                a.get("include_posterior_predictive", False)
+            ),
+            ppc_samples=int(a.get("ppc_samples", 200)),
+            ppc_t_end=(
+                float(a["ppc_t_end"]) if a.get("ppc_t_end") is not None else None
+            ),
+            ppc_n_steps=int(a.get("ppc_n_steps", 100)),
+            credible_levels=a.get("credible_levels") or (0.5, 0.9, 0.95),
+            ppc_method=str(a.get("ppc_method", "ode")),
+            ssa_replicates=int(a.get("ssa_replicates", 1)),
+            observables=a.get("observables"),
+            keep_trajectories=bool(a.get("keep_trajectories", False)),
         ),
+    ),
+    _def_tool(
+        "analyze_residuals",
+        "Compute per-observable and overall residual statistics, skewness diagnostics, and fit interpretation against experimental time-course data.",
+        {
+            "type": "object",
+            "properties": {
+                "code": {"type": "string"},
+                "file": {"type": "string"},
+                "simulation": {"type": "object"},
+                "experimental_data": {"type": "array"},
+                "data": {"type": "array"},
+                "method": {"type": "string"},
+                "solver": {"type": "string"},
+                "t_end": {"type": "number"},
+                "n_steps": {"type": "integer"},
+            },
+            "additionalProperties": True,
+        },
+        _handle_analyze_residuals,
+        title="Analyze residuals",
+        category="calibration",
+        annotations=_READ_ONLY,
+    ),
+    _def_tool(
+        "posterior_predictive",
+        "Run posterior predictive forward simulations from weighted ABC-SMC particles and compute pointwise credible bands.",
+        _code_schema(
+            {
+                "particles": {"type": "array"},
+                "weights": {"type": "array"},
+                "parameter_names": {"type": "array"},
+                "n_samples": {"type": "integer"},
+                "t_end": {"type": "number"},
+                "n_steps": {"type": "integer"},
+                "credible_levels": {"type": "array"},
+                "method": {"type": "string"},
+                "ssa_replicates": {"type": "integer"},
+                "observables": {"type": "array"},
+                "seed": {"type": "integer"},
+                "keep_trajectories": {"type": "boolean"},
+            },
+            required=["code", "particles"],
+        ),
+        _handle_posterior_predictive,
+        title="Posterior predictive simulation",
+        category="calibration",
+        annotations=_READ_ONLY,
+    ),
+    _def_tool(
+        "annotate_model",
+        "Suggest MIRIAM biological annotations (UniProt, ChEBI, Reactome, GO) and SBML RDF annotation blocks for BNGL molecules.",
+        _code_schema(
+            {
+                "resolve_online": {"type": "boolean"},
+                "organism": {"type": "string"},
+            }
+        ),
+        annotate_model_impl,
+        title="Annotate model (MIRIAM)",
+        category="integration",
+        annotations=_READ_ONLY,
     ),
     _def_tool(
         "optimal_experiment",
@@ -1125,8 +1301,13 @@ TOOL_DEFINITIONS: List[Dict[str, Any]] = [
     ),
     _def_tool(
         "diagnose_model",
-        "Unified CRNT, LNA, and simulation diagnosis.",
-        _code_schema(),
+        "Unified CRNT, LNA, mass balance, residual, and simulation diagnosis.",
+        _code_schema(
+            {
+                "experimental_data": {"type": "array"},
+                "check_expanded_reactions": {"type": "boolean"},
+            }
+        ),
         _handle_diagnose_model,
     ),
     _def_tool(
@@ -1153,8 +1334,15 @@ TOOL_DEFINITIONS: List[Dict[str, Any]] = [
     ),
     _def_tool(
         "export_model",
-        "Export BNGL model to SED-ML, OMEX, SBML, or annotations.",
-        _code_schema({"format": {"type": "string"}}),
+        "Export BNGL model to SED-ML, OMEX, SBML (with optional MIRIAM annotations), or MIRIAM annotations.",
+        _code_schema(
+            {
+                "format": {"type": "string"},
+                "annotate": {"type": "boolean"},
+                "resolve_online": {"type": "boolean"},
+                "organism": {"type": "string"},
+            }
+        ),
         _handle_export_model,
         category="integration",
     ),

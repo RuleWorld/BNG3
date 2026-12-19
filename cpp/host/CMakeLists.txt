@@ -68,7 +68,7 @@ if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/host_finite.cpp")
             bng3_finite_lib
         )
         bng3_configure_wasm_executable(bng3_finite
-            INITIAL_MEMORY 33554432
+            INITIAL_MEMORY 8388608
             MAXIMUM_MEMORY 268435456
         )
     endif()
@@ -117,7 +117,7 @@ if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/host_nf.cpp")
             bng3_nf_lib
         )
         bng3_configure_wasm_executable(bng3_nf
-            INITIAL_MEMORY 33554432
+            INITIAL_MEMORY 8388608
             MAXIMUM_MEMORY 536870912
         )
     endif()
@@ -151,6 +151,9 @@ if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/host_interchange.cpp")
     if(COMMAND bng3_apply_hosted_wasm_size_flags)
         bng3_apply_hosted_wasm_size_flags(bng3_interchange_lib)
     endif()
+    if(COMMAND bng3_apply_hosted_wasm_no_rtti)
+        bng3_apply_hosted_wasm_no_rtti(bng3_interchange_lib)
+    endif()
 
     if(EMSCRIPTEN)
         add_executable(bng3_interchange
@@ -160,7 +163,7 @@ if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/host_interchange.cpp")
             bng3_interchange_lib
         )
         bng3_configure_wasm_executable(bng3_interchange
-            INITIAL_MEMORY 33554432
+            INITIAL_MEMORY 8388608
             MAXIMUM_MEMORY 268435456
         )
         if(COMMAND bng3_apply_hosted_wasm_size_flags)
