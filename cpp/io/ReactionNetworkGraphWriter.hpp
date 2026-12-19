@@ -47,6 +47,11 @@ public:
      * Export reaction network graph to GML format
      */
     static std::string toGML(const ReactionNetworkGraph& graph);
+
+    /**
+     * Export reaction network graph to JSON format
+     */
+    static std::string toJSON(const ReactionNetworkGraph& graph);
 };
 
 } // namespace bng::io

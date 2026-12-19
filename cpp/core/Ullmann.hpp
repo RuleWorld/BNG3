@@ -20,7 +20,7 @@ namespace BNGcore
             UllmannBase  ( const PatternGraph & _Ga, const PatternGraph & _Gb  );
             virtual ~UllmannBase ( );
           
-            virtual size_t  find_mappings ( List <Map> & maps ) { return 0; };
+            virtual size_t  find_mappings ( List <Map> & ) { return 0; };
 
         protected:
             void  build_ga_adjacency ( );

@@ -12,13 +12,9 @@
 #define BNGCORE_HPP_
 
 #include <string>
-#include <iostream>
-#include <sstream>
-#include <stdexcept>
 #include <set>
 #include <vector>
 #include <map>
-#include <algorithm>
 #include <list>
 
 #include "List.hpp"
@@ -146,8 +142,8 @@ namespace BNGcore
             {   return ( this != &type2 ) && ( type_name < type2.type_name );   };
 
             // check states
-            virtual bool  check_state ( int state ) const                 { return false; };
-            virtual bool  check_state ( const std::string & state ) const { return false; }; 
+            virtual bool  check_state ( int ) const                 { return false; };
+            virtual bool  check_state ( const std::string & ) const { return false; };
                         
             // get state_type label
             std::string          get_label ( ) const { return type_name; };
@@ -237,9 +233,9 @@ namespace BNGcore
             // get type
             const StateType &  get_type ( ) const { return *state_type; };
             // modify state
-            virtual bool set_state ( const std::string & state_label ) {  return false;  };
-            virtual bool set_state ( int state_value ) {  return false;  };
-            virtual bool add ( int x ) {  return false;  };
+            virtual bool set_state ( const std::string & ) {  return false;  };
+            virtual bool set_state ( int ) {  return false;  };
+            virtual bool add ( int ) {  return false;  };
             virtual bool increment ( ) {  return false;  };
             virtual bool decrement ( ) {  return false;  };
             // get labels, BNG2 string
@@ -717,16 +713,16 @@ namespace BNGcore
     {
         public:
             Transformation  ( ) {};
-            Transformation  ( const Transformation & orig ) {};         
+            Transformation  ( const Transformation & ) {};
             virtual ~Transformation ( ) {};
 
 			virtual Transformation * clone ( ) const { return new Transformation(*this); };
-			virtual Transformation * clone_and_remap ( Map & map ) const { return new Transformation(*this); };
+			virtual Transformation * clone_and_remap ( Map & ) const { return new Transformation(*this); };
 
-            virtual void transform ( Map & map ) {};
-            virtual void remap ( Map & map ) {}; 
-            virtual void print ( ) { std::cout << "> Transformation(Transformation)" << std::endl; };
-            virtual void get_center ( node_container_t & center_nodes ) {  };
+            virtual void transform ( Map & ) {};
+            virtual void remap ( Map & ) {};
+            virtual void print ( );
+            virtual void get_center ( node_container_t & ) {  };
             //virtual void get_elementary_rule ( );            
     };  
     ///
@@ -933,12 +929,12 @@ namespace BNGcore
     {
         public:
             NodeFunction ( ) { };
-            NodeFunction ( const NodeFunction & x ) { };
+            NodeFunction ( const NodeFunction & ) { };
             virtual NodeFunction * clone ( ) const { return new NodeFunction(*this); };
             virtual ~NodeFunction ( ) { };
             
-            virtual int  map ( const Node & node ) const { return 0; };
-            virtual int  map ( const Node & node1, const Node & node2 ) const { return 0; };
+            virtual int  map ( const Node & ) const { return 0; };
+            virtual int  map ( const Node &, const Node & ) const { return 0; };
     }; 
 
     class ConstantNodeFunction : public NodeFunction
@@ -948,8 +944,8 @@ namespace BNGcore
             ConstantNodeFunction ( const ConstantNodeFunction & x ) : value( x.value ) { };
             virtual ConstantNodeFunction * clone ( ) const { return new ConstantNodeFunction(*this); };                      
             virtual ~ConstantNodeFunction ( ) { };
-            virtual int  map ( const Node & node ) const { return value; };
-            virtual int  map ( const Node & node1, const Node & node2 ) const { return value; };            
+            virtual int  map ( const Node & ) const { return value; };
+            virtual int  map ( const Node &, const Node & ) const { return value; };
         private:
             const int  value;
     };
@@ -958,7 +954,7 @@ namespace BNGcore
     {
         public:
             BondNodeFunction ( ) { };
-            BondNodeFunction ( const BondNodeFunction & x ) { };
+            BondNodeFunction ( const BondNodeFunction & ) { };
             virtual BondNodeFunction * clone ( ) const { return new BondNodeFunction(*this); };             
             virtual ~BondNodeFunction ( ) { };
             // this method is defined in NodeType.cpp (along with BondType class)

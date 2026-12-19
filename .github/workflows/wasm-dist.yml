@@ -1,0 +1,28 @@
+name: Publish WASM Distribution Branch
+
+on:
+  push:
+    branches:
+      - main
+    paths:
+      - 'cpp/**'
+      - 'scripts/wasm/**'
+      - 'CMakeLists.txt'
+      - '.github/workflows/wasm-release.yml'
+      - '.github/workflows/wasm-dist.yml'
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+concurrency:
+  group: wasm-dist-main
+  cancel-in-progress: true
+
+jobs:
+  build-and-publish:
+    uses: ./.github/workflows/wasm-release.yml
+    with:
+      release_tag: 'main'
+    permissions:
+      contents: write

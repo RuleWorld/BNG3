@@ -65,6 +65,9 @@ struct OdeOptions {
     std::vector<double> sampleTimes; // Non-uniform output time points (overrides nSteps)
     std::size_t maxSimSteps = 0;   // Max internal simulation steps (0 = unlimited)
     bool maxSimStepsSpecified = false; // Distinguish an action limit of 0 from no limit
+    bool maxEventsSpecified = false;   // Distinguish max_events/maxEvents/max_steps from max_sim_steps
+    bool recordFirings = false;        // Record per-reaction SSA firing log when true
+    std::size_t maxFiringEvents = 0;   // Optional cap on recorded firing log entries (0 = unlimited)
     bool saveProgress = false;     // Write .net checkpoint at each output step
     bool printNet = false;         // Write .net file after simulation with final concentrations
     bool continueSimulation = false; // Continue one committed native trajectory/session
@@ -86,6 +89,12 @@ struct OdeOptions {
 };
 
 struct OdeResult {
+    struct FiringLogEntry {
+        double time = 0.0;
+        std::size_t reactionIndex = 0;
+        std::string reactionLabel;
+    };
+
     std::vector<double> timePoints;                    // length = nSteps + 1
     std::vector<std::vector<double>> concentrations;   // [timeIndex][speciesIndex]
     std::vector<std::vector<double>> observables;      // [timeIndex][groupIndex]
@@ -96,6 +105,11 @@ struct OdeResult {
     std::vector<std::vector<double>> batchStdDevs;           // [timeIndex][speciesIndex] std dev (batch mode only)
     std::vector<std::vector<double>> batchObsStdDevs;        // [timeIndex][obsIndex] observable std dev (batch mode only)
     std::string backend;                                     // executor when attributed (e.g. "metal", "cuda"); empty = native default
+    bool truncated = false;                                  // true when halted by maxEvents / max_sim_steps / max_firing_events
+    bool stoppedByCondition = false;                         // true when halted by stop_if / steady_state
+    std::string truncationReason;                            // "maxEvents"|"maxSimSteps"|"maxFiringEvents"|"stop_if"|"steady_state"|""
+    double lastValidTime = 0.0;                              // exact terminal time (last recorded time point)
+    std::vector<FiringLogEntry> firingLog;                   // populated when OdeOptions::recordFirings == true
 };
 
 class OdeIntegrator {
@@ -187,7 +201,7 @@ public:
             if (spec.tableKey == name || spec.tablePath == name || spec.tablePath == filePath) {
                 for (double k : table.times) {
                     if (std::isfinite(k)) {
-                        clockComparisonSurfaces_.push_back(ast::Expression::binary(
+                        addClockComparisonSurface(ast::Expression::binary(
                             "-", spec.counter, ast::Expression::number(k)));
                     }
                 }
@@ -278,7 +292,14 @@ private:
     std::unordered_map<std::string, std::vector<double>> tfunFileStepKnotsByName_;
     std::unordered_set<std::string> timeIndexedTfunKeys_;
     std::vector<ast::Expression> clockComparisonSurfaces_;
+    std::unordered_set<std::string> clockComparisonSurfaceKeys_;
     std::vector<const ast::Expression*> unresolvedClockComparisonRoots_;
+    std::vector<bool> clockSurfaceMuted_;
+    void addClockComparisonSurface(ast::Expression surface) {
+        if (clockComparisonSurfaceKeys_.insert(surface.toString()).second) {
+            clockComparisonSurfaces_.push_back(std::move(surface));
+        }
+    }
     mutable std::exception_ptr solverCallbackException_;
     struct StateTfunStepSpec {
         ast::Expression counter;

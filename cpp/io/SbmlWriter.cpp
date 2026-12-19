@@ -255,6 +255,152 @@ bool isInternalPiecewiseDiscontParameter(const std::string& name, const ast::Mod
     return assignedByInternal;
 }
 
+struct ActionPhaseAssignment {
+    std::string kind;   // "setparameter", "setconcentration", "addconcentration"
+    std::string target;
+    std::string valueStr;
+};
+
+struct ActionPhaseEvent {
+    std::string id;
+    double triggerTime = 0.0;
+    std::vector<ActionPhaseAssignment> assignments;
+};
+
+std::string trimAndStripActionQuotes(const std::string& raw) {
+    std::size_t start = 0;
+    std::size_t end = raw.size();
+    while (start < end && std::isspace(static_cast<unsigned char>(raw[start]))) ++start;
+    while (end > start && std::isspace(static_cast<unsigned char>(raw[end - 1]))) --end;
+    std::string out = raw.substr(start, end - start);
+    if (out.size() >= 2 &&
+        ((out.front() == '"' && out.back() == '"') ||
+         (out.front() == '\'' && out.back() == '\''))) {
+        out = out.substr(1, out.size() - 2);
+        std::size_t s2 = 0;
+        std::size_t e2 = out.size();
+        while (s2 < e2 && std::isspace(static_cast<unsigned char>(out[s2]))) ++s2;
+        while (e2 > s2 && std::isspace(static_cast<unsigned char>(out[e2 - 1]))) --e2;
+        out = out.substr(s2, e2 - s2);
+    }
+    return out;
+}
+
+std::vector<ActionPhaseEvent> collectActionPhaseEvents(const ast::Model& model, double startTime) {
+    std::vector<ActionPhaseEvent> events;
+    const auto parseActionDouble = [](const std::string& raw, double& out) -> bool {
+        const std::string cleaned = trimAndStripActionQuotes(raw);
+        try {
+            std::size_t consumed = 0;
+            out = std::stod(cleaned, &consumed);
+            return consumed == cleaned.size() && std::isfinite(out);
+        } catch (...) {
+            return false;
+        }
+    };
+    double currentTime = startTime;
+    bool sawSimulate = false;
+    std::vector<ActionPhaseAssignment> pending;
+    std::size_t phaseIdx = 0;
+    const auto flushPending = [&]() {
+        if (!pending.empty() && sawSimulate) {
+            ActionPhaseEvent ev;
+            ev.id = "__bng_phase_" + std::to_string(++phaseIdx);
+            ev.triggerTime = currentTime;
+            ev.assignments = std::move(pending);
+            pending.clear();
+            events.push_back(std::move(ev));
+        } else {
+            pending.clear();
+        }
+    };
+    for (const auto& action : model.getActions()) {
+        if (action.name == "simulate" || action.name == "simulate_ode" ||
+            action.name == "simulate_ssa" || action.name == "simulate_pla" ||
+            action.name == "simulate_nf" || action.name == "simulate_rm") {
+            flushPending();
+            sawSimulate = true;
+            if (const auto it = action.arguments.find("t_end"); it != action.arguments.end()) {
+                double tEnd = currentTime;
+                if (parseActionDouble(it->second, tEnd)) {
+                    currentTime = tEnd;
+                }
+            }
+        } else if (sawSimulate &&
+                   (action.name == "setconcentration" || action.name == "setparameter" ||
+                    action.name == "addconcentration")) {
+            const auto tIt = action.arguments.find("target");
+            const auto vIt = action.arguments.find("value");
+            if (tIt != action.arguments.end() && vIt != action.arguments.end()) {
+                pending.push_back(ActionPhaseAssignment{
+                    action.name,
+                    trimAndStripActionQuotes(tIt->second),
+                    trimAndStripActionQuotes(vIt->second)});
+            }
+        }
+    }
+    flushPending();
+    return events;
+}
+
+bool tryDescaleSeedConcentration(
+    const ast::Model& model,
+    const ast::SeedSpecies& seed,
+    double evaluatedAmount,
+    double& outConc) {
+    // Detect Playground atomizer concentration*Na*__compartment_* / *_c_* scaling
+    // when native begin-units metadata is absent.
+    const auto& expr = seed.getAmount();
+    if (expr.kind() != ast::ExpressionKind::Binary || expr.name() != "*") {
+        return false;
+    }
+    std::vector<std::string> factors;
+    std::function<void(const ast::Expression&)> collectMulIdents =
+        [&](const ast::Expression& node) {
+            if (node.kind() == ast::ExpressionKind::Binary && node.name() == "*") {
+                for (const auto& ch : node.args()) collectMulIdents(ch);
+            } else if (node.kind() == ast::ExpressionKind::Identifier) {
+                factors.push_back(node.name());
+            }
+        };
+    collectMulIdents(expr);
+    if (factors.empty()) return false;
+
+    double divisor = 1.0;
+    bool foundCompartmentScale = false;
+    for (const auto& ident : factors) {
+        if (ident == "Na" || ident == "NA" || ident == "N_A" ||
+            ident == "__Avogadro__" || ident == "N_AVOGADRO" || ident == "Avogadro") {
+            if (model.getParameters().contains(ident)) {
+                const double v = model.getParameters().evaluate(ident);
+                if (std::isfinite(v) && v > 0.0) divisor *= v;
+            } else {
+                divisor *= 6.02214076e23;
+            }
+        } else if (ident.rfind("__compartment_", 0) == 0 || ident.rfind("_c_", 0) == 0) {
+            if (model.getParameters().contains(ident)) {
+                const double v = model.getParameters().evaluate(ident);
+                if (std::isfinite(v) && v > 0.0) {
+                    divisor *= v;
+                    foundCompartmentScale = true;
+                }
+            }
+        } else if (!seed.getCompartment().empty() && ident == seed.getCompartment()) {
+            for (const auto& comp : model.getCompartments()) {
+                if (comp.getName() == ident && std::isfinite(comp.getVolume()) && comp.getVolume() > 0.0) {
+                    divisor *= comp.getVolume();
+                    foundCompartmentScale = true;
+                }
+            }
+        }
+    }
+    if (!foundCompartmentScale || !std::isfinite(divisor) || divisor <= 0.0) {
+        return false;
+    }
+    outConc = evaluatedAmount / divisor;
+    return std::isfinite(outConc);
+}
+
 std::unordered_set<std::string> collectAlgebraicResidualFunctions(
     const ast::Model& model,
     const std::vector<std::pair<std::string, std::string>>& algebraicRules) {
@@ -867,9 +1013,16 @@ std::string SbmlWriter::write(const ast::Model& model, const engine::GeneratedNe
     // Species
     sbml << writeSpecies(model, network, symbolIds, compiled, options.level);
 
+    // Models carrying opaque SBML sourceMetadata originated from the SBML
+    // importer whose scheduled begin-actions lowerings must not be re-exported
+    // as synthetic __bng_phase_* events.
+    const bool emitActionPhaseEvents =
+        options.exportActionPhaseEvents && options.sourceMetadata.empty();
+
     // Keep parameters after species and rules before reactions.  This order
     // is accepted by both SBML L2 and L3 and keeps generated documents stable.
-    sbml << writeParameters(model, groups, symbolIds, compiled, algebraicResidualFunctions);
+    sbml << writeParameters(
+        model, groups, symbolIds, compiled, algebraicResidualFunctions, emitActionPhaseEvents);
 
     ScopedSbmlTarget scopedTarget(options.level, options.version);
 
@@ -896,8 +1049,13 @@ std::string SbmlWriter::write(const ast::Model& model, const engine::GeneratedNe
     }
 
     // Events
-    if (model.getEventFormatVersion().has_value()) {
-        sbml << writeEvents(model, groups, symbolIds, network, options.level, options.startTime);
+    const auto actionPhaseEvents = emitActionPhaseEvents
+        ? collectActionPhaseEvents(model, options.startTime)
+        : std::vector<ActionPhaseEvent>{};
+    if (model.getEventFormatVersion().has_value() || !actionPhaseEvents.empty()) {
+        sbml << writeEvents(
+            model, groups, symbolIds, network, options.level, options.startTime,
+            emitActionPhaseEvents);
     }
 
     sbml << "  </model>\n";
@@ -1002,7 +1160,8 @@ std::string SbmlWriter::writeParameters(
     const std::vector<ObservableGroup>& groups,
     const SymbolIds& symbolIds,
     const compile::CompiledModel& compiled,
-    const std::unordered_set<std::string>& algebraicResidualFunctions) {
+    const std::unordered_set<std::string>& algebraicResidualFunctions,
+    bool exportActionPhaseEvents) {
     std::ostringstream sbml;
     sbml << std::setprecision(17);
     bool hasParameters = !groups.empty();
@@ -1033,6 +1192,15 @@ std::string SbmlWriter::writeParameters(
         if (isInternalPiecewiseBreakpointEvent(event, model)) continue;
         for (const auto& assignment : event.assignments) {
             eventParameters.insert(assignment.target);
+        }
+    }
+    if (exportActionPhaseEvents) {
+        for (const auto& phaseEv : collectActionPhaseEvents(model, 0.0)) {
+            for (const auto& assignment : phaseEv.assignments) {
+                if (assignment.kind == "setparameter") {
+                    eventParameters.insert(assignment.target);
+                }
+            }
         }
     }
     if (!eventParameters.empty()) {
@@ -1121,15 +1289,29 @@ std::string SbmlWriter::writeSpecies(
             std::string speciesId = "S" + std::to_string(i + 1);
             std::string compId = compartmentId(species.getCompartment());
 
+            double concVal = 0.0;
+            bool emitAsConc = false;
+            if (!sbml_units::enabled(compiled) &&
+                i < model.getSeedSpecies().size() &&
+                model.getSeedSpecies()[i].getPattern() == species.getSpeciesGraph().toString()) {
+                emitAsConc = tryDescaleSeedConcentration(
+                    model, model.getSeedSpecies()[i], species.getAmount(), concVal);
+            }
+
             sbml << "      <species id=\"" << speciesId
                  << "\" name=\"" << escapeXml(species.getSpeciesGraph().toString())
-                 << "\" compartment=\"" << compId
-                 << "\" initialAmount=\"" << formatXmlDouble(species.getAmount())
-                 << "\" hasOnlySubstanceUnits=\"true\""
-                 // Unit-aware generated networks are lowered to item counts;
-                 // make that backend basis explicit even when the model
-                 // default substance unit is mole-based.
-                 << (sbml_units::enabled(compiled)
+                 << "\" compartment=\"" << compId << "\"";
+            if (emitAsConc) {
+                sbml << " initialConcentration=\"" << formatXmlDouble(concVal)
+                     << "\" hasOnlySubstanceUnits=\"false\"";
+            } else {
+                sbml << " initialAmount=\"" << formatXmlDouble(species.getAmount())
+                     << "\" hasOnlySubstanceUnits=\"true\"";
+            }
+            // Unit-aware generated networks are lowered to item counts;
+            // make that backend basis explicit even when the model
+            // default substance unit is mole-based.
+            sbml << (sbml_units::enabled(compiled)
                          ? sbml_units::speciesAttribute(compiled, "item", level)
                          : std::string{});
 
@@ -1157,12 +1339,21 @@ std::string SbmlWriter::writeSpecies(
                     compiled, compiledSeed);
             }
 
+            double concVal = 0.0;
+            const bool emitAsConc = !sbml_units::enabled(compiled) &&
+                tryDescaleSeedConcentration(model, seed, amountValue, concVal);
+
             sbml << "      <species id=\"" << speciesId
                  << "\" name=\"" << escapeXml(seed.getPattern())
-                 << "\" compartment=\"" << compId
-                 << "\" initialAmount=\"" << formatXmlDouble(amountValue)
-                 << "\" hasOnlySubstanceUnits=\"true\""
-                 << (sbml_units::enabled(compiled)
+                 << "\" compartment=\"" << compId << "\"";
+            if (emitAsConc) {
+                sbml << " initialConcentration=\"" << formatXmlDouble(concVal)
+                     << "\" hasOnlySubstanceUnits=\"false\"";
+            } else {
+                sbml << " initialAmount=\"" << formatXmlDouble(amountValue)
+                     << "\" hasOnlySubstanceUnits=\"true\"";
+            }
+            sbml << (sbml_units::enabled(compiled)
                          ? sbml_units::speciesAttribute(compiled, "item", level)
                          : std::string{});
 
@@ -1385,7 +1576,8 @@ std::string SbmlWriter::writeEvents(
     const SymbolIds& symbolIds,
     const engine::GeneratedNetwork* network,
     int level,
-    double startTime) {
+    double startTime,
+    bool exportActionPhaseEvents) {
     const auto& allEvents = model.getEvents();
     std::vector<const ast::Event*> exportedEvents;
     exportedEvents.reserve(allEvents.size());
@@ -1394,7 +1586,12 @@ std::string SbmlWriter::writeEvents(
             exportedEvents.push_back(&event);
         }
     }
-    if (exportedEvents.empty()) return {};
+    // Only synthesize SBML events from multi-phase BNGL actions when requested
+    // and the model does not already carry explicit SBML events.
+    const auto phaseEvents = (exportActionPhaseEvents && exportedEvents.empty())
+        ? collectActionPhaseEvents(model, startTime)
+        : std::vector<ActionPhaseEvent>{};
+    if (exportedEvents.empty() && phaseEvents.empty()) return {};
 
     // Match the native event runtime: an observable names its single network
     // species; a model parameter keeps its allocated SBML parameter ID.
@@ -1571,6 +1768,132 @@ std::string SbmlWriter::writeEvents(
             }
             sbml << "        </listOfEventAssignments>\n";
         }
+        sbml << "      </event>\n";
+    }
+    for (const auto& phaseEv : phaseEvents) {
+        const auto resolveSpeciesSbmlId = [&](const std::string& target) -> std::string {
+            const auto matchesComp = [&](const std::string& graphStr, const std::string& comp, const std::string& canon) {
+                if (graphStr == target || canon == target) return true;
+                if (!comp.empty()) {
+                    if ("@" + comp + ":" + graphStr == target) return true;
+                    if ("@" + comp + "::" + graphStr == target) return true;
+                    if (graphStr + "@" + comp == target) return true;
+                }
+                return false;
+            };
+            if (network) {
+                for (std::size_t i = 0; i < network->species.size(); ++i) {
+                    const auto& sp = network->species.get(i);
+                    if (matchesComp(sp.getSpeciesGraph().toString(), sp.getCompartment(), sp.canonicalName())) {
+                        return "S" + std::to_string(i + 1);
+                    }
+                }
+            } else {
+                for (std::size_t i = 0; i < model.getSeedSpecies().size(); ++i) {
+                    const auto& seed = model.getSeedSpecies()[i];
+                    if (matchesComp(seed.getPattern(), seed.getCompartment(), seed.getPattern())) {
+                        return "S" + std::to_string(i + 1);
+                    }
+                }
+            }
+            return symbolForTarget(target);
+        };
+        struct ResolvedPhaseAssignment {
+            std::string kind;
+            std::string varId;
+            std::string valStr;
+        };
+        std::vector<ResolvedPhaseAssignment> dedupedAssignments;
+        std::unordered_map<std::string, std::size_t> assignIndexByVar;
+        for (const auto& assignment : phaseEv.assignments) {
+            std::string varId;
+            if (assignment.kind == "setparameter") {
+                const auto it = symbolIds.parameters.find(assignment.target);
+                if (it == symbolIds.parameters.end()) {
+                    // Do not emit an SBML <eventAssignment> referencing an
+                    // undeclared parameter (libSBML rule 21211).
+                    continue;
+                }
+                varId = it->second;
+            } else {
+                varId = resolveSpeciesSbmlId(assignment.target);
+                if (varId.empty()) {
+                    continue;
+                }
+            }
+            // SBML L3V2 rule 10305 requires unique eventAssignment variables per <event>.
+            if (const auto prevIt = assignIndexByVar.find(varId);
+                prevIt != assignIndexByVar.end()) {
+                dedupedAssignments[prevIt->second] =
+                    ResolvedPhaseAssignment{assignment.kind, varId, assignment.valueStr};
+            } else {
+                assignIndexByVar[varId] = dedupedAssignments.size();
+                dedupedAssignments.push_back(
+                    ResolvedPhaseAssignment{assignment.kind, varId, assignment.valueStr});
+            }
+        }
+        if (dedupedAssignments.empty()) {
+            continue;
+        }
+        sbml << "      <event id=\"" << escapeXml(phaseEv.id)
+             << "\" name=\"" << escapeXml(phaseEv.id) << "\"";
+        const bool emitUseValuesFromTriggerTime =
+            level >= 3 || (level == 2 && gCurrentSbmlVersion >= 4);
+        if (emitUseValuesFromTriggerTime) {
+            sbml << " useValuesFromTriggerTime=\"true\"";
+        }
+        sbml << ">\n";
+        sbml << "        <trigger";
+        if (level >= 3) {
+            sbml << " initialValue=\"true\" persistent=\"true\"";
+        }
+        sbml << ">\n";
+        sbml << "          <math xmlns=\"http://www.w3.org/1998/Math/MathML\">\n";
+        sbml << "            <apply>\n";
+        sbml << "              <geq/>\n";
+        sbml << "              <csymbol encoding=\"text\" "
+                "definitionURL=\"http://www.sbml.org/sbml/symbols/time\"> time </csymbol>\n";
+        sbml << "              <cn> " << formatXmlDouble(phaseEv.triggerTime) << " </cn>\n";
+        sbml << "            </apply>\n";
+        sbml << "          </math>\n";
+        sbml << "        </trigger>\n";
+        sbml << "        <listOfEventAssignments>\n";
+        for (const auto& resolved : dedupedAssignments) {
+            const auto& varId = resolved.varId;
+            const auto& valStr = resolved.valStr;
+            sbml << "          <eventAssignment variable=\"" << escapeXml(varId) << "\">\n";
+            sbml << "            <math xmlns=\"http://www.w3.org/1998/Math/MathML\">\n";
+            double numVal = 0.0;
+            bool isNum = false;
+            try {
+                std::size_t consumed = 0;
+                numVal = std::stod(valStr, &consumed);
+                isNum = (consumed == valStr.size() && std::isfinite(numVal));
+            } catch (...) {
+            }
+            const auto emitValNode = [&](const std::string& ind) {
+                if (isNum) {
+                    emitMathMLNumber(sbml, numVal, ind);
+                } else if (const auto it = symbolIds.parameters.find(valStr);
+                           it != symbolIds.parameters.end()) {
+                    sbml << ind << "<ci> " << escapeXml(it->second) << " </ci>\n";
+                } else {
+                    sbml << ind << "<ci> " << escapeXml(makeValidSBMLId(valStr)) << " </ci>\n";
+                }
+            };
+            if (resolved.kind == "addconcentration") {
+                sbml << "              <apply>\n";
+                sbml << "                <plus/>\n";
+                sbml << "                <ci> " << escapeXml(varId) << " </ci>\n";
+                emitValNode("                ");
+                sbml << "              </apply>\n";
+            } else {
+                emitValNode("              ");
+            }
+            sbml << "            </math>\n";
+            sbml << "          </eventAssignment>\n";
+        }
+        sbml << "        </listOfEventAssignments>\n";
         sbml << "      </event>\n";
     }
     sbml << "    </listOfEvents>\n";
@@ -1869,9 +2192,21 @@ std::string SbmlWriter::exprToMathML(
                  symbolIds.functions.count(node.name()) == 0 &&
                  symbolIds.observables.count(node.name()) == 0 &&
                  symbolIds.compartments.count(node.name()) == 0);
+            const auto isSpeciesAmtPlaceholder = [&](const std::string& s) -> bool {
+                if (s.size() <= 5 || s[0] != 'S' || s.rfind("_amt") != s.size() - 4) {
+                    return false;
+                }
+                if (symbolIds.parameters.count(s) != 0) return false;
+                for (std::size_t k = 1; k + 4 < s.size(); ++k) {
+                    if (!std::isdigit(static_cast<unsigned char>(s[k]))) return false;
+                }
+                return true;
+            };
             if (node.name().rfind("__bng_sp_", 0) == 0) {
                 const auto spIdx = std::stoull(node.name().substr(9));
                 out << ind << "<ci> S" << (spIdx + 1) << " </ci>\n";
+            } else if (isSpeciesAmtPlaceholder(node.name())) {
+                out << ind << "<ci> " << node.name().substr(0, node.name().size() - 4) << " </ci>\n";
             } else if (isClockTime) {
                 out << ind
                     << "<csymbol encoding=\"text\" "
@@ -2400,10 +2735,16 @@ std::string SbmlWriter::exprToMathML(
             std::vector<double> loadedX;
             std::vector<double> loadedY;
             if (node.tableXValues().empty() && !node.tableFilePath().empty()) {
+#ifdef BNG3_HOSTED_PROFILE
+                throw std::runtime_error(
+                    "HOST_FS_UNSUPPORTED: file-backed tfun('" + node.tableFilePath() +
+                    "') is not supported in hosted profile; inline table values are required");
+#else
                 const auto table = TfunReader::readForModel(
                     node.tableFilePath(), gCurrentModelSourcePath, gCurrentTfunBaseDir);
                 loadedX = table.times;
                 loadedY = table.values;
+#endif
             }
             const auto& xValues = loadedX.empty() ? node.tableXValues() : loadedX;
             const auto& yValues = loadedY.empty() ? node.tableYValues() : loadedY;

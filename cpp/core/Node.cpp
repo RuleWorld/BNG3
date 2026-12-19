@@ -6,6 +6,7 @@
  */
 
 #include "BNGcore.hpp"
+#include <algorithm>
 #include <charconv>
 #include <climits>
 #include <iterator>

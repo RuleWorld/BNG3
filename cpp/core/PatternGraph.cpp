@@ -8,7 +8,9 @@
 #include "BNGcore.hpp"
 #include "Ullmann.hpp"
 #include "nausparse.h"  /* which includes nauty.h */
+#include <algorithm>
 #include <charconv>
+#include <iostream>
 #include <mutex>
 #include <set>
 using namespace BNGcore;

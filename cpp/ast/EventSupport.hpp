@@ -2,6 +2,7 @@
 
 #include "Model.hpp"
 #include "ModelFunctionEvaluator.hpp"
+#include <algorithm>
 #include <set>
 #include <cmath>
 #include <stdexcept>

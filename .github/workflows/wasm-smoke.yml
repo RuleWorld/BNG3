@@ -1,4 +1,4 @@
-name: Hosted WASM Smoke (B0)
+name: Hosted WASM Smoke & ABI Contract
 
 on:
   pull_request:
@@ -9,13 +9,25 @@ on:
       - 'cmake/**'
       - 'cpp/CMakeLists.txt'
       - 'cpp/host/**'
+      - 'cpp/actions/InMemoryActionExecutor.*'
       - 'cpp/engine/OdeIntegrator.*'
       - 'cpp/engine/NetworkGenerator.*'
       - 'cpp/engine/NetworkRulePlan.*'
       - 'cpp/engine/LegacyNetworkRuleKernel.*'
       - 'cpp/engine/ObservableProjection.*'
       - 'cpp/engine/EventClock.*'
+      - 'cpp/engine/PlaSimulator.*'
+      - 'cpp/engine/PsaSimulator.*'
       - 'cpp/io/NetWriter.*'
+      - 'cpp/io/NetReader.*'
+      - 'cpp/io/BnglWriter.*'
+      - 'cpp/io/*GraphWriter.*'
+      - 'cpp/io/*Writer.*'
+      - 'cpp/io/Sbml*.*'
+      - 'cpp/io/ResolvedExpressionMathML.*'
+      - 'cpp/io/EnergyExportGuard.*'
+      - 'cpp/analysis/**'
+      - 'cpp/nfsim/**'
       - 'cpp/compile/**'
       - 'cpp/parser/**'
       - 'cpp/ast/**'
@@ -23,6 +35,7 @@ on:
       - 'cpp/units/**'
       - 'cpp/nauty/**'
       - 'scripts/wasm/**'
+      - 'tests/host/**'
       - '.github/workflows/wasm-smoke.yml'
   workflow_dispatch:
 
@@ -36,7 +49,7 @@ concurrency:
 
 jobs:
   native-hosted-smoke:
-    name: Linux native hosted smoke
+    name: Linux native hosted smoke & host contract tests
     if: github.event_name != 'pull_request' || !github.event.pull_request.draft
     runs-on: ubuntu-latest
     steps:
@@ -51,8 +64,19 @@ jobs:
           OUT_DIR: ${{ runner.temp }}/bng3-hosted-smoke
         run: bash scripts/wasm/build_host_smoke.sh
 
+      - name: Build and run C++ host ABI contract tests (ctest)
+        run: |
+          cmake -B ${{ runner.temp }}/bng3-native-host-tests -G Ninja \
+            -DCMAKE_BUILD_TYPE=Release \
+            -DBUILD_PYTHON_BINDINGS=OFF \
+            -DBUILD_CLI=ON \
+            -DBUILD_TESTS=ON \
+            -DBNG_BUILD_ARCHITECTURE_REFERENCE_TESTS=OFF
+          cmake --build ${{ runner.temp }}/bng3-native-host-tests --target test_host_finite test_host_nf test_host_interchange
+          ctest --test-dir ${{ runner.temp }}/bng3-native-host-tests -R "^host::" --output-on-failure
+
   wasm-hosted-smoke:
-    name: Emscripten WASM + Node smoke
+    name: Emscripten WASM (bng3_finite + bng3_nf + bng3_interchange) + manifest + Node ABI v1 smoke
     if: github.event_name != 'pull_request' || !github.event.pull_request.draft
     runs-on: ubuntu-latest
     steps:
@@ -77,35 +101,23 @@ jobs:
         with:
           version: ${{ steps.pins.outputs.emsdk }}
 
-      - name: Build and run WASM hosted smoke
+      - name: Build hosted WASM modules, emit manifest, and run Node ABI v1 smoke
         env:
-          SKIP_NATIVE: "1"
-          OUT_DIR: ${{ runner.temp }}/bng3-hosted-smoke
-        run: bash scripts/wasm/build_host_smoke.sh
+          OUT_DIR: ${{ runner.temp }}/bng3-hosted-wasm
+        run: bash scripts/wasm/build_hosted_modules.sh
 
-      - name: Record toolchain and git provenance in receipt
-        env:
-          RECEIPT: ${{ runner.temp }}/bng3-hosted-smoke/wasm/host-smoke-receipt.json
-        run: |
-          EMCC_VER=$(emcc --version | head -n 1)
-          GIT_SHA=$(git rev-parse HEAD)
-          node -e '
-            const fs = require("fs");
-            const p = process.env.RECEIPT;
-            const r = JSON.parse(fs.readFileSync(p, "utf8"));
-            r.gitCommit = process.env.GIT_SHA;
-            r.emccVersion = process.env.EMCC_VER;
-            r.pins = JSON.parse(fs.readFileSync("scripts/wasm/versions.json", "utf8"));
-            fs.writeFileSync(p, JSON.stringify(r, null, 2) + "\n");
-          '
-        shell: bash
-
-      - name: Upload ephemeral B0 smoke receipt (nonproduction)
+      - name: Upload WASM bundle and bng3-wasm-manifest.json
         if: always()
         uses: actions/upload-artifact@v4
         with:
-          name: bng3-host-b0-smoke-receipt
+          name: bng3-wasm-bundle
           path: |
-            ${{ runner.temp }}/bng3-hosted-smoke/wasm/host-smoke-receipt.json
+            ${{ runner.temp }}/bng3-hosted-wasm/dist/bng3-wasm-manifest.json
+            ${{ runner.temp }}/bng3-hosted-wasm/dist/bng3_finite.mjs
+            ${{ runner.temp }}/bng3-hosted-wasm/dist/bng3_finite.wasm
+            ${{ runner.temp }}/bng3-hosted-wasm/dist/bng3_nf.mjs
+            ${{ runner.temp }}/bng3-hosted-wasm/dist/bng3_nf.wasm
+            ${{ runner.temp }}/bng3-hosted-wasm/dist/bng3_interchange.mjs
+            ${{ runner.temp }}/bng3-hosted-wasm/dist/bng3_interchange.wasm
           if-no-files-found: ignore
           retention-days: 7
