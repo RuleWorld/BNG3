@@ -150,3 +150,126 @@ end model
         identifiability.structural_identifiability(
             _load_bngl(tmp_path, "derived_nonrat.bngl", bngl_nonrat)
         )
+
+
+def test_petab_v1_preequilibration_does_not_leak_overrides_into_simulation_condition():
+    """RT-2026-12-19-02: Pre-equilibration overrides must not leak into empty sim_cond cells."""
+    # Baseline: k_prod=1.0, k_deg=0.5.
+    # pre_c overrides k_prod=10.0 -> steady state A_ss = 20.0.
+    # sim_c leaves k_prod empty -> reverts to baseline k_prod=1.0.
+    # Exact A(2) = 2.0 + (20.0 - 2.0) * exp(-0.5 * 2.0) = 2.0 + 18.0 * exp(-1.0).
+    bngl = """
+begin model
+begin parameters
+  k_prod 1.0
+  k_deg 0.5
+end parameters
+begin molecule types
+  A()
+end molecule types
+begin seed species
+  A() 0
+end seed species
+begin observables
+  Molecules Atot A()
+end observables
+begin reaction rules
+  0 -> A() k_prod
+  A() -> 0 k_deg
+end reaction rules
+end model
+"""
+    exact_a2 = 2.0 + 18.0 * math.exp(-1.0)
+    files = {
+        "problem.yaml": (
+            "format_version: 1\n"
+            "parameter_file: parameters.tsv\n"
+            "problems:\n"
+            "  - condition_files: [conditions.tsv]\n"
+            "    measurement_files: [measurements.tsv]\n"
+            "    observable_files: [observables.tsv]\n"
+        ),
+        "parameters.tsv": (
+            "parameterId\tparameterScale\tlowerBound\tupperBound\tnominalValue\testimate\n"
+            "k_deg\tlin\t0.01\t10.0\t0.5\t1\n"
+        ),
+        "conditions.tsv": "conditionId\tk_prod\npre_c\t10.0\nsim_c\t\n",
+        "observables.tsv": (
+            "observableId\tobservableFormula\tobservableTransformation\tnoiseFormula\tnoiseDistribution\n"
+            "obs_A\tAtot\tlin\t1.0\tnormal\n"
+        ),
+        "measurements.tsv": (
+            "observableId\tpreequilibrationConditionId\tsimulationConditionId\ttime\tmeasurement\n"
+            f"obs_A\tpre_c\tsim_c\t2.0\t{exact_a2:.12g}\n"
+        ),
+    }
+    prob = petab.load_petab_from_strings(files)
+    res = petab.evaluate_nll(prob, bngl)
+    assert res.residuals[0].simulated == pytest.approx(exact_a2, rel=1e-5, abs=1e-5)
+    assert res.chi2 == pytest.approx(0.0, abs=1e-6)
+
+
+def test_petab_v1_preequilibration_nan_retains_pre_value_and_empty_restores_derived_formula():
+    """RT-2026-12-19-02: NaN retains preequilibrated parameter while empty restores derived formula."""
+    bngl = """
+begin model
+begin parameters
+  k_base 1.0
+  k_prod 2.0 * k_base
+  k_deg 0.5
+end parameters
+begin molecule types
+  A()
+end molecule types
+begin seed species
+  A() 0
+end seed species
+begin observables
+  Molecules Atot A()
+end observables
+begin reaction rules
+  0 -> A() k_prod
+  A() -> 0 k_deg
+end reaction rules
+end model
+"""
+    # pre_c sets k_prod=10.0 directly -> A_ss = 20.0.
+    # sim_restore leaves k_prod empty and sets k_base=2.0 -> derived formula k_prod=2*k_base=4.0!
+    # Exact A(2) = 8.0 + (20.0 - 8.0) * exp(-1.0) = 8.0 + 12.0 * exp(-1.0).
+    # sim_keep sets k_prod=NaN -> retains preequilibrated k_prod=10.0 -> A(2) = 20.0.
+    exact_restore = 8.0 + 12.0 * math.exp(-1.0)
+    exact_keep = 20.0
+    files = {
+        "problem.yaml": (
+            "format_version: 1\n"
+            "parameter_file: parameters.tsv\n"
+            "problems:\n"
+            "  - condition_files: [conditions.tsv]\n"
+            "    measurement_files: [measurements.tsv]\n"
+            "    observable_files: [observables.tsv]\n"
+        ),
+        "parameters.tsv": (
+            "parameterId\tparameterScale\tlowerBound\tupperBound\tnominalValue\testimate\n"
+            "k_deg\tlin\t0.01\t10.0\t0.5\t1\n"
+        ),
+        "conditions.tsv": (
+            "conditionId\tk_base\tk_prod\n"
+            "pre_c\t1.0\t10.0\n"
+            "sim_restore\t2.0\t\n"
+            "sim_keep\t2.0\tNaN\n"
+        ),
+        "observables.tsv": (
+            "observableId\tobservableFormula\tobservableTransformation\tnoiseFormula\tnoiseDistribution\n"
+            "obs_A\tAtot\tlin\t1.0\tnormal\n"
+        ),
+        "measurements.tsv": (
+            "observableId\tpreequilibrationConditionId\tsimulationConditionId\ttime\tmeasurement\n"
+            f"obs_A\tpre_c\tsim_restore\t2.0\t{exact_restore:.12g}\n"
+            f"obs_A\tpre_c\tsim_keep\t2.0\t{exact_keep:.12g}\n"
+        ),
+    }
+    prob = petab.load_petab_from_strings(files)
+    res = petab.evaluate_nll(prob, bngl)
+    by_cond = {r.simulation_condition_id: r.simulated for r in res.residuals}
+    assert by_cond["sim_restore"] == pytest.approx(exact_restore, rel=1e-5, abs=1e-5)
+    assert by_cond["sim_keep"] == pytest.approx(exact_keep, rel=1e-5, abs=1e-5)

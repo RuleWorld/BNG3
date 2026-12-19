@@ -759,6 +759,19 @@ def _apply_param_overrides(
             )
 
 
+def _nan_override_keys(condition: PEtabCondition | None) -> set[str]:
+    """Return override keys explicitly set to NaN (retain preequilibrated value)."""
+    if condition is None:
+        return set()
+    keys: set[str] = set()
+    for k, v in condition.overrides.items():
+        if isinstance(v, (int, float)) and math.isnan(float(v)):
+            keys.add(k)
+        elif isinstance(v, str) and v.strip().lower() == "nan":
+            keys.add(k)
+    return keys
+
+
 def _resolve_condition_params(
     base_params: Mapping[str, float],
     condition: PEtabCondition | None,
@@ -1179,6 +1192,7 @@ def evaluate_nll(
         t_offset = 0.0
         continue_sim = False
         if pre_id:
+            baseline_snapshot = model.snapshot_parameters()
             pre_params, pre_override_keys = _resolve_condition_params(
                 base_params, problem.conditions[pre_id]
             )
@@ -1198,6 +1212,17 @@ def evaluate_nll(
             t_offset = float(pre_res["time"][-1])
             continue_sim = True
 
+            # Restore model baseline parameters (including derived formulas) so
+            # preequilibration overrides never leak into un-overridden simulation
+            # parameters, while preserving explicit NaN overrides from pre_id.
+            model.restore_parameters(baseline_snapshot)
+            retained_pre_params = {
+                k: pre_params[k]
+                for k in _nan_override_keys(problem.conditions[sim_id])
+                if k in pre_params
+            }
+            if retained_pre_params:
+                _apply_param_overrides(model, retained_pre_params)
             # Apply simulation condition parameters on the same network/session
             _apply_param_overrides(model, sim_params, sim_override_keys)
         else:
