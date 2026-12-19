@@ -1,3 +1,4 @@
+#include <catch2/catch_approx.hpp>
 #include <catch2/catch_test_macros.hpp>
 
 #include <cstdint>
@@ -6,6 +7,7 @@
 #include <vector>
 
 #include "host_abi.h"
+#include "host_json.hpp"
 
 namespace {
 
@@ -271,6 +273,61 @@ TEST_CASE("bng3_interchange analyze supports all 12 analysis kinds", "[host][int
         auto r = client.call(std::string(R"({"op":"analyze","analysis":"fim","bngl_source":)") + bnglEsc + "}");
         REQUIRE(r.json.find("\"ok\":true") != std::string::npos);
         REQUIRE(r.json.find("\"eigenvalues\"") != std::string::npos);
+
+        bng::host::JsonValue root;
+        std::string parseErr;
+        REQUIRE(bng::host::JsonParser(r.json).parseRootObject(root, parseErr));
+        const auto findMember = [](const bng::host::JsonValue& obj, const char* key) -> const bng::host::JsonValue* {
+            for (const auto& m : obj.objVal) {
+                if (m.first == key) return &m.second;
+            }
+            return nullptr;
+        };
+        const auto* resultObj = findMember(root, "result");
+        REQUIRE(resultObj != nullptr);
+        REQUIRE(resultObj->isObject());
+
+        const auto* paramNames = findMember(*resultObj, "parameterNames");
+        REQUIRE(paramNames != nullptr);
+        REQUIRE(paramNames->isArray());
+        const std::size_t P = paramNames->arrVal.size();
+        REQUIRE(P >= 1);
+
+        const auto* fisher = findMember(*resultObj, "fisherMatrix");
+        const auto* corr = findMember(*resultObj, "correlationMatrix");
+        const auto* cov = findMember(*resultObj, "covarianceMatrix");
+        const auto* evecs = findMember(*resultObj, "eigenvectors");
+        const auto* vif = findMember(*resultObj, "vif");
+        const auto* normEigs = findMember(*resultObj, "normalizedEigenvalues");
+        const auto* nullVecs = findMember(*resultObj, "nullspaceVectors");
+        REQUIRE(fisher != nullptr);
+        REQUIRE(corr != nullptr);
+        REQUIRE(cov != nullptr);
+        REQUIRE(evecs != nullptr);
+        REQUIRE(vif != nullptr);
+        REQUIRE(normEigs != nullptr);
+        REQUIRE(nullVecs != nullptr);
+        REQUIRE(vif->isArray());
+        REQUIRE(vif->arrVal.size() == P);
+        REQUIRE(normEigs->isArray());
+        REQUIRE(normEigs->arrVal.size() == P);
+        REQUIRE(nullVecs->isArray());
+
+        for (const auto* mat : {fisher, corr, cov, evecs}) {
+            REQUIRE(mat->isArray());
+            REQUIRE(mat->arrVal.size() == P);
+            for (std::size_t i = 0; i < P; ++i) {
+                REQUIRE(mat->arrVal[i].isArray());
+                REQUIRE(mat->arrVal[i].arrVal.size() == P);
+            }
+        }
+        for (std::size_t i = 0; i < P; ++i) {
+            CHECK(corr->arrVal[i].arrVal[i].numVal == Catch::Approx(1.0).margin(1e-9));
+            for (std::size_t j = 0; j < P; ++j) {
+                CHECK(fisher->arrVal[i].arrVal[j].numVal == Catch::Approx(fisher->arrVal[j].arrVal[i].numVal).margin(1e-9));
+                CHECK(corr->arrVal[i].arrVal[j].numVal == Catch::Approx(corr->arrVal[j].arrVal[i].numVal).margin(1e-9));
+            }
+        }
     }
     {
         auto r = client.call(std::string(R"({"op":"analyze","analysis":"flux","bngl_source":)") + bnglEsc + "}");
