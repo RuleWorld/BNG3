@@ -18,6 +18,7 @@
 #include <vector>
 
 #include "host_abi.h"
+#include "host_json.hpp"
 
 #include "actions/InMemoryActionExecutor.hpp"
 #include "ast/Model.hpp"
@@ -33,7 +34,7 @@
 #include "io/ReactionNetworkGraphWriter.hpp"
 #include "io/RegulatoryGraphWriter.hpp"
 #include "io/RuleInfluenceGraphWriter.hpp"
-#include "parser/BNGAstVisitor.hpp"
+#include "parser/ParseBngl.hpp"
 
 #ifndef BNG3_VERSION_STRING
 #define BNG3_VERSION_STRING "3.0.0a1"
@@ -47,317 +48,18 @@ namespace {
 
 static constexpr const char* kModuleName = "bng3_finite";
 
-// ---------------------------------------------------------------------------
-// Recursive-descent UTF-8 JSON parser & emitter
-// ---------------------------------------------------------------------------
-
-std::string jsonEscape(std::string_view input) {
-    std::string out;
-    out.reserve(input.size() + 8);
-    for (unsigned char c : input) {
-        switch (c) {
-            case '"': out += "\\\""; break;
-            case '\\': out += "\\\\"; break;
-            case '\b': out += "\\b"; break;
-            case '\f': out += "\\f"; break;
-            case '\n': out += "\\n"; break;
-            case '\r': out += "\\r"; break;
-            case '\t': out += "\\t"; break;
-            default:
-                if (c < 0x20) {
-                    char buf[8];
-                    std::snprintf(buf, sizeof(buf), "\\u%04x", c);
-                    out += buf;
-                } else {
-                    out.push_back(static_cast<char>(c));
-                }
-        }
-    }
-    return out;
-}
-
-std::string jsonString(std::string_view s) {
-    return "\"" + jsonEscape(s) + "\"";
-}
-
-std::string jsonDouble(double v) {
-    if (!std::isfinite(v)) {
-        return "null";
-    }
-    std::ostringstream oss;
-    oss << std::setprecision(17) << v;
-    return oss.str();
-}
-
-struct JsonValue {
-    enum class Kind { Null, Bool, Number, String, Array, Object };
-    Kind kind = Kind::Null;
-    bool boolVal = false;
-    double numVal = 0.0;
-    std::string strVal;
-    std::vector<JsonValue> arrVal;
-    std::map<std::string, JsonValue> objVal;
-
-    bool isNull() const { return kind == Kind::Null; }
-    bool isBool() const { return kind == Kind::Bool; }
-    bool isNumber() const { return kind == Kind::Number; }
-    bool isString() const { return kind == Kind::String; }
-    bool isArray() const { return kind == Kind::Array; }
-    bool isObject() const { return kind == Kind::Object; }
-};
-
-class JsonParser {
-public:
-    explicit JsonParser(std::string_view s) : s_(s) {}
-
-    bool parseRootObject(JsonValue& out, std::string& err) {
-        skipWs();
-        if (!parseObject(out, err, 0)) return false;
-        skipWs();
-        if (pos_ != s_.size()) {
-            err = "Trailing bytes after JSON object";
-            return false;
-        }
-        return true;
-    }
-
-private:
-    static constexpr int kMaxDepth = 64;
-
-    char peek() const { return pos_ < s_.size() ? s_[pos_] : '\0'; }
-
-    bool consume(char c) {
-        if (pos_ < s_.size() && s_[pos_] == c) {
-            ++pos_;
-            return true;
-        }
-        return false;
-    }
-
-    void skipWs() {
-        while (pos_ < s_.size() &&
-               (s_[pos_] == ' ' || s_[pos_] == '\t' || s_[pos_] == '\n' ||
-                s_[pos_] == '\r')) {
-            ++pos_;
-        }
-    }
-
-    bool parseString(std::string& out, std::string& err) {
-        if (!consume('"')) {
-            err = "Expected '\"' for JSON string";
-            return false;
-        }
-        out.clear();
-        while (pos_ < s_.size()) {
-            char c = s_[pos_++];
-            if (c == '"') return true;
-            if (c == '\\') {
-                if (pos_ >= s_.size()) {
-                    err = "Unterminated JSON string escape";
-                    return false;
-                }
-                char e = s_[pos_++];
-                switch (e) {
-                    case '"': out.push_back('"'); break;
-                    case '\\': out.push_back('\\'); break;
-                    case '/': out.push_back('/'); break;
-                    case 'b': out.push_back('\b'); break;
-                    case 'f': out.push_back('\f'); break;
-                    case 'n': out.push_back('\n'); break;
-                    case 'r': out.push_back('\r'); break;
-                    case 't': out.push_back('\t'); break;
-                    case 'u': {
-                        if (pos_ + 4 > s_.size()) {
-                            err = "Incomplete \\u escape in JSON string";
-                            return false;
-                        }
-                        unsigned int code = 0;
-                        for (int i = 0; i < 4; ++i) {
-                            char h = s_[pos_++];
-                            code <<= 4;
-                            if (h >= '0' && h <= '9') code |= static_cast<unsigned int>(h - '0');
-                            else if (h >= 'a' && h <= 'f') code |= static_cast<unsigned int>(h - 'a' + 10);
-                            else if (h >= 'A' && h <= 'F') code |= static_cast<unsigned int>(h - 'A' + 10);
-                            else {
-                                err = "Invalid hex digit in \\u escape";
-                                return false;
-                            }
-                        }
-                        if (code < 0x80) {
-                            out.push_back(static_cast<char>(code));
-                        } else if (code < 0x800) {
-                            out.push_back(static_cast<char>(0xC0 | (code >> 6)));
-                            out.push_back(static_cast<char>(0x80 | (code & 0x3F)));
-                        } else {
-                            out.push_back(static_cast<char>(0xE0 | (code >> 12)));
-                            out.push_back(static_cast<char>(0x80 | ((code >> 6) & 0x3F)));
-                            out.push_back(static_cast<char>(0x80 | (code & 0x3F)));
-                        }
-                        break;
-                    }
-                    default:
-                        err = "Unknown JSON escape sequence";
-                        return false;
-                }
-            } else {
-                out.push_back(c);
-            }
-        }
-        err = "Unterminated JSON string";
-        return false;
-    }
-
-    bool parseObject(JsonValue& out, std::string& err, int depth) {
-        if (depth > kMaxDepth) {
-            err = "JSON nesting depth exceeded";
-            return false;
-        }
-        if (!consume('{')) {
-            err = "Expected '{' in JSON object";
-            return false;
-        }
-        out = JsonValue{};
-        out.kind = JsonValue::Kind::Object;
-        skipWs();
-        if (consume('}')) return true;
-        while (true) {
-            skipWs();
-            std::string key;
-            if (!parseString(key, err)) return false;
-            skipWs();
-            if (!consume(':')) {
-                err = "Expected ':' after JSON key '" + key + "'";
-                return false;
-            }
-            skipWs();
-            JsonValue val;
-            if (!parseValue(val, err, depth + 1)) return false;
-            out.objVal[std::move(key)] = std::move(val);
-            skipWs();
-            if (consume(',')) continue;
-            if (consume('}')) break;
-            err = "Expected ',' or '}' in JSON object";
-            return false;
-        }
-        return true;
-    }
-
-    bool parseArray(JsonValue& out, std::string& err, int depth) {
-        if (depth > kMaxDepth) {
-            err = "JSON nesting depth exceeded";
-            return false;
-        }
-        if (!consume('[')) {
-            err = "Expected '[' in JSON array";
-            return false;
-        }
-        out = JsonValue{};
-        out.kind = JsonValue::Kind::Array;
-        skipWs();
-        if (consume(']')) return true;
-        while (true) {
-            skipWs();
-            JsonValue elem;
-            if (!parseValue(elem, err, depth + 1)) return false;
-            out.arrVal.push_back(std::move(elem));
-            skipWs();
-            if (consume(',')) continue;
-            if (consume(']')) break;
-            err = "Expected ',' or ']' in JSON array";
-            return false;
-        }
-        return true;
-    }
-
-    bool parseValue(JsonValue& out, std::string& err, int depth) {
-        skipWs();
-        char c = peek();
-        if (c == '{') return parseObject(out, err, depth);
-        if (c == '[') return parseArray(out, err, depth);
-        if (c == '"') {
-            out = JsonValue{};
-            out.kind = JsonValue::Kind::String;
-            return parseString(out.strVal, err);
-        }
-        if (s_.substr(pos_, 4) == "true") {
-            pos_ += 4;
-            out = JsonValue{};
-            out.kind = JsonValue::Kind::Bool;
-            out.boolVal = true;
-            return true;
-        }
-        if (s_.substr(pos_, 5) == "false") {
-            pos_ += 5;
-            out = JsonValue{};
-            out.kind = JsonValue::Kind::Bool;
-            out.boolVal = false;
-            return true;
-        }
-        if (s_.substr(pos_, 4) == "null") {
-            pos_ += 4;
-            out = JsonValue{};
-            out.kind = JsonValue::Kind::Null;
-            return true;
-        }
-        if (c == '-' || (c >= '0' && c <= '9')) {
-            const std::size_t start = pos_;
-            if (s_[pos_] == '-') ++pos_;
-            while (pos_ < s_.size() && std::isdigit(static_cast<unsigned char>(s_[pos_]))) ++pos_;
-            if (pos_ < s_.size() && s_[pos_] == '.') {
-                ++pos_;
-                while (pos_ < s_.size() && std::isdigit(static_cast<unsigned char>(s_[pos_]))) ++pos_;
-            }
-            if (pos_ < s_.size() && (s_[pos_] == 'e' || s_[pos_] == 'E')) {
-                ++pos_;
-                if (pos_ < s_.size() && (s_[pos_] == '+' || s_[pos_] == '-')) ++pos_;
-                while (pos_ < s_.size() && std::isdigit(static_cast<unsigned char>(s_[pos_]))) ++pos_;
-            }
-            std::string token(s_.substr(start, pos_ - start));
-            char* endPtr = nullptr;
-            double v = std::strtod(token.c_str(), &endPtr);
-            if (!endPtr || static_cast<std::size_t>(endPtr - token.c_str()) != token.size()) {
-                err = "Invalid JSON number: " + token;
-                return false;
-            }
-            out = JsonValue{};
-            out.kind = JsonValue::Kind::Number;
-            out.numVal = v;
-            return true;
-        }
-        err = "Unsupported or invalid JSON value";
-        return false;
-    }
-
-    std::string_view s_;
-    std::size_t pos_ = 0;
-};
-
-const JsonValue* getField(const JsonValue& obj, const std::string& key) {
-    if (!obj.isObject()) return nullptr;
-    auto it = obj.objVal.find(key);
-    return it == obj.objVal.end() ? nullptr : &it->second;
-}
-
-bool getOptionalString(const JsonValue& obj, const std::string& key, std::string& out) {
-    const JsonValue* v = getField(obj, key);
-    if (!v || !v->isString()) return false;
-    out = v->strVal;
-    return true;
-}
-
-bool getOptionalNumber(const JsonValue& obj, const std::string& key, double& out) {
-    const JsonValue* v = getField(obj, key);
-    if (!v || !v->isNumber()) return false;
-    out = v->numVal;
-    return true;
-}
-
-bool getOptionalBool(const JsonValue& obj, const std::string& key, bool& out) {
-    const JsonValue* v = getField(obj, key);
-    if (!v || !v->isBool()) return false;
-    out = v->boolVal;
-    return true;
-}
+using bng::host::JsonParser;
+using bng::host::JsonValue;
+using bng::host::JsonWriter;
+using bng::host::getField;
+using bng::host::getOptionalBool;
+using bng::host::getOptionalNumber;
+using bng::host::getOptionalString;
+using bng::host::jsonDouble;
+using bng::host::jsonNullableDouble;
+using bng::host::jsonNullableString;
+using bng::host::jsonNullableU32;
+using bng::host::jsonString;
 
 bool parseNumberMap(const JsonValue* val, std::map<std::string, double>& out,
                     const std::string& fieldName, std::string& err) {
@@ -502,7 +204,7 @@ struct Provenance {
     uint32_t seed = 0;
 };
 
-void appendProvenanceJson(std::ostringstream& oss, const Provenance& p) {
+void appendProvenanceJson(JsonWriter& oss, const Provenance& p) {
     oss << "{"
         << "\"network_free\":" << (p.networkFree ? "true" : "false") << ","
         << "\"engine_core\":" << jsonString(p.engineCore) << ","
@@ -510,16 +212,16 @@ void appendProvenanceJson(std::ostringstream& oss, const Provenance& p) {
         << "\"fallback_used\":" << (p.fallbackUsed ? "true" : "false") << ","
         << "\"truncated\":" << (p.truncated ? "true" : "false") << ","
         << "\"truncation_reason\":"
-        << (p.truncationReason.empty() ? "null" : jsonString(p.truncationReason)) << ","
+        << jsonNullableString(p.truncationReason) << ","
         << "\"last_valid_time\":"
-        << (p.hasLastValidTime ? jsonDouble(p.lastValidTime) : "null") << ","
+        << jsonNullableDouble(p.hasLastValidTime, p.lastValidTime) << ","
         << "\"phases_executed\":" << p.phasesExecuted << ","
         << "\"phases_requested\":" << p.phasesRequested << ","
         << "\"bng3_commit\":" << jsonString(BNG3_GIT_COMMIT) << ","
         << "\"abi_version\":" << BNG_HOST_ABI_VERSION << ","
         << "\"module\":" << jsonString(kModuleName) << ","
         << "\"solver\":" << jsonString(p.solver) << ","
-        << "\"seed\":" << (p.hasSeed ? std::to_string(p.seed) : "null")
+        << "\"seed\":" << jsonNullableU32(p.hasSeed, p.seed)
         << "}";
 }
 
@@ -536,7 +238,7 @@ struct DiagnosticItem {
     std::string entity;
 };
 
-void appendDiagnosticsJson(std::ostringstream& oss,
+void appendDiagnosticsJson(JsonWriter& oss,
                            const std::vector<DiagnosticItem>& diags) {
     oss << "[";
     for (std::size_t i = 0; i < diags.size(); ++i) {
@@ -600,7 +302,7 @@ std::string buildErrorJson(const std::string& op,
                            const Provenance& prov,
                            const std::vector<DiagnosticItem>& diags = {},
                            const std::vector<std::string>& warnings = {}) {
-    std::ostringstream oss;
+    JsonWriter oss;
     oss << "{"
         << "\"ok\":false,"
         << "\"status\":" << jsonString(status) << ","
@@ -634,7 +336,7 @@ std::string buildErrorJson(const std::string& op,
     return oss.str();
 }
 
-void appendStringArrayJson(std::ostringstream& oss, const std::vector<std::string>& items) {
+void appendStringArrayJson(JsonWriter& oss, const std::vector<std::string>& items) {
     oss << "[";
     for (std::size_t i = 0; i < items.size(); ++i) {
         if (i > 0) oss << ",";
@@ -643,7 +345,7 @@ void appendStringArrayJson(std::ostringstream& oss, const std::vector<std::strin
     oss << "]";
 }
 
-void appendNumberMapJson(std::ostringstream& oss, const std::map<std::string, double>& m) {
+void appendNumberMapJson(JsonWriter& oss, const std::map<std::string, double>& m) {
     oss << "{";
     bool first = true;
     for (const auto& [k, v] : m) {
@@ -654,7 +356,7 @@ void appendNumberMapJson(std::ostringstream& oss, const std::map<std::string, do
     oss << "}";
 }
 
-void appendParametersJson(std::ostringstream& oss, const bng::ast::Model& model) {
+void appendParametersJson(JsonWriter& oss, const bng::ast::Model& model) {
     oss << "[";
     const auto& params = model.getParameters().all();
     for (std::size_t i = 0; i < params.size(); ++i) {
@@ -667,7 +369,7 @@ void appendParametersJson(std::ostringstream& oss, const bng::ast::Model& model)
     oss << "]";
 }
 
-void appendActionYieldJson(std::ostringstream& oss,
+void appendActionYieldJson(JsonWriter& oss,
                            const bng::actions::ActionYield& y,
                            uint32_t sessionHandle) {
     oss << "{";
@@ -731,48 +433,51 @@ void appendActionYieldJson(std::ostringstream& oss,
 // ---------------------------------------------------------------------------
 
 std::unique_ptr<ResponseObject> handleHello() {
-    Provenance prov;
-    prov.networkFree = false;
-    prov.engineCore = "none";
-    prov.xmlBypassed = true;
-    prov.fallbackUsed = false;
-    prov.solver = "none";
+    static const std::string cachedHello = []() {
+        Provenance prov;
+        prov.networkFree = false;
+        prov.engineCore = "none";
+        prov.xmlBypassed = true;
+        prov.fallbackUsed = false;
+        prov.solver = "none";
 
-    std::ostringstream oss;
-    oss << "{"
-        << "\"ok\":true,"
-        << "\"status\":\"complete\","
-        << "\"op\":\"hello\","
-        << "\"abi_version\":" << BNG_HOST_ABI_VERSION << ","
-        << "\"module_kind\":" << jsonString(kModuleName) << ","
-        << "\"bng3_version\":" << jsonString(BNG3_VERSION_STRING) << ","
-        << "\"bng3_commit\":" << jsonString(BNG3_GIT_COMMIT) << ","
+        JsonWriter oss(512);
+        oss << "{"
+            << "\"ok\":true,"
+            << "\"status\":\"complete\","
+            << "\"op\":\"hello\","
+            << "\"abi_version\":" << BNG_HOST_ABI_VERSION << ","
+            << "\"module_kind\":" << jsonString(kModuleName) << ","
+            << "\"bng3_version\":" << jsonString(BNG3_VERSION_STRING) << ","
+            << "\"bng3_commit\":" << jsonString(BNG3_GIT_COMMIT) << ","
 #ifdef __EMSCRIPTEN__
-        << "\"target\":\"wasm32-emscripten\","
+            << "\"target\":\"wasm32-emscripten\","
 #else
-        << "\"target\":\"native\","
+            << "\"target\":\"native\","
 #endif
-        << "\"capabilities\":["
-        << "\"hello\",\"session_open\",\"session_validate\",\"session_update\","
-        << "\"session_generate_network\",\"session_run_actions\",\"session_resume\","
-        << "\"session_eval_observable\",\"session_parameter_scan\",\"session_export_text\""
-        << "],"
-        << "\"limits\":{"
-        << "\"max_species\":" << BNG_HOST_DEFAULT_MAX_SPECIES << ","
-        << "\"max_reactions\":" << BNG_HOST_DEFAULT_MAX_REACTIONS << ","
-        << "\"max_iterations\":" << BNG_HOST_DEFAULT_MAX_ITERATIONS << ","
-        << "\"max_sim_steps\":" << BNG_HOST_DEFAULT_MAX_SIM_STEPS << ","
-        << "\"max_events\":" << BNG_HOST_DEFAULT_MAX_EVENTS << ","
-        << "\"max_firing_events\":" << BNG_HOST_DEFAULT_MAX_FIRING_EVENTS << ","
-        << "\"max_scan_pts\":" << BNG_HOST_DEFAULT_MAX_SCAN_PTS
-        << "},"
-        << "\"buffers\":[],"
-        << "\"warnings\":[],"
-        << "\"diagnostics\":[],"
-        << "\"provenance\":";
-    appendProvenanceJson(oss, prov);
-    oss << "}";
-    return makeJsonResponse(oss.str());
+            << "\"capabilities\":["
+            << "\"hello\",\"session_open\",\"session_validate\",\"session_update\","
+            << "\"session_generate_network\",\"session_run_actions\",\"session_resume\","
+            << "\"session_eval_observable\",\"session_parameter_scan\",\"session_export_text\""
+            << "],"
+            << "\"limits\":{"
+            << "\"max_species\":" << BNG_HOST_DEFAULT_MAX_SPECIES << ","
+            << "\"max_reactions\":" << BNG_HOST_DEFAULT_MAX_REACTIONS << ","
+            << "\"max_iterations\":" << BNG_HOST_DEFAULT_MAX_ITERATIONS << ","
+            << "\"max_sim_steps\":" << BNG_HOST_DEFAULT_MAX_SIM_STEPS << ","
+            << "\"max_events\":" << BNG_HOST_DEFAULT_MAX_EVENTS << ","
+            << "\"max_firing_events\":" << BNG_HOST_DEFAULT_MAX_FIRING_EVENTS << ","
+            << "\"max_scan_pts\":" << BNG_HOST_DEFAULT_MAX_SCAN_PTS
+            << "},"
+            << "\"buffers\":[],"
+            << "\"warnings\":[],"
+            << "\"diagnostics\":[],"
+            << "\"provenance\":";
+        appendProvenanceJson(oss, prov);
+        oss << "}";
+        return oss.takeString();
+    }();
+    return makeJsonResponse(cachedHello);
 }
 
 std::unique_ptr<ResponseObject> handleSessionOpen(HostContext& ctx, const JsonValue& req) {
@@ -862,7 +567,7 @@ std::unique_ptr<ResponseObject> handleSessionOpen(HostContext& ctx, const JsonVa
 
     const uint32_t sessionHandle = storeSession(ctx, std::move(sess));
 
-    std::ostringstream oss;
+    JsonWriter oss;
     oss << "{"
         << "\"ok\":true,"
         << "\"status\":\"complete\","
@@ -1003,7 +708,7 @@ std::unique_ptr<ResponseObject> handleSessionValidate(HostContext& ctx, const Js
     }
 
     const bool valid = doc->valid() && !staticReport.hasErrors();
-    std::ostringstream oss;
+    JsonWriter oss;
     oss << "{"
         << "\"ok\":true,"
         << "\"status\":\"complete\","
@@ -1137,7 +842,7 @@ std::unique_ptr<ResponseObject> handleSessionUpdate(HostContext& ctx, const Json
     }
 
     const bool networkInvalidated = !sess->executor->state().network.has_value();
-    std::ostringstream oss;
+    JsonWriter oss;
     oss << "{"
         << "\"ok\":true,"
         << "\"status\":\"complete\","
@@ -1198,7 +903,7 @@ std::unique_ptr<ResponseObject> handleSessionGenerateNetwork(HostContext& ctx, c
             genAction.arguments["max_stoich"] =
                 std::to_string(static_cast<std::size_t>(maxStoichVal->numVal));
         } else if (maxStoichVal->isObject()) {
-            std::ostringstream ms;
+            JsonWriter ms;
             ms << "{";
             bool first = true;
             for (const auto& [k, v] : maxStoichVal->objVal) {
@@ -1253,7 +958,7 @@ std::unique_ptr<ResponseObject> handleSessionGenerateNetwork(HostContext& ctx, c
         obsNames.push_back(obs.getName());
     }
 
-    std::ostringstream oss;
+    JsonWriter oss;
     oss << "{"
         << "\"ok\":true,"
         << "\"status\":" << jsonString(prov.truncated ? "limit" : "complete") << ","
@@ -1528,7 +1233,7 @@ std::unique_ptr<ResponseObject> packExecutionResult(
     const auto& netOpt = sess.executor->state().network;
     const std::size_t reactionCount = netOpt.has_value() ? netOpt->reactions.size() : 0;
 
-    std::ostringstream oss;
+    JsonWriter oss;
     oss << "{"
         << "\"ok\":true,"
         << "\"status\":" << jsonString(status) << ","
@@ -1616,11 +1321,9 @@ std::unique_ptr<ResponseObject> packExecutionResult(
             << "\"row_count\":" << pr.rowCount << ","
             << "\"truncated\":" << (ph.odeResult.truncated ? "true" : "false") << ","
             << "\"truncation_reason\":"
-            << (ph.odeResult.truncationReason.empty()
-                    ? "null"
-                    : jsonString(ph.odeResult.truncationReason))
+            << jsonNullableString(ph.odeResult.truncationReason)
             << ",\"last_valid_time\":" << jsonDouble(phLastTime)
-            << ",\"seed\":" << (ph.seed ? std::to_string(*ph.seed) : "null")
+            << ",\"seed\":" << jsonNullableU32(ph.seed.has_value(), ph.seed.value_or(0))
             << "}";
     }
     oss << "],\"buffers\":[";
@@ -1773,7 +1476,7 @@ bng::ast::Action buildOnePhaseSimulateAction(const JsonValue& phaseOpts) {
     }
     if (const JsonValue* st = getField(phaseOpts, "sample_times");
         st && st->isArray() && !st->arrVal.empty()) {
-        std::ostringstream arr;
+        JsonWriter arr;
         arr << "[";
         for (std::size_t i = 0; i < st->arrVal.size(); ++i) {
             if (i > 0) arr << ",";
@@ -1945,7 +1648,7 @@ std::unique_ptr<ResponseObject> handleSessionEvalObservable(HostContext& ctx, co
             }
         }
 
-        std::ostringstream oss;
+        JsonWriter oss;
         oss << "{"
             << "\"ok\":true,"
             << "\"status\":\"complete\","
@@ -2267,7 +1970,7 @@ std::unique_ptr<ResponseObject> handleSessionParameterScan(HostContext& ctx, con
     const bool allFailed = pointErrors.size() == pointCount;
     const std::string status = allFailed ? "failed" : (anyTruncated ? "limit" : "complete");
 
-    std::ostringstream oss;
+    JsonWriter oss;
     oss << "{"
         << "\"ok\":" << (allFailed ? "false" : "true") << ","
         << "\"status\":" << jsonString(status) << ","
@@ -2408,7 +2111,7 @@ std::unique_ptr<ResponseObject> handleSessionExportText(HostContext& ctx, const 
     resp->buffers.emplace_back();  // placeholder for Buffer 0
     resp->buffers.emplace_back(text.begin(), text.end());
 
-    std::ostringstream oss;
+    JsonWriter oss;
     oss << "{"
         << "\"ok\":true,"
         << "\"status\":\"complete\","
