@@ -12,7 +12,30 @@
 #include <optional>
 #include <vector>
 
+#if defined(_MSC_VER) && (defined(_M_X64) || defined(_M_ARM64))
+#include <intrin.h>
+#endif
+
 namespace nfnext {
+
+namespace detail {
+inline unsigned ctz64(std::uint64_t x) noexcept {
+#if defined(__GNUC__) || defined(__clang__)
+    return static_cast<unsigned>(__builtin_ctzll(x));
+#elif defined(_MSC_VER) && (defined(_M_X64) || defined(_M_ARM64))
+    unsigned long idx = 0;
+    _BitScanForward64(&idx, x);
+    return static_cast<unsigned>(idx);
+#else
+    unsigned n = 0;
+    while ((x & 1ULL) == 0ULL) {
+        x >>= 1;
+        ++n;
+    }
+    return n;
+#endif
+}
+} // namespace detail
 
 // O(1)-per-event incremental candidate and simple-bond match index driven by
 // GenericGraphState dirty-slot tracking. Preserves exact match sets and counts
@@ -882,7 +905,7 @@ public:
                     const std::uint64_t siteBits = dmask & ((1ULL << 59) - 1ULL);
                     std::uint64_t bits = siteBits;
                     while (bits != 0) {
-                        const unsigned s = static_cast<unsigned>(__builtin_ctzll(bits));
+                        const unsigned s = detail::ctz64(bits);
                         bits &= bits - 1;
                         if (s >= bySite.size()) continue;
                         for (const auto listId : bySite[s]) {
@@ -943,7 +966,7 @@ public:
                         const auto& bySiteA = bond_a_by_type_site_[newType];
                         std::uint64_t bits = dmask & ((1ULL << 59) - 1ULL);
                         while (bits != 0) {
-                            const unsigned s = static_cast<unsigned>(__builtin_ctzll(bits));
+                            const unsigned s = detail::ctz64(bits);
                             bits &= bits - 1;
                             if (s >= bySiteA.size()) continue;
                             for (const auto blId : bySiteA[s]) {
@@ -985,7 +1008,7 @@ public:
                         const auto& bySiteB = bond_b_by_type_site_[newType];
                         std::uint64_t bits = dmask & ((1ULL << 59) - 1ULL);
                         while (bits != 0) {
-                            const unsigned s = static_cast<unsigned>(__builtin_ctzll(bits));
+                            const unsigned s = detail::ctz64(bits);
                             bits &= bits - 1;
                             if (s >= bySiteB.size()) continue;
                             for (const auto blId : bySiteB[s]) syncBondB(blId);

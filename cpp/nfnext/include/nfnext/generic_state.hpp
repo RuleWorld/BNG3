@@ -88,7 +88,7 @@ public:
         if (!complex_tracking_) ensureComplexTracking();
     }
     std::uint32_t complexIdAtSlot(std::uint32_t slot) const {
-        if (__builtin_expect(!complex_tracking_, 0)) ensureComplexTracking();
+        if (!complex_tracking_) ensureComplexTracking();
         return complex_id_[slot];
     }
     bool anySiteBound(ParticleId id) const noexcept {
