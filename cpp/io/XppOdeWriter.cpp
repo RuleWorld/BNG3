@@ -3,6 +3,7 @@
 #include <algorithm>
 #include <cctype>
 #include <cmath>
+#include <filesystem>
 #include <iomanip>
 #include <map>
 #include <set>
@@ -77,7 +78,7 @@ std::string renderExprToXpp(
     const std::unordered_map<std::string, std::size_t>& obsIndex,
     const std::unordered_map<std::string, const ast::Function*>& funcMap,
     const std::unordered_set<std::string>& localArgs,
-    const std::string& modelSourcePath,
+    const std::filesystem::path& modelSourcePath,
     std::set<std::string>& usedObservables,
     std::set<std::string>& usedFunctions,
     bool& timeDependent,
@@ -341,7 +342,7 @@ std::string XppOdeWriter::write(
     std::set<std::string> usedObservables;
     std::set<std::string> usedFunctions;
     bool timeDependent = false;
-    const std::string& modelSourcePath = model.getSourcePath();
+    const std::filesystem::path& modelSourcePath = model.getSourcePath();
 
     struct RhsTerm {
         double coeff = 0.0;
