@@ -23,6 +23,7 @@
 #include <filesystem>
 #include <iostream>
 #include <limits>
+#include <set>
 
 using namespace nfnext;
 
@@ -555,6 +556,112 @@ int main() {
             verifyBond(bid0, b0);
             verifyBond(bid1, b1);
             verifyBond(bid2, b2);
+        }
+    }
+    // Randomized equivalence test for incremental complexId, sameComplex, cyclomaticNumber, and stillConnectedWithoutBond.
+    {
+        ModelIR m;
+        m.molecule_types.push_back(MoleculeTypeIR{0, "M", {
+            {"a", {}}, {"b", {}}, {"c", {}}, {"d", {}}
+        }});
+        GenericGraphState st(m);
+        for (int i = 0; i < 16; ++i) st.create(0);
+
+        auto bruteComplexId = [&](ParticleId start) -> std::uint32_t {
+            std::vector<ParticleId> members;
+            st.complexMembers(start, members);
+            std::uint32_t mn = start.index;
+            for (const auto p : members) mn = std::min(mn, p.index);
+            return mn;
+        };
+        auto bruteCyclomatic = [&]() -> std::size_t {
+            const auto live = st.liveParticles();
+            std::size_t V = live.size();
+            std::size_t halfE = 0;
+            std::set<std::uint32_t> comps;
+            for (const auto p : live) {
+                comps.insert(bruteComplexId(p));
+                for (std::uint16_t s = 0; s < 4; ++s) {
+                    if (st.bound(p, s)) ++halfE;
+                }
+            }
+            const std::size_t E = halfE / 2;
+            const std::size_t C = comps.size();
+            assert(E + C >= V);
+            return E + C - V;
+        };
+        auto bruteConnectedWithout = [&](ParticleId a, std::uint16_t sa, ParticleId b, std::uint16_t sb) -> bool {
+            if (a == b) return true;
+            std::set<std::uint32_t> vis;
+            std::vector<ParticleId> q{a};
+            vis.insert(a.index);
+            for (std::size_t h = 0; h < q.size(); ++h) {
+                const auto cur = q[h];
+                for (std::uint16_t s = 0; s < 4; ++s) {
+                    if ((cur == a && s == sa) || (cur == b && s == sb)) continue;
+                    if (!st.bound(cur, s)) continue;
+                    const auto nb = st.bond(cur, s).particle;
+                    if (nb == b) return true;
+                    if (vis.insert(nb.index).second) q.push_back(nb);
+                }
+            }
+            return false;
+        };
+
+        std::uint64_t rngState = 0xDEADBEEF01234567ULL;
+        auto nextRand = [&]() -> std::uint64_t {
+            rngState ^= rngState << 13;
+            rngState ^= rngState >> 7;
+            rngState ^= rngState << 17;
+            return rngState;
+        };
+
+        for (int step = 0; step < 400; ++step) {
+            const auto live = st.liveParticles();
+            const int op = static_cast<int>(nextRand() % 10);
+            if (op == 0 || live.size() < 4) {
+                st.create(0);
+            } else if (op == 1 && live.size() > 8) {
+                st.destroy(live[nextRand() % live.size()]);
+            } else if (op <= 6) {
+                // Bind (including occasional self-bonds and multi-bonds/cycles)
+                const auto p1 = live[nextRand() % live.size()];
+                const auto p2 = live[nextRand() % live.size()];
+                const std::uint16_t s1 = static_cast<std::uint16_t>(nextRand() % 4);
+                const std::uint16_t s2 = static_cast<std::uint16_t>(nextRand() % 4);
+                if (!(p1 == p2 && s1 == s2) && !st.bound(p1, s1) && !st.bound(p2, s2)) {
+                    st.bind(p1, s1, p2, s2);
+                }
+            } else {
+                const auto p = live[nextRand() % live.size()];
+                for (std::uint16_t s = 0; s < 4; ++s) {
+                    if (st.bound(p, s)) { st.unbind(p, s); break; }
+                }
+            }
+
+            const auto nowLive = st.liveParticles();
+            const std::size_t expCyc = bruteCyclomatic();
+            assert(st.cyclomaticNumber() == expCyc);
+            assert(st.hasNoCycles() == (expCyc == 0));
+            assert(st.hasCycleInCurrentState() == (expCyc > 0));
+            for (const auto p : nowLive) {
+                const auto expCid = bruteComplexId(p);
+                assert(st.complexId(p) == expCid);
+                assert(st.complexIdAtSlot(p.index) == expCid);
+            }
+            for (std::size_t i = 0; i < nowLive.size(); ++i) {
+                for (std::size_t j = i; j < nowLive.size(); ++j) {
+                    assert(st.sameComplex(nowLive[i], nowLive[j]) ==
+                           (bruteComplexId(nowLive[i]) == bruteComplexId(nowLive[j])));
+                }
+                for (std::uint16_t s = 0; s < 4; ++s) {
+                    if (st.bound(nowLive[i], s)) {
+                        const auto b = st.bond(nowLive[i], s);
+                        assert(st.stillConnectedWithoutBond(nowLive[i], s, b.particle, b.site) ==
+                               bruteConnectedWithout(nowLive[i], s, b.particle, b.site));
+                    }
+                }
+            }
         }
     }
     std::cout << "nfnext tests: PASS\n";

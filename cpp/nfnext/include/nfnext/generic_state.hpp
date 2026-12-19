@@ -77,14 +77,11 @@ public:
     std::uint16_t boundSiteCountAtSlot(std::uint32_t slot) const noexcept {
         return bound_site_counts_[slot];
     }
-    std::uint32_t complexIdAtSlot(std::uint32_t slot) const {
-        if (bound_site_counts_[slot] == 0) return slot;
-        if (slot < complex_id_version_.size() &&
-            complex_id_version_[slot] == topology_version_) {
-            return complex_id_cache_[slot];
-        }
-        return complexId(particleAtSlot(slot));
+    std::uint32_t complexIdAtSlot(std::uint32_t slot) const noexcept {
+        return complex_id_[slot];
     }
+    std::size_t cyclomaticNumber() const noexcept { return cyclomatic_number_; }
+    bool hasNoCycles() const noexcept { return cyclomatic_number_ == 0; }
     bool anySiteBound(ParticleId id) const noexcept {
         return alive(id) && bound_site_counts_[id.index] != 0;
     }
@@ -138,6 +135,8 @@ private:
     void requireSite(ParticleId id, std::uint16_t site) const;
     std::uint16_t typeSiteCount(TypeId type) const;
     std::uint32_t nextBfsEpoch() const;
+    void relabelComponentFrom(ParticleId start, std::uint32_t newCid);
+    std::uint32_t recomputeComponentMin(ParticleId start, ParticleId* checkTarget = nullptr, bool* reachedTarget = nullptr);
 
     const ModelIR* model_;
     std::uint16_t stride_{0};
@@ -156,9 +155,8 @@ private:
     mutable std::vector<std::uint32_t> bfs_stamp_;
     mutable std::uint32_t bfs_epoch_{0};
     mutable std::vector<ParticleId> bfs_queue_;
-    std::uint64_t topology_version_{1};
-    mutable std::vector<std::uint32_t> complex_id_cache_;
-    mutable std::vector<std::uint64_t> complex_id_version_;
+    std::vector<std::uint32_t> complex_id_;
+    std::size_t cyclomatic_number_{0};
     bool dirty_tracking_{false};
     std::vector<std::uint32_t> dirty_slots_;
     std::vector<std::uint32_t> dirty_stamp_;
