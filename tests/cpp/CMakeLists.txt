@@ -625,7 +625,7 @@ target_link_libraries(test_in_memory_action_executor PRIVATE
 catch_discover_tests(test_in_memory_action_executor)
 
 # test_analysis_interchange — PR-B4 interchange writers/readers & scientific analyzers
-add_executable(test_analysis_interchange test_analysis_interchange.cpp)
+add_executable(test_analysis_interchange test_analysis_interchange.cpp test_analysis_math.cpp)
 target_include_directories(test_analysis_interchange PRIVATE
     ${CMAKE_SOURCE_DIR}/cpp
     ${CMAKE_SOURCE_DIR}/cpp/nfsim/NFinput/TinyXML

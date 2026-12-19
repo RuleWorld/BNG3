@@ -10,6 +10,16 @@
 
 namespace bng::analysis {
 
+namespace {
+
+// Avoid cancellation near equality and overflow for widely separated samples.
+double logDecline(double high, double low) {
+    return low >= 0.5 * high ? std::log1p((high - low) / low)
+                             : std::log(high) - std::log(low);
+}
+
+} // namespace
+
 NcaResult NcaAnalyzer::analyze(
     const std::vector<double>& times,
     const std::vector<double>& concs,
@@ -19,8 +29,11 @@ NcaResult NcaAnalyzer::analyze(
     }
 
     const std::size_t n = times.size();
-    for (std::size_t i = 1; i < n; ++i) {
-        if (times[i] < times[i - 1]) {
+    for (std::size_t i = 0; i < n; ++i) {
+        if (!std::isfinite(times[i]) || !std::isfinite(concs[i]) || concs[i] < 0.0) {
+            throw std::runtime_error("NcaAnalyzer: expected finite times and finite nonnegative concentrations");
+        }
+        if (i > 0 && times[i] < times[i - 1]) {
             throw std::runtime_error("NcaAnalyzer: times must be non-decreasing");
         }
     }
@@ -57,11 +70,16 @@ NcaResult NcaAnalyzer::analyze(
         const double c2 = concs[i];
         const double t1 = times[i - 1];
         const double t2 = times[i];
-        if (options.linearUpLogDown && i > peakIdx && c1 > 0.0 && c2 > 0.0 && c2 < c1) {
-            const double lnRatio = std::log(c1 / c2);
-            res.auc0Last += dt * (c1 - c2) / lnRatio;
-            res.aumc0Last += dt * (t1 * c1 - t2 * c2) / lnRatio -
-                             (dt * dt) * (c1 - c2) / (lnRatio * lnRatio);
+        if (options.linearUpLogDown && c2 > 0.0 && c2 < c1) {
+            // C(t1 + u*dt) = c1 exp(-x*u). Integrate C and u*C on [0,1].
+            const double x = logDecline(c1, c2);
+            const double mean = (c1 - c2) / x;
+            // (mean - c2) / x loses precision for nearly equal concentrations.
+            const double moment = x < 1e-3
+                ? c1 * (0.5 + x * (-1.0 / 3.0 + x * (0.125 - x / 30.0)))
+                : (mean - c2) / x;
+            res.auc0Last += dt * mean;
+            res.aumc0Last += dt * (t1 * mean + dt * moment);
         } else {
             res.auc0Last += 0.5 * (c1 + c2) * dt;
             res.aumc0Last += 0.5 * (t1 * c1 + t2 * c2) * dt;
@@ -129,7 +147,7 @@ NcaResult NcaAnalyzer::analyze(
         concs[lastPositiveIdx] > 0.0 && concs[lastPositiveIdx - 1] > concs[lastPositiveIdx]) {
         const double dt = times[lastPositiveIdx] - times[lastPositiveIdx - 1];
         if (dt > 0.0) {
-            res.lambdaZ = std::log(concs[lastPositiveIdx - 1] / concs[lastPositiveIdx]) / dt;
+            res.lambdaZ = logDecline(concs[lastPositiveIdx - 1], concs[lastPositiveIdx]) / dt;
             res.lambdaZR2 = 1.0;
             res.terminalPointsUsed = 2;
             res.terminalPhaseValid = true;
@@ -152,8 +170,8 @@ NcaResult NcaAnalyzer::analyze(
             res.vss = res.clF * res.mrt;
         }
         if (options.intervalTau > 0.0) {
-            const double denom = 1.0 - std::exp(-res.lambdaZ * options.intervalTau);
-            if (denom > 1e-12) res.accumulationRatio = 1.0 / denom;
+            const double denom = -std::expm1(-res.lambdaZ * options.intervalTau);
+            if (denom > 0.0) res.accumulationRatio = 1.0 / denom;
         }
     } else {
         res.auc0Inf = res.auc0Last;
