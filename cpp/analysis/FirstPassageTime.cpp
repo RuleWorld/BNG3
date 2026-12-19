@@ -3,11 +3,13 @@
 #include <algorithm>
 #include <cmath>
 #include <numeric>
+#include <optional>
 #include <random>
 #include <sstream>
 #include <stdexcept>
 #include <unordered_map>
 
+#include "engine/DelayedSemanticsGuard.hpp"
 #include "engine/OdeIntegrator.hpp"
 #include "io/JsonUtils.hpp"
 
@@ -15,98 +17,61 @@ namespace bng::analysis {
 
 namespace {
 
-struct CompiledSsaModel {
-    std::size_t nS = 0;
-    std::size_t nR = 0;
-    std::vector<double> initialCounts;
-    std::vector<bool> fixedSpecies;
-    std::vector<double> rateConstants;
-    std::vector<std::vector<std::size_t>> reactants;
-    std::vector<std::vector<std::size_t>> products;
-    std::vector<std::string> reactionNames;
-    std::vector<std::string> observableNames;
-    // observableWeights[obsIdx] = list of (speciesIdx, weight)
-    std::vector<std::vector<std::pair<std::size_t, double>>> observableWeights;
-};
-
-CompiledSsaModel compileSsaModel(
-    const ast::Model& model,
-    const engine::GeneratedNetwork& network) {
-    CompiledSsaModel cm;
-    cm.nS = network.species.size();
-    cm.nR = network.reactions.size();
-
-    engine::OdeIntegrator integ(model, network);
-    const auto& compiledRxns = integ.getCompiledReactions();
-    cm.fixedSpecies = integ.getFixedSpecies();
-    cm.initialCounts.resize(cm.nS, 0.0);
-    for (std::size_t i = 0; i < cm.nS; ++i) {
-        cm.initialCounts[i] = std::max(0.0, network.species.get(i).getAmount());
+// These analyses simulate a time-homogeneous jump process. A clock, event
+// or delayed completion can change the state or hazard between successive draws.
+std::vector<double> initialState(const ast::Model& model,
+                                 const engine::GeneratedNetwork& network,
+                                 const engine::OdeIntegrator& integrator) {
+    engine::requireNoDelayedSemantics(model, network, "direct SSA analysis");
+    if (!model.getEvents().empty()) {
+        throw std::runtime_error("Direct SSA analysis does not support native events");
     }
-
-    const auto coeffs = integ.evaluateRateCoefficients(0.0, cm.initialCounts.data());
-    cm.rateConstants.resize(cm.nR, 0.0);
-    cm.reactants.resize(cm.nR);
-    cm.products.resize(cm.nR);
-    cm.reactionNames.resize(cm.nR);
-    const auto& allRxns = network.reactions.all();
-    for (std::size_t r = 0; r < cm.nR; ++r) {
-        cm.rateConstants[r] = (r < coeffs.size()) ? std::max(0.0, coeffs[r]) : 0.0;
-        cm.reactants[r] = compiledRxns[r].reactantIndices;
-        cm.products[r] = compiledRxns[r].productIndices;
-        cm.reactionNames[r] = !allRxns[r].getOriginRuleName().empty()
-            ? allRxns[r].getOriginRuleName()
-            : ("rxn_" + std::to_string(r));
-    }
-
-    // Use OdeIntegrator's precompiled observable groups directly
-    const auto& groups = integ.getCompiledGroups();
-    if (groups.empty()) {
-        for (std::size_t i = 0; i < cm.nS; ++i) {
-            cm.observableNames.push_back(network.species.get(i).canonicalName());
-            cm.observableWeights.push_back({{i, 1.0}});
-        }
-    } else {
-        for (const auto& g : groups) {
-            cm.observableNames.push_back(g.name);
-            cm.observableWeights.push_back(g.entries);
+    std::vector<double> state(network.species.size());
+    for (std::size_t i = 0; i < state.size(); ++i) {
+        state[i] = network.species.get(i).getAmount();
+        if (!std::isfinite(state[i]) || state[i] < 0) {
+            throw std::runtime_error("Direct SSA analysis requires finite nonnegative initial counts");
         }
     }
-    return cm;
+    for (const auto& rxn : integrator.getCompiledReactions()) {
+        if (rxn.isTimeDependent || rxn.isRateRuleChannel) {
+            throw std::runtime_error("Direct SSA analysis requires time-independent jump rates");
+        }
+        // Match the native SSA convention for participating discrete species.
+        for (auto i : rxn.reactantIndices) state[i] = std::round(state[i]);
+        for (auto i : rxn.productIndices) state[i] = std::round(state[i]);
+    }
+    return state;
 }
 
-double computePropensity(
-    double rate,
-    const std::vector<std::size_t>& reactants,
-    const std::vector<double>& state) {
-    // Note: OdeIntegrator::evaluateRateCoefficients already includes statFactor
-    // (e.g., 1/m! for m identical reactants), so SSA propensity uses falling factorial
-    // x*(x-1)*...*(x-m+1) without dividing by m! a second time.
-    if (rate <= 0.0) return 0.0;
-    if (reactants.empty()) return rate;
-    if (reactants.size() == 1) {
-        return rate * state[reactants[0]];
+std::optional<std::size_t> advance(const engine::OdeIntegrator& integrator,
+                                   std::vector<double>& state, std::vector<double>& propensities,
+                                   double& time, double horizon, std::size_t remaining,
+                                   std::mt19937_64& rng) {
+    integrator.evaluateSsaPropensities(time, state, propensities);
+    const double total = std::accumulate(propensities.begin(), propensities.end(), 0.0);
+    if (!std::isfinite(total)) throw std::runtime_error("Non-finite total SSA propensity");
+    if (total <= 0.0) return std::nullopt;
+
+    std::uniform_real_distribution<double> u01(0.0, 1.0);
+    double u;
+    do { u = u01(rng); } while (u == 0.0);
+    time -= std::log(u) / total;
+    if (time > horizon) return std::nullopt;
+    if (remaining == 0) throw std::runtime_error("SSA analysis event limit reached before horizon");
+
+    const double target = std::min(u01(rng) * total, std::nextafter(total, 0.0));
+    double cumulative = 0.0;
+    for (std::size_t r = 0; r < propensities.size(); ++r) {
+        cumulative += propensities[r];
+        if (cumulative <= target) continue;
+        const auto& rxn = integrator.getCompiledReactions()[r];
+        const auto& fixed = integrator.getFixedSpecies();
+        for (auto i : rxn.reactantIndices) if (!fixed[i]) state[i] -= 1.0;
+        for (auto i : rxn.productIndices) if (!fixed[i]) state[i] += 1.0;
+        return r;
     }
-    if (reactants.size() == 2) {
-        const std::size_t r0 = reactants[0], r1 = reactants[1];
-        if (r0 == r1) {
-            const double x = state[r0];
-            return (x >= 2.0) ? (rate * x * (x - 1.0)) : 0.0;
-        }
-        return rate * state[r0] * state[r1];
-    }
-    // General higher-order mass action with duplicate-reactant falling factorial
-    std::unordered_map<std::size_t, int> mult;
-    for (std::size_t ri : reactants) mult[ri] += 1;
-    double prop = rate;
-    for (const auto& [idx, m] : mult) {
-        double x = state[idx];
-        for (int k = 0; k < m; ++k) {
-            if (x - static_cast<double>(k) <= 0.0) return 0.0;
-            prop *= (x - static_cast<double>(k));
-        }
-    }
-    return prop;
+    throw std::runtime_error("SSA analysis could not select a reaction");
 }
 
 bool checkThreshold(double val, double threshold, const std::string& cmp) {
@@ -114,7 +79,7 @@ bool checkThreshold(double val, double threshold, const std::string& cmp) {
     if (cmp == ">") return val > threshold;
     if (cmp == "<=") return val <= threshold;
     if (cmp == "<") return val < threshold;
-    return val >= threshold;
+    throw std::runtime_error("FirstPassageTime: invalid threshold comparison");
 }
 
 double sortedQuantile(const std::vector<double>& sorted, double p) {
@@ -138,41 +103,39 @@ FirstPassageTimeResult FirstPassageTime::analyze(
     res.comparison = options.comparison;
     res.totalTrajectories = options.numTrajectories;
 
-    const auto cm = compileSsaModel(model, network);
-    engine::OdeIntegrator dynInteg(model, network);
-    const bool dynamicRates = dynInteg.hasFunctionalRates();
+    if (!std::isfinite(options.tMax) || options.tMax < 0.0 ||
+        !std::isfinite(options.threshold) || options.numTrajectories == 0) {
+        throw std::runtime_error("FirstPassageTime: invalid horizon, threshold or trajectory count");
+    }
+    engine::OdeIntegrator integrator(model, network);
+    const auto initial = initialState(model, network, integrator);
+    const auto& groups = integrator.getCompiledGroups();
+    const std::size_t count = groups.empty() ? initial.size() : groups.size();
     std::size_t obsIdx = 0;
-    bool foundObs = false;
-    for (std::size_t i = 0; i < cm.observableNames.size(); ++i) {
-        if (cm.observableNames[i] == options.observableName) {
-            obsIdx = i;
-            foundObs = true;
-            break;
+    if (!options.observableName.empty()) {
+        while (obsIdx < count) {
+            const auto& name = groups.empty() ? network.species.get(obsIdx).canonicalName()
+                                              : groups[obsIdx].name;
+            if (name == options.observableName) break;
+            ++obsIdx;
         }
     }
-    if (!foundObs && !options.observableName.empty()) {
+    if (obsIdx >= count) {
         throw std::runtime_error("FirstPassageTime: unknown observable '" + options.observableName + "'");
     }
-
-    auto evalObs = [&](const std::vector<double>& state) -> double {
+    auto evalObs = [&](const std::vector<double>& state) {
+        if (groups.empty()) return state[obsIdx];
         double v = 0.0;
-        if (obsIdx < cm.observableWeights.size()) {
-            for (const auto& [sIdx, w] : cm.observableWeights[obsIdx]) {
-                v += w * state[sIdx];
-            }
-        }
+        for (const auto& [sIdx, w] : groups[obsIdx].entries) v += w * state[sIdx];
         return v;
     };
 
-    std::vector<double> propensities(cm.nR, 0.0);
-    std::vector<double> state(cm.nS, 0.0);
+    std::vector<double> propensities;
     res.hittingTimes.reserve(options.numTrajectories);
 
     for (std::size_t traj = 0; traj < options.numTrajectories; ++traj) {
         std::mt19937_64 rng(options.seed + traj * 1000003ULL);
-        std::uniform_real_distribution<double> u01(0.0, 1.0);
-
-        state = cm.initialCounts;
+        auto state = initial;
         double t = 0.0;
 
         if (checkThreshold(evalObs(state), options.threshold, options.comparison)) {
@@ -180,40 +143,9 @@ FirstPassageTimeResult FirstPassageTime::analyze(
             continue;
         }
 
-        for (std::size_t step = 0; step < options.maxEventsPerTrajectory && t < options.tMax; ++step) {
-            std::vector<double> stepRates;
-            const auto& activeRates = dynamicRates
-                ? (stepRates = dynInteg.evaluateRateCoefficients(t, state.data()))
-                : cm.rateConstants;
-            double a0 = 0.0;
-            for (std::size_t r = 0; r < cm.nR; ++r) {
-                const double rate = (r < activeRates.size()) ? std::max(0.0, activeRates[r]) : 0.0;
-                propensities[r] = computePropensity(rate, cm.reactants[r], state);
-                a0 += propensities[r];
-            }
-            if (a0 <= 0.0) break;
-
-            double r1 = u01(rng);
-            if (r1 <= 0.0) r1 = 1e-16;
-            const double dt = -std::log(r1) / a0;
-            t += dt;
-            if (t > options.tMax) break;
-
-            const double target = u01(rng) * a0;
-            double acc = 0.0;
-            std::size_t chosen = cm.nR - 1;
-            for (std::size_t r = 0; r < cm.nR; ++r) {
-                acc += propensities[r];
-                if (acc >= target) { chosen = r; break; }
-            }
-
-            for (const std::size_t ri : cm.reactants[chosen]) {
-                if (!cm.fixedSpecies[ri]) state[ri] = std::max(0.0, state[ri] - 1.0);
-            }
-            for (const std::size_t pi : cm.products[chosen]) {
-                if (!cm.fixedSpecies[pi]) state[pi] += 1.0;
-            }
-
+        for (std::size_t step = 0; t < options.tMax; ++step) {
+            if (!advance(integrator, state, propensities, t, options.tMax,
+                         options.maxEventsPerTrajectory - step, rng)) break;
             if (checkThreshold(evalObs(state), options.threshold, options.comparison)) {
                 res.hittingTimes.push_back(t);
                 break;
@@ -222,13 +154,11 @@ FirstPassageTimeResult FirstPassageTime::analyze(
     }
 
     res.absorbedCount = res.hittingTimes.size();
-    res.absorbedFraction = (options.numTrajectories > 0)
-        ? static_cast<double>(res.absorbedCount) / static_cast<double>(options.numTrajectories)
-        : 0.0;
+    res.absorbedFraction = static_cast<double>(res.absorbedCount) / options.numTrajectories;
 
-    if (!res.hittingTimes.empty()) {
-        std::vector<double> sorted = res.hittingTimes;
-        std::sort(sorted.begin(), sorted.end());
+    std::vector<double> sorted = res.hittingTimes;
+    std::sort(sorted.begin(), sorted.end());
+    if (!sorted.empty()) {
         double sum = 0.0;
         for (double v : sorted) sum += v;
         res.mean = sum / static_cast<double>(sorted.size());
@@ -243,18 +173,18 @@ FirstPassageTimeResult FirstPassageTime::analyze(
         res.median = sortedQuantile(sorted, 0.50);
         res.q75 = sortedQuantile(sorted, 0.75);
         res.q90 = sortedQuantile(sorted, 0.90);
+    }
 
-        const std::size_t nCurve = std::max<std::size_t>(options.survivalCurvePoints, 2);
-        res.survivalTimes.resize(nCurve);
-        res.survivalProbabilities.resize(nCurve);
-        for (std::size_t i = 0; i < nCurve; ++i) {
-            const double ti = options.tMax * static_cast<double>(i) / static_cast<double>(nCurve - 1);
-            res.survivalTimes[i] = ti;
-            const auto it = std::upper_bound(sorted.begin(), sorted.end(), ti);
-            const std::size_t absorbedByT = static_cast<std::size_t>(it - sorted.begin());
-            res.survivalProbabilities[i] =
-                1.0 - static_cast<double>(absorbedByT) / static_cast<double>(options.numTrajectories);
-        }
+    const std::size_t nCurve = std::max<std::size_t>(options.survivalCurvePoints, 2);
+    res.survivalTimes.resize(nCurve);
+    res.survivalProbabilities.resize(nCurve);
+    for (std::size_t i = 0; i < nCurve; ++i) {
+        const double ti = options.tMax * (static_cast<double>(i) / static_cast<double>(nCurve - 1));
+        res.survivalTimes[i] = ti;
+        const auto it = std::upper_bound(sorted.begin(), sorted.end(), ti);
+        const std::size_t absorbedByT = static_cast<std::size_t>(it - sorted.begin());
+        res.survivalProbabilities[i] =
+            1.0 - static_cast<double>(absorbedByT) / static_cast<double>(options.numTrajectories);
     }
     return res;
 }
@@ -264,17 +194,22 @@ ReactionInfoResult FirstPassageTime::analyzeReactionInformation(
     const engine::GeneratedNetwork& network,
     const ReactionInfoOptions& options) {
     ReactionInfoResult res;
-    const auto cm = compileSsaModel(model, network);
-    if (cm.nR == 0) return res;
-    engine::OdeIntegrator dynInteg(model, network);
-    const bool dynamicRates = dynInteg.hasFunctionalRates();
+    if (!std::isfinite(options.tEnd) || options.tEnd <= 0.0) {
+        throw std::runtime_error("Reaction information requires a finite positive horizon");
+    }
+    engine::OdeIntegrator integrator(model, network);
+    auto state = initialState(model, network, integrator);
+    const auto& reactions = network.reactions.all();
+    if (reactions.empty()) return res;
 
     // Group reactions by channel (origin rule name)
     std::unordered_map<std::string, std::size_t> channelMap;
-    std::vector<std::size_t> rxnToChannel(cm.nR, 0);
-    for (std::size_t r = 0; r < cm.nR; ++r) {
-        auto [it, inserted] = channelMap.emplace(cm.reactionNames[r], res.channelNames.size());
-        if (inserted) res.channelNames.push_back(cm.reactionNames[r]);
+    std::vector<std::size_t> rxnToChannel(reactions.size(), 0);
+    for (std::size_t r = 0; r < reactions.size(); ++r) {
+        const auto name = reactions[r].getOriginRuleName().empty()
+            ? "rxn_" + std::to_string(r) : reactions[r].getOriginRuleName();
+        auto [it, inserted] = channelMap.emplace(name, res.channelNames.size());
+        if (inserted) res.channelNames.push_back(name);
         rxnToChannel[r] = it->second;
     }
 
@@ -287,45 +222,14 @@ ReactionInfoResult FirstPassageTime::analyzeReactionInformation(
 
     std::vector<std::vector<double>> eventTimes(nCh);
     std::vector<FiringEvent> events;
-    std::vector<double> state = cm.initialCounts;
-    std::vector<double> propensities(cm.nR, 0.0);
+    std::vector<double> propensities;
     std::mt19937_64 rng(options.seed);
-    std::uniform_real_distribution<double> u01(0.0, 1.0);
-
     double t = 0.0;
-    for (std::size_t step = 0; step < options.maxEvents && t < options.tEnd; ++step) {
-        std::vector<double> stepRates;
-        const auto& activeRates = dynamicRates
-            ? (stepRates = dynInteg.evaluateRateCoefficients(t, state.data()))
-            : cm.rateConstants;
-        double a0 = 0.0;
-        for (std::size_t r = 0; r < cm.nR; ++r) {
-            const double rate = (r < activeRates.size()) ? std::max(0.0, activeRates[r]) : 0.0;
-            propensities[r] = computePropensity(rate, cm.reactants[r], state);
-            a0 += propensities[r];
-        }
-        if (a0 <= 0.0) break;
-
-        double r1 = u01(rng);
-        if (r1 <= 0.0) r1 = 1e-16;
-        t += -std::log(r1) / a0;
-        if (t > options.tEnd) break;
-
-        const double target = u01(rng) * a0;
-        double acc = 0.0;
-        std::size_t chosen = cm.nR - 1;
-        for (std::size_t r = 0; r < cm.nR; ++r) {
-            acc += propensities[r];
-            if (acc >= target) { chosen = r; break; }
-        }
-        for (const std::size_t ri : cm.reactants[chosen]) {
-            if (!cm.fixedSpecies[ri]) state[ri] = std::max(0.0, state[ri] - 1.0);
-        }
-        for (const std::size_t pi : cm.products[chosen]) {
-            if (!cm.fixedSpecies[pi]) state[pi] += 1.0;
-        }
-
-        const std::size_t ch = rxnToChannel[chosen];
+    while (t < options.tEnd) {
+        const auto chosen = advance(integrator, state, propensities, t, options.tEnd,
+                                    options.maxEvents - events.size(), rng);
+        if (!chosen) break;
+        const std::size_t ch = rxnToChannel[*chosen];
         events.push_back({t, ch});
         eventTimes[ch].push_back(t);
         res.firingCounts[ch] += 1;

@@ -4506,6 +4506,23 @@ std::vector<double> OdeIntegrator::evaluateRateCoefficients(
     return rates;
 }
 
+void OdeIntegrator::evaluateSsaPropensities(
+    double time, const std::vector<double>& state, std::vector<double>& propensities) const {
+    if (state.size() != nSpecies_) throw std::invalid_argument("SSA state size mismatch");
+    propensities.resize(compiledRxns_.size());
+    for (std::size_t r = 0; r < compiledRxns_.size(); ++r) {
+        propensities[r] = compiledRxns_[r].rateConstant;
+    }
+    if (hasFunctionalRates_) {
+        std::vector<double> groups;
+        evaluateFunctionalRateCoefficients(time, state.data(), propensities.data(), groups,
+                                           /*failOnError=*/true, /*discreteReactantCounts=*/true);
+    }
+    for (std::size_t r = 0; r < compiledRxns_.size(); ++r) {
+        propensities[r] = computePropensity(compiledRxns_[r], state, propensities[r]);
+    }
+}
+
 void OdeIntegrator::evaluateFunctionalRateCoefficients(
     double t, const double* y, double* rates,
     std::vector<double>& groupValues, bool failOnError,
