@@ -234,11 +234,34 @@ public:
     // Uses per-slot intrusive occurrence lists for O(k) invalidation on dirty slots
     // and radius-D local BFS + type-count prefiltering for O(local complex) rediscovery.
     struct ConnectedPatternList {
+        static constexpr std::size_t kMaxFastNodes = 16;
+        static constexpr std::size_t kMaxFastSites = 16;
+
+        struct BackEdge {
+            std::uint16_t my_site{0};
+            std::uint8_t other_depth{0};
+            std::uint16_t other_site{0};
+        };
+
         PatternIR pattern;
         std::size_t k{0};
         std::size_t diameter{1};
         std::vector<std::pair<TypeId, std::uint16_t>> required_type_counts;
         std::vector<std::uint8_t> has_type_mask;
+
+        // Precompiled spanning-tree DFS plan for zero-alloc local matching.
+        bool use_fast_tree{false};
+        bool any_dup_node{false};
+        std::vector<std::uint8_t> order;          // depth -> pattern node index
+        std::vector<std::uint8_t> pos_in_order;   // pattern node index -> depth
+        std::vector<std::uint8_t> parent_depth;   // depth -> parent depth (depth >= 1)
+        std::vector<std::uint16_t> parent_site;   // depth -> pattern site on parent
+        std::vector<std::uint16_t> child_site;    // depth -> pattern site on child
+        std::vector<std::vector<BackEdge>> back_edges; // depth -> extra bonds to <= depth
+        std::vector<std::uint8_t> node_dup;       // indexed by pattern node index
+        std::vector<std::uint16_t> node_total_sites; // indexed by pattern node index
+        std::vector<NodeSpec> node_specs;         // indexed by pattern node index (populated if node_dup)
+        std::vector<std::array<std::uint16_t, kMaxFastSites>> same_name_masks; // [nodeIdx][patSite] bitmask
 
         bool has_rel_dedup{false};
         bool has_context_node{false};
@@ -511,6 +534,89 @@ public:
         }
         for (const auto& [tid, _] : cl.required_type_counts) {
             connected_by_type_[tid].push_back(id);
+        }
+
+        // Precompile zero-alloc spanning-tree matching plan when bounds fit stack arrays.
+        bool fastOk = (k <= ConnectedPatternList::kMaxFastNodes);
+        cl.any_dup_node = anyDupType;
+        cl.node_dup.resize(k, 0);
+        cl.node_total_sites.resize(k, 0);
+        cl.node_specs.resize(k);
+        cl.same_name_masks.resize(k);
+        for (std::size_t u = 0; u < k; ++u) {
+            const TypeId t = pattern.nodes[u].molecule_type;
+            const auto& mt = *types_by_id_[t];
+            cl.node_total_sites[u] = static_cast<std::uint16_t>(mt.sites.size());
+            if (mt.sites.size() > ConnectedPatternList::kMaxFastSites) fastOk = false;
+            cl.node_dup[u] = type_has_dup_[t];
+            cl.same_name_masks[u].fill(0);
+            if (cl.node_dup[u] != 0) {
+                cl.node_specs[u] = buildNodeSpec(pattern, u, mt);
+                if (mt.sites.size() <= ConnectedPatternList::kMaxFastSites) {
+                    for (std::size_t ps = 0; ps < mt.sites.size(); ++ps) {
+                        std::uint16_t mask = 0;
+                        for (const auto cs : cl.node_specs[u].same_name_sites[ps]) {
+                            mask |= static_cast<std::uint16_t>(1u << cs);
+                        }
+                        cl.same_name_masks[u][ps] = mask;
+                    }
+                }
+            }
+        }
+        if (fastOk) {
+            // Choose root node: prefer non-dup node with highest constraints + bond degree.
+            std::size_t root = 0;
+            int bestScore = -1;
+            for (std::size_t u = 0; u < k; ++u) {
+                const int score = (cl.node_dup[u] == 0 ? 1000 : 0) +
+                    static_cast<int>(pattern.nodes[u].constraints.size()) * 10 +
+                    static_cast<int>(adj[u].size()) * 2;
+                if (score > bestScore) { bestScore = score; root = u; }
+            }
+            cl.order.clear();
+            cl.order.reserve(k);
+            cl.pos_in_order.assign(k, 0xFFu);
+            cl.parent_depth.assign(k, 0);
+            cl.parent_site.assign(k, 0);
+            cl.child_site.assign(k, 0);
+            cl.back_edges.assign(k, {});
+            std::vector<std::uint8_t> bondUsed(pattern.bonds.size(), 0);
+            cl.pos_in_order[root] = 0;
+            cl.order.push_back(static_cast<std::uint8_t>(root));
+            for (std::size_t h = 0; h < cl.order.size(); ++h) {
+                const std::size_t u = cl.order[h];
+                for (std::size_t bi = 0; bi < pattern.bonds.size(); ++bi) {
+                    if (bondUsed[bi]) continue;
+                    const auto& b = pattern.bonds[bi];
+                    if (b.first == b.second) continue;
+                    std::size_t v = k;
+                    std::uint16_t uSite = 0, vSite = 0;
+                    if (b.first == u) { v = b.second; uSite = static_cast<std::uint16_t>(b.first_site); vSite = static_cast<std::uint16_t>(b.second_site); }
+                    else if (b.second == u) { v = b.first; uSite = static_cast<std::uint16_t>(b.second_site); vSite = static_cast<std::uint16_t>(b.first_site); }
+                    else continue;
+                    if (cl.pos_in_order[v] == 0xFFu) {
+                        const std::uint8_t d = static_cast<std::uint8_t>(cl.order.size());
+                        cl.pos_in_order[v] = d;
+                        cl.order.push_back(static_cast<std::uint8_t>(v));
+                        cl.parent_depth[d] = static_cast<std::uint8_t>(h);
+                        cl.parent_site[d] = uSite;
+                        cl.child_site[d] = vSite;
+                        bondUsed[bi] = 1;
+                    }
+                }
+            }
+            for (std::size_t bi = 0; bi < pattern.bonds.size(); ++bi) {
+                if (bondUsed[bi]) continue;
+                const auto& b = pattern.bonds[bi];
+                const std::uint8_t d1 = cl.pos_in_order[b.first];
+                const std::uint8_t d2 = cl.pos_in_order[b.second];
+                if (d1 >= d2) {
+                    cl.back_edges[d1].push_back({static_cast<std::uint16_t>(b.first_site), d2, static_cast<std::uint16_t>(b.second_site)});
+                } else {
+                    cl.back_edges[d2].push_back({static_cast<std::uint16_t>(b.second_site), d1, static_cast<std::uint16_t>(b.first_site)});
+                }
+            }
+            cl.use_fast_tree = (cl.order.size() == k);
         }
         return id;
     }
@@ -1272,6 +1378,10 @@ private:
         if (!hasEnoughTypes) return;
 
         // 3. Local subgraph enumeration + exact insertion.
+        if (cl.use_fast_tree) {
+            matchConnectedFast(cl, dirtyEpoch, vEp, state);
+            return;
+        }
         auto found = matcher.enumerateInParticles(cl.pattern, state, conn_bfs_particles_);
         if (found.empty()) return;
 
@@ -1313,6 +1423,233 @@ private:
         }
     }
 
+    // Zero-allocation precompiled spanning-tree matcher over conn_bfs_particles_.
+    void matchConnectedFast(ConnectedPatternList& cl,
+                            std::uint32_t dirtyEpoch,
+                            std::uint32_t vEp,
+                            const GenericGraphState& state) {
+        const std::size_t k = cl.k;
+        const std::size_t cap = state.capacity();
+        if (conn_used_stamp_.size() < cap) conn_used_stamp_.resize(cap, 0);
+        if (++conn_used_epoch_ == 0) {
+            std::fill(conn_used_stamp_.begin(), conn_used_stamp_.end(), 0);
+            conn_used_epoch_ = 1;
+        }
+        const std::uint32_t usedEp = conn_used_epoch_;
+        if (cl.has_rel_dedup && !cl.has_context_node) seen_local_rel_keys_.clear();
+
+        std::array<std::uint32_t, ConnectedPatternList::kMaxFastNodes> assignedSlots{};
+        std::array<ParticleId, ConnectedPatternList::kMaxFastNodes> assignedPids{};
+        std::array<std::array<std::uint16_t, ConnectedPatternList::kMaxFastSites>,
+                   ConnectedPatternList::kMaxFastNodes> assignedSmaps{};
+
+        auto emitMatch = [&]() {
+            if (!cl.has_context_node) {
+                bool touchesDirty = false;
+                for (std::size_t d = 0; d < k; ++d) {
+                    const std::uint32_t s = assignedSlots[d];
+                    if (s < dirty_slot_stamp_.size() && dirty_slot_stamp_[s] == dirtyEpoch) {
+                        touchesDirty = true;
+                        break;
+                    }
+                }
+                if (!touchesDirty) return;
+            }
+            if (cl.has_context_node || cl.has_rel_dedup) {
+                rel_key_scratch_.clear();
+                for (std::size_t u = 0; u < k; ++u) {
+                    if (u < cl.rel_nodes.size() && !cl.rel_nodes[u]) continue;
+                    rel_key_scratch_.push_back(assignedSlots[cl.pos_in_order[u]]);
+                }
+                rel_key_scratch_.push_back(0xFFFFFFFFu);
+                if (cl.any_dup_node) {
+                    for (std::size_t u = 0; u < cl.rel_sites.size() && u < k; ++u) {
+                        if (u < cl.rel_nodes.size() && !cl.rel_nodes[u]) continue;
+                        const std::uint8_t d = cl.pos_in_order[u];
+                        const bool isDup = (cl.node_dup[u] != 0);
+                        for (const auto rs : cl.rel_sites[u]) {
+                            if (rs < cl.node_total_sites[u]) {
+                                rel_key_scratch_.push_back(isDup ? assignedSmaps[d][rs] : rs);
+                            }
+                        }
+                    }
+                }
+                if (cl.has_context_node) {
+                    if (cl.rel_key_to_entry.find(rel_key_scratch_) != cl.rel_key_to_entry.end()) return;
+                } else {
+                    if (!seen_local_rel_keys_.insert(rel_key_scratch_).second) return;
+                }
+            }
+            std::vector<ParticleId> parts(k);
+            std::vector<TypeId> types(k);
+            for (std::size_t u = 0; u < k; ++u) {
+                parts[u] = assignedPids[cl.pos_in_order[u]];
+                types[u] = cl.pattern.nodes[u].molecule_type;
+            }
+            if (cl.any_dup_node) {
+                std::vector<std::vector<std::uint16_t>> smaps(k);
+                for (std::size_t u = 0; u < k; ++u) {
+                    const std::uint16_t ns = cl.node_total_sites[u];
+                    smaps[u].resize(ns);
+                    if (cl.node_dup[u] != 0) {
+                        const std::uint8_t d = cl.pos_in_order[u];
+                        std::copy_n(assignedSmaps[d].data(), ns, smaps[u].data());
+                    } else {
+                        std::iota(smaps[u].begin(), smaps[u].end(), static_cast<std::uint16_t>(0));
+                    }
+                }
+                insertConnectedEntry(cl, Embedding(std::move(parts), std::move(types), std::move(smaps)),
+                                     cl.has_context_node ? &rel_key_scratch_ : nullptr);
+            } else {
+                insertConnectedEntry(cl, Embedding(std::move(parts), std::move(types)),
+                                     cl.has_context_node ? &rel_key_scratch_ : nullptr);
+            }
+        };
+
+        auto checkBackEdges = [&](std::size_t depth, std::uint8_t u, std::size_t baseU) -> bool {
+            const auto& bes = cl.back_edges[depth];
+            if (bes.empty()) return true;
+            const bool uDup = (cl.node_dup[u] != 0);
+            for (const auto& be : bes) {
+                const std::uint16_t csU = uDup ? assignedSmaps[depth][be.my_site] : be.my_site;
+                const auto bi = state.bondAtOffset(baseU + csU);
+                if (!bi.particle.valid() || bi.particle.index != assignedSlots[be.other_depth]) {
+                    return false;
+                }
+                const std::uint8_t otherU = cl.order[be.other_depth];
+                const std::uint16_t csOther = (cl.node_dup[otherU] != 0)
+                    ? assignedSmaps[be.other_depth][be.other_site] : be.other_site;
+                if (bi.site != csOther) return false;
+            }
+            return true;
+        };
+
+        struct DfsRunner {
+            ConnectedPatternList& cl;
+            const GenericGraphState& state;
+            std::uint32_t vEp;
+            std::uint32_t usedEp;
+            std::vector<std::uint32_t>& visitStamp;
+            std::vector<std::uint32_t>& usedStamp;
+            std::array<std::uint32_t, ConnectedPatternList::kMaxFastNodes>& assignedSlots;
+            std::array<ParticleId, ConnectedPatternList::kMaxFastNodes>& assignedPids;
+            std::array<std::array<std::uint16_t, ConnectedPatternList::kMaxFastSites>,
+                       ConnectedPatternList::kMaxFastNodes>& assignedSmaps;
+            decltype(emitMatch)& emit;
+            decltype(checkBackEdges)& checkBack;
+
+            void assignDupSites(std::size_t depth, std::uint8_t u, std::size_t baseU,
+                                std::size_t mIdx, std::uint16_t fixedPatSite, std::uint16_t usedMask) const {
+                const auto& spec = cl.node_specs[u];
+                if (mIdx == spec.mentioned.size()) {
+                    if (checkBack(depth, u, baseU)) {
+                        run(depth + 1);
+                    }
+                    return;
+                }
+                const std::uint16_t ps = spec.mentioned[mIdx];
+                if (ps == fixedPatSite) {
+                    assignDupSites(depth, u, baseU, mIdx + 1, fixedPatSite, usedMask);
+                    return;
+                }
+                const auto& node = cl.pattern.nodes[u];
+                for (const std::uint16_t cs : spec.same_name_sites[ps]) {
+                    if (usedMask & static_cast<std::uint16_t>(1u << cs)) continue;
+                    if (!concreteSiteSatisfiesAtOffset(node, spec, ps, cs, baseU, state)) continue;
+                    assignedSmaps[depth][ps] = cs;
+                    assignDupSites(depth, u, baseU, mIdx + 1, fixedPatSite,
+                                   static_cast<std::uint16_t>(usedMask | static_cast<std::uint16_t>(1u << cs)));
+                }
+            }
+
+            void run(std::size_t depth) const {
+                if (depth == cl.k) {
+                    emit();
+                    return;
+                }
+                const std::uint8_t u = cl.order[depth];
+                const auto& node = cl.pattern.nodes[u];
+                const std::uint8_t pDepth = cl.parent_depth[depth];
+                const std::uint8_t pU = cl.order[pDepth];
+                const std::uint16_t pPatSite = cl.parent_site[depth];
+                const std::uint16_t concPSite = (cl.node_dup[pU] != 0)
+                    ? assignedSmaps[pDepth][pPatSite] : pPatSite;
+                const auto bi = state.bondAtOffset(state.slotBase(assignedSlots[pDepth]) + concPSite);
+                if (!bi.particle.valid()) return;
+                const std::uint32_t cSlot = bi.particle.index;
+                if (cSlot >= visitStamp.size() || visitStamp[cSlot] != vEp) return;
+                if (usedStamp[cSlot] == usedEp) return;
+                if (state.typeAtSlot(cSlot) != node.molecule_type) return;
+
+                const std::uint16_t cPatSite = cl.child_site[depth];
+                const std::size_t baseU = state.slotBase(cSlot);
+                if (cl.node_dup[u] == 0) {
+                    if (bi.site != cPatSite) return;
+                    if (!nodeMatchesSlotKnownType(node, cSlot, state)) return;
+                    assignedSlots[depth] = cSlot;
+                    assignedPids[depth] = bi.particle;
+                    usedStamp[cSlot] = usedEp;
+                    if (checkBack(depth, u, baseU)) {
+                        run(depth + 1);
+                    }
+                    usedStamp[cSlot] = 0;
+                } else {
+                    if (node.compartment.has_value() && state.compartmentAtSlot(cSlot) != *node.compartment) {
+                        return;
+                    }
+                    if (bi.site >= ConnectedPatternList::kMaxFastSites ||
+                        (cl.same_name_masks[u][cPatSite] & static_cast<std::uint16_t>(1u << bi.site)) == 0) {
+                        return;
+                    }
+                    if (!concreteSiteSatisfiesAtOffset(node, cl.node_specs[u], cPatSite, bi.site, baseU, state)) {
+                        return;
+                    }
+                    const std::uint16_t ns = cl.node_total_sites[u];
+                    for (std::uint16_t s = 0; s < ns; ++s) assignedSmaps[depth][s] = s;
+                    assignedSmaps[depth][cPatSite] = bi.site;
+                    assignedSlots[depth] = cSlot;
+                    assignedPids[depth] = bi.particle;
+                    usedStamp[cSlot] = usedEp;
+                    assignDupSites(depth, u, baseU, 0, cPatSite, static_cast<std::uint16_t>(1u << bi.site));
+                    usedStamp[cSlot] = 0;
+                }
+            }
+        };
+
+        DfsRunner runner{cl, state, vEp, usedEp, conn_visit_stamp_, conn_used_stamp_,
+                         assignedSlots, assignedPids, assignedSmaps, emitMatch, checkBackEdges};
+        const std::uint8_t rootU = cl.order[0];
+        const auto& rootNode = cl.pattern.nodes[rootU];
+        const TypeId rootType = rootNode.molecule_type;
+        const bool rootDup = (cl.node_dup[rootU] != 0);
+        for (const auto p : conn_bfs_particles_) {
+            const std::uint32_t s = p.index;
+            if (state.typeAtSlot(s) != rootType) continue;
+            const std::size_t baseR = state.slotBase(s);
+            if (!rootDup) {
+                if (!nodeMatchesSlotKnownType(rootNode, s, state)) continue;
+                assignedSlots[0] = s;
+                assignedPids[0] = p;
+                conn_used_stamp_[s] = usedEp;
+                if (checkBackEdges(0, rootU, baseR)) {
+                    runner.run(1);
+                }
+                conn_used_stamp_[s] = 0;
+            } else {
+                if (rootNode.compartment.has_value() && state.compartmentAtSlot(s) != *rootNode.compartment) {
+                    continue;
+                }
+                const std::uint16_t ns = cl.node_total_sites[rootU];
+                for (std::uint16_t si = 0; si < ns; ++si) assignedSmaps[0][si] = si;
+                assignedSlots[0] = s;
+                assignedPids[0] = p;
+                conn_used_stamp_[s] = usedEp;
+                runner.assignDupSites(0, rootU, baseR, 0, 0xFFFFu, 0);
+                conn_used_stamp_[s] = 0;
+            }
+        }
+    }
+
     const ModelIR* model_;
     std::uint16_t stride_{1};
     bool initialized_{false};
@@ -1338,6 +1675,8 @@ private:
     std::vector<std::uint32_t> conn_seeds_;
     std::vector<std::uint32_t> conn_visit_stamp_;
     std::uint32_t conn_visit_epoch_{0};
+    std::vector<std::uint32_t> conn_used_stamp_;
+    std::uint32_t conn_used_epoch_{0};
     std::vector<ParticleId> conn_bfs_particles_;
     std::vector<std::size_t> conn_bfs_depths_;
     std::vector<std::uint32_t> conn_type_counts_;

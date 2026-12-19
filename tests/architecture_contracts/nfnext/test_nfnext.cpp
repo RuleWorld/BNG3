@@ -607,6 +607,18 @@ int main() {
         const std::vector<bool> rnC2{false, false, true};
         const std::vector<std::vector<std::uint16_t>> rsC2{{}, {}, {0}};
 
+        // C3: Cyclic 3-node triangle A(b1!1,b2!2).A(b2!1,b1!3).A(b2!3,b1!2) (tests back_edges)
+        PatternIR c3;
+        c3.nodes.push_back({0, {{PatternIR::SiteConstraintKind::Bound, 1, 0, {}},
+                                {PatternIR::SiteConstraintKind::Bound, 2, 0, {}}}, std::nullopt, {}});
+        c3.nodes.push_back({0, {{PatternIR::SiteConstraintKind::Bound, 2, 0, {}},
+                                {PatternIR::SiteConstraintKind::Bound, 1, 0, {}}}, std::nullopt, {}});
+        c3.nodes.push_back({0, {{PatternIR::SiteConstraintKind::Bound, 2, 0, {}},
+                                {PatternIR::SiteConstraintKind::Bound, 1, 0, {}}}, std::nullopt, {}});
+        c3.bonds.push_back({0, 1, 1, 2});
+        c3.bonds.push_back({1, 1, 2, 2});
+        c3.bonds.push_back({2, 1, 0, 2});
+
         GenericGraphState st(m);
         for (int i = 0; i < 6; ++i) st.create(0);
         for (int i = 0; i < 5; ++i) st.create(1);
@@ -617,9 +629,11 @@ int main() {
         const auto cid0 = idx.registerConnectedPattern(c0, nullptr, nullptr);
         const auto cid1 = idx.registerConnectedPattern(c1, &rnC1, &rsC1);
         const auto cid2 = idx.registerConnectedPattern(c2, &rnC2, &rsC2);
+        const auto cid3 = idx.registerConnectedPattern(c3, nullptr, nullptr);
         assert(cid0 != IncrementalRuleIndex::kNone);
         assert(cid1 != IncrementalRuleIndex::kNone);
         assert(cid2 != IncrementalRuleIndex::kNone);
+        assert(cid3 != IncrementalRuleIndex::kNone);
         idx.initialize(st, &matcher);
 
         auto buildKey = [](const Embedding& emb,
@@ -717,6 +731,7 @@ int main() {
             verifyConn(cid0, c0, nullptr, nullptr);
             verifyConn(cid1, c1, &rnC1, &rsC1);
             verifyConn(cid2, c2, &rnC2, &rsC2);
+            verifyConn(cid3, c3, nullptr, nullptr);
         }
     }
     // Randomized equivalence test for incremental complexId, sameComplex, cyclomaticNumber, and stillConnectedWithoutBond.
