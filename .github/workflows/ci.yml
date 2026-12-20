@@ -41,7 +41,7 @@ jobs:
       - name: Install linters and policy dependencies
         # Pinned: unpinned black floated 26.5.1 -> 26.10.0 overnight (2026-10-04/05)
         # and red-lit every PR branch whose content the old version accepted.
-        run: pip install "black==26.10.0" "ruff==0.15.1" pytest numpy pyyaml
+        run: pip install "black==26.10.0" "ruff==0.15.1" "vulture==2.14" pytest numpy pyyaml
 
       - name: Run anti-gaming checks from the PR base revision
         env:
@@ -79,6 +79,29 @@ jobs:
         # benchmark stays outside this maintained runtime/test/tooling gate.
         # Vendored Atomizer/assets exclusions are documented in pyproject.toml.
         run: ruff check python/ tests/ scripts/ formal/
+
+      - name: Run ruff complexity and bug-pattern check on changed Python files
+        if: github.event_name == 'pull_request'
+        continue-on-error: true
+        env:
+          BASE_SHA: ${{ github.event.pull_request.base.sha }}
+          HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+        run: |
+          set -euo pipefail
+          mapfile -t py_files < <(git diff --name-only --diff-filter=ACMR "$BASE_SHA" "$HEAD_SHA" -- 'python/*.py' 'python/**/*.py' 'scripts/*.py' 'scripts/**/*.py' 'tools/*.py' 'tools/**/*.py' 'formal/*.py' 'formal/**/*.py')
+          if [ "${#py_files[@]}" -eq 0 ]; then
+            echo "No maintained Python files changed."
+            exit 0
+          fi
+          ruff check --select E,F,B,SIM,C90,UP --ignore E501 "${py_files[@]}"
+
+      - name: Run vulture dead-code check
+        # Staged rollout (non-blocking while existing dead code is cleaned up).
+        continue-on-error: true
+        run: >-
+          vulture python/bionetgen tools/vulture_whitelist.py
+          --min-confidence 80
+          --exclude "python/bionetgen/assets,python/bionetgen/atomizer"
 
       - name: Validate integration provenance structure
         run: python scripts/validate_provenance.py
@@ -185,6 +208,58 @@ jobs:
           python -m pytest --noconftest -q
           tests/python/test_sbml_harness_measurement_guard.py
           -k windows_hash_seed_reexec_process_exit_status
+
+  clang-tidy:
+    needs: [lint, harness]
+    if: github.event_name == 'pull_request'
+    name: C++ clang-tidy (changed files)
+    runs-on: ubuntu-22.04
+    timeout-minutes: 25
+    continue-on-error: true
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Find changed first-party C++ files
+        id: changed
+        env:
+          BASE_SHA: ${{ github.event.pull_request.base.sha }}
+          HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+        run: |
+          set -euo pipefail
+          files=$(git diff --name-only --diff-filter=ACMR "$BASE_SHA" "$HEAD_SHA" -- 'cpp/*.cpp' 'cpp/**/*.cpp' \
+            | grep -Ev '^cpp/(parser/generated|nfsim)/' || true)
+          if [ -z "$files" ]; then
+            echo "has_files=false" >> "$GITHUB_OUTPUT"
+            echo "No first-party C++ source files changed."
+          else
+            echo "has_files=true" >> "$GITHUB_OUTPUT"
+            printf '%s\n' "$files" > "$RUNNER_TEMP/clang_tidy_files.txt"
+            cat "$RUNNER_TEMP/clang_tidy_files.txt"
+          fi
+
+      - name: Install clang-tidy and build dependencies
+        if: steps.changed.outputs.has_files == 'true'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends ninja-build clang-tidy
+
+      - name: Generate compile_commands.json
+        if: steps.changed.outputs.has_files == 'true'
+        run: >-
+          cmake -B build -G Ninja
+          -DCMAKE_BUILD_TYPE=Release
+          -DCMAKE_EXPORT_COMPILE_COMMANDS=ON
+          -DBUILD_PYTHON_BINDINGS=OFF
+          -DBUILD_TESTS=OFF
+
+      - name: Run clang-tidy on changed first-party C++ files
+        if: steps.changed.outputs.has_files == 'true'
+        run: |
+          set -euo pipefail
+          mapfile -t cpp_files < "$RUNNER_TEMP/clang_tidy_files.txt"
+          clang-tidy -p build "${cpp_files[@]}"
 
   # ═══════════════════════════════════════════════════════════════════════════
   # C++ Build & Test (BNG engine with embedded NFsim library)
