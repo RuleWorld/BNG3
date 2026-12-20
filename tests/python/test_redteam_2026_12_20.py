@@ -420,3 +420,113 @@ simulate({method=>"ode",t_end=>2,n_steps=>10,rtol=>1e-10,atol=>1e-12})
     row = dict(zip(header, rows[-1]))
     assert math.isclose(row["T_min"], 20.0 * math.exp(-1.0), rel_tol=1e-5)
     assert math.isclose(row["T_max"], 20.0 * (1.0 - math.exp(-1.0)), rel_tol=1e-5)
+
+
+def test_parser_structural_keyword_param_with_observables(tmp_path: Path):
+    """RT-2026-12-20-04: Parameters named Species/Molecules must coexist with observable types."""
+    bngl = """begin model
+begin parameters
+  Species 0.5
+  Molecules 0.2
+end parameters
+begin molecule types
+  A()
+end molecule types
+begin seed species
+  A() 10
+end seed species
+begin observables
+  Species Aspec A()
+  Molecules Amol A()
+end observables
+begin reaction rules
+  A() -> 0 Species + Molecules
+end reaction rules
+end model
+generate_network({overwrite=>1})
+simulate({method=>"ode",t_end=>2,n_steps=>10,rtol=>1e-10,atol=>1e-12})
+"""
+    header, rows = _run_bngl(tmp_path, bngl, name="param_species_molecules")
+    row = dict(zip(header, rows[-1]))
+    expected = 10.0 * math.exp(-0.7 * 2.0)
+    assert math.isclose(row["Aspec"], expected, rel_tol=1e-5)
+    assert math.isclose(row["Amol"], expected, rel_tol=1e-5)
+
+
+def test_parser_rule_modifier_keyword_param_with_modifier(tmp_path: Path):
+    """RT-2026-12-20-04: Parameter named DeleteMolecules/TotalRate/MoveConnected must coexist with rule modifiers."""
+    bngl = """begin model
+begin parameters
+  DeleteMolecules 0.5
+  TotalRate 0.25
+  MoveConnected 0.1
+end parameters
+begin molecule types
+  A(b)
+  B(a)
+  C()
+end molecule types
+begin seed species
+  A(b!1).B(a!1) 10
+  C() 4
+end seed species
+begin observables
+  Molecules Atot A()
+  Molecules Btot B()
+  Molecules Ctot C()
+end observables
+begin reaction rules
+  A(b!1).B(a!1) -> B(a) DeleteMolecules DeleteMolecules
+  C() -> 0 TotalRate + MoveConnected TotalRate
+end reaction rules
+end model
+generate_network({overwrite=>1})
+simulate({method=>"ode",t_end=>2,n_steps=>10,rtol=>1e-10,atol=>1e-12})
+"""
+    header, rows = _run_bngl(tmp_path, bngl, name="param_rule_modifiers")
+    row = dict(zip(header, rows[-1]))
+    # A(b!1).B(a!1) -> B(a) with DeleteMolecules deletes A at rate 0.5 * [AB]
+    # (without the DeleteMolecules modifier, molecule deletion would be suppressed).
+    assert math.isclose(row["Atot"], 10.0 * math.exp(-1.0), rel_tol=1e-5)
+    assert math.isclose(row["Btot"], 10.0, rel_tol=1e-6)
+    # C() -> 0 with rate (TotalRate + MoveConnected) = 0.35 matches BNG2 ODE: 4 * exp(-0.7)
+    assert math.isclose(row["Ctot"], 4.0 * math.exp(-0.7), rel_tol=1e-5)
+
+
+@pytest.mark.parametrize(
+    "param_name",
+    [
+        "Sat",
+        "Hill",
+        "Arrhenius",
+        "MatchOnce",
+        "simulate",
+        "setParameter",
+        "include_reactants",
+    ],
+)
+def test_parser_rate_law_and_action_keyword_params(tmp_path: Path, param_name: str):
+    """RT-2026-12-20-04: BNG2-valid parameter names colliding with rate-law/action/modifier keywords."""
+    bngl = f"""begin model
+begin parameters
+  {param_name} 0.5
+end parameters
+begin molecule types
+  A()
+end molecule types
+begin seed species
+  A() 10
+end seed species
+begin observables
+  Molecules Atot A()
+end observables
+begin reaction rules
+  A() -> 0 {param_name}
+end reaction rules
+end model
+generate_network({{overwrite=>1}})
+simulate({{method=>"ode",t_end=>2,n_steps=>10,rtol=>1e-10,atol=>1e-12}})
+"""
+    header, rows = _run_bngl(tmp_path, bngl, name=f"param_{param_name}")
+    row = dict(zip(header, rows[-1]))
+    assert math.isclose(row["Atot"], 10.0 * math.exp(-1.0), rel_tol=1e-5)

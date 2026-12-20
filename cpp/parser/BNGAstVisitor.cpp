@@ -597,17 +597,26 @@ bool isBuiltinFunctionCallKeyword(const std::string& lowerIdent) {
     return kBuiltins.find(lowerIdent) != kBuiltins.end();
 }
 
-bool isBlockedParamKeyword(std::string_view ident) {
-    static const std::unordered_set<std::string_view> kBlocked = {
-        "end", "begin", "model", "molecules", "molecule", "molecular",
-        "species", "compartments", "observables", "functions", "parameters",
-        "reaction", "rules", "groups", "events", "event", "protocol",
-        "population", "energy", "barrier", "patterns", "unit", "units",
-        "true", "false", "ode", "ssa", "nf", "pla",
-        "version", "types", "Counter", "maps", "molecule_types", "reaction_rules",
-        "substanceUnits", "setOption", "setModelName"
-    };
-    return kBlocked.find(ident) != kBlocked.end();
+bool isValidParamNameToken(const std::string& ident) {
+    antlr4::ANTLRInputStream input(ident);
+    BNGLexer lexer(&input);
+    lexer.removeErrorListeners();
+    antlr4::CommonTokenStream tokens(&lexer);
+    BNGParser parser(&tokens);
+    parser.removeErrorListeners();
+    auto* ctx = parser.param_name();
+    return ctx != nullptr && parser.getNumberOfSyntaxErrors() == 0 &&
+           tokens.LA(1) == antlr4::Token::EOF;
+}
+
+bool needsParamKeywordMangling(const std::string& ident) {
+    if (ident == "_pi" || ident == "_e") {
+        return false;
+    }
+    if (tokenizesAsPlainString(ident)) {
+        return false;
+    }
+    return !isValidParamNameToken(ident);
 }
 
 std::string rewriteKeywordTokensInSegment(
@@ -858,6 +867,164 @@ std::size_t findSpeciesListEnd(std::string_view text, std::size_t start) {
     return end;
 }
 
+std::size_t findRateLawEnd(std::string_view text) {
+    auto skipWs = [&](std::size_t p) {
+        while (p < text.size() && (text[p] == ' ' || text[p] == '\t' || text[p] == '\r')) ++p;
+        return p;
+    };
+    auto skipParenGroup = [&](std::size_t p) {
+        int depth = 0;
+        while (p < text.size()) {
+            if (text[p] == '(') {
+                ++depth;
+            } else if (text[p] == ')') {
+                --depth;
+                if (depth == 0) return p + 1;
+            }
+            ++p;
+        }
+        return p;
+    };
+    std::size_t p = 0;
+    bool expectOperand = true;
+    while (true) {
+        p = skipWs(p);
+        if (p >= text.size()) return text.size();
+        const char ch = text[p];
+        if (expectOperand) {
+            if (ch == '+' || ch == '-' || ch == '!' || ch == '~') {
+                ++p;
+                continue;
+            }
+            if (ch == '(') {
+                p = skipParenGroup(p);
+                expectOperand = false;
+                continue;
+            }
+            if (std::isdigit(static_cast<unsigned char>(ch)) ||
+                (ch == '.' && p + 1 < text.size() &&
+                 std::isdigit(static_cast<unsigned char>(text[p + 1])))) {
+                while (p < text.size() &&
+                       (std::isdigit(static_cast<unsigned char>(text[p])) || text[p] == '.')) {
+                    ++p;
+                }
+                if (p < text.size() && (text[p] == 'e' || text[p] == 'E')) {
+                    std::size_t expPos = p + 1;
+                    if (expPos < text.size() && (text[expPos] == '+' || text[expPos] == '-')) {
+                        ++expPos;
+                    }
+                    if (expPos < text.size() &&
+                        std::isdigit(static_cast<unsigned char>(text[expPos]))) {
+                        p = expPos;
+                        while (p < text.size() &&
+                               std::isdigit(static_cast<unsigned char>(text[p]))) {
+                            ++p;
+                        }
+                    }
+                }
+                expectOperand = false;
+                continue;
+            }
+            if (isIdentStart(ch)) {
+                while (p < text.size() && isIdentChar(text[p])) ++p;
+                const std::size_t afterIdent = skipWs(p);
+                if (afterIdent < text.size() && text[afterIdent] == '(') {
+                    p = skipParenGroup(afterIdent);
+                }
+                expectOperand = false;
+                continue;
+            }
+            return p;
+        } else {
+            if (p + 1 < text.size()) {
+                const char c2 = text[p + 1];
+                if ((ch == '=' && c2 == '=') || (ch == '!' && c2 == '=') ||
+                    (ch == '<' && c2 == '=') || (ch == '>' && c2 == '=') ||
+                    (ch == '&' && c2 == '&') || (ch == '|' && c2 == '|') ||
+                    (ch == '^' && c2 == '^') || (ch == '*' && c2 == '*')) {
+                    p += 2;
+                    expectOperand = true;
+                    continue;
+                }
+            }
+            if (ch == '+' || ch == '-' || ch == '*' || ch == '/' ||
+                ch == '^' || ch == '<' || ch == '>' || ch == ',') {
+                ++p;
+                expectOperand = true;
+                continue;
+            }
+            return p;
+        }
+    }
+}
+
+std::string rewriteRuleModifiersSegment(
+    std::string_view modSeg,
+    const std::unordered_set<std::string>& exprKeywordSymbols,
+    const std::unordered_set<std::string>& keywordFuncs,
+    const std::unordered_set<std::string>& keywordMols,
+    const std::unordered_set<std::string>& keywordComps) {
+    std::string out;
+    out.reserve(modSeg.size());
+    std::size_t i = 0;
+    while (i < modSeg.size()) {
+        if (!isIdentStart(modSeg[i])) {
+            out.push_back(modSeg[i]);
+            ++i;
+            continue;
+        }
+        std::size_t j = i + 1;
+        while (j < modSeg.size() && isIdentChar(modSeg[j])) ++j;
+        const std::string_view tok = modSeg.substr(i, j - i);
+        out.append(tok);
+        i = j;
+        if (tok == "include_reactants" || tok == "exclude_reactants" ||
+            tok == "include_products" || tok == "exclude_products") {
+            std::size_t lp = i;
+            while (lp < modSeg.size() && (modSeg[lp] == ' ' || modSeg[lp] == '\t')) ++lp;
+            if (lp < modSeg.size() && modSeg[lp] == '(') {
+                int depth = 0;
+                std::size_t rp = lp;
+                while (rp < modSeg.size()) {
+                    if (modSeg[rp] == '(') ++depth;
+                    else if (modSeg[rp] == ')') {
+                        --depth;
+                        if (depth == 0) break;
+                    }
+                    ++rp;
+                }
+                if (rp < modSeg.size()) {
+                    out.append(modSeg.substr(i, lp - i + 1));
+                    const std::string_view inner = modSeg.substr(lp + 1, rp - lp - 1);
+                    const std::size_t comma = inner.find(',');
+                    if (comma != std::string_view::npos) {
+                        out.append(inner.substr(0, comma + 1));
+                        out.append(rewritePatternMolsAndComps(
+                            inner.substr(comma + 1), keywordMols, keywordComps));
+                    } else {
+                        out.append(inner);
+                    }
+                    out.push_back(')');
+                    i = rp + 1;
+                }
+            }
+        } else if (tok == "delay" || tok == "priority") {
+            std::size_t eq = i;
+            while (eq < modSeg.size() && (modSeg[eq] == ' ' || modSeg[eq] == '\t')) ++eq;
+            if (eq < modSeg.size() && modSeg[eq] == '=' &&
+                (eq + 1 >= modSeg.size() || modSeg[eq + 1] != '=')) {
+                out.append(modSeg.substr(i, eq - i + 1));
+                const std::size_t afterEq = eq + 1;
+                const std::size_t exprLen = findRateLawEnd(modSeg.substr(afterEq));
+                out.append(rewriteKeywordTokensInSegment(
+                    modSeg.substr(afterEq, exprLen), exprKeywordSymbols, keywordFuncs));
+                i = afterEq + exprLen;
+            }
+        }
+    }
+    return out;
+}
+
 std::string normalizeKeywordIdentifiersAndFunctions(const std::string& source) {
     std::unordered_set<std::string> keywordParams;
     std::unordered_set<std::string> keywordFuncs;
@@ -963,7 +1130,7 @@ std::string normalizeKeywordIdentifiersAndFunctions(const std::string& source) {
                 std::size_t pos = start + 1;
                 while (pos < code.size() && isIdentChar(code[pos])) ++pos;
                 const std::string ident = code.substr(start, pos - start);
-                if (isBlockedParamKeyword(ident)) {
+                if (needsParamKeywordMangling(ident)) {
                     std::size_t rest = pos;
                     while (rest < code.size() && (code[rest] == ' ' || code[rest] == '\t')) ++rest;
                     if (rest < code.size()) {
@@ -1248,7 +1415,15 @@ std::string normalizeKeywordIdentifiersAndFunctions(const std::string& source) {
                 if (arrowPos != std::string_view::npos) {
                     const std::size_t prodEnd = findSpeciesListEnd(codeSpan, arrowPos + arrowLen);
                     result.append(rewritePatternMolsAndComps(codeSpan.substr(0, prodEnd), keywordMols, keywordComps));
-                    result.append(rewriteKeywordTokensInSegment(codeSpan.substr(prodEnd), exprKeywordSymbols, keywordFuncs));
+                    const std::string_view rateAndMods = codeSpan.substr(prodEnd);
+                    const std::size_t rateEnd = findRateLawEnd(rateAndMods);
+                    result.append(rewriteKeywordTokensInSegment(
+                        rateAndMods.substr(0, rateEnd), exprKeywordSymbols, keywordFuncs));
+                    if (rateEnd < rateAndMods.size()) {
+                        result.append(rewriteRuleModifiersSegment(
+                            rateAndMods.substr(rateEnd), exprKeywordSymbols, keywordFuncs,
+                            keywordMols, keywordComps));
+                    }
                     result.append(commentSpan);
                 } else {
                     result.append(rewriteKeywordTokensInSegment(rawLine, exprKeywordSymbols, keywordFuncs));
@@ -1333,7 +1508,7 @@ std::string normalizeExpressionKeywords(const std::string& exprText) {
                 !tokenizesAsPlainString(ident)) {
                 out.append(kKeywordIdentPrefix);
                 out.append(ident);
-            } else if (!followedByLParen && isBlockedParamKeyword(ident)) {
+            } else if (!followedByLParen && needsParamKeywordMangling(ident)) {
                 out.append(kKeywordIdentPrefix);
                 out.append(ident);
             } else {
