@@ -17,7 +17,7 @@
 #include "engine/OdeIntegrator.hpp"
 #include "io/MatlabWriter.hpp"
 #include "io/NetWriter.hpp"
-#include "parser/BNGAstVisitor.hpp"
+#include "parser/ParseBngl.hpp"
 
 using namespace bng;
 

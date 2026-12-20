@@ -65,3 +65,33 @@ Tracks strictly behavior-preserving C++ and Python code-health, compiler-warning
 - Full C++ CTest: **947/947 passed** (`10.89s`).
 - Python architecture & affected suites (`test_architecture_dependencies.py`, `test_bionetgen.py`, `test_cpu_batch_ssa_moments.py`, `test_batch_ssa_numeric_limits.py`, `test_gpu_batch_ssa_expansion.py`, `test_legacy_macro_numeric_compare.py`, `test_xml_writer_molecule_deletion.py`, `test_xmlobj_resolve_ratelaw_parity.py`, `test_audit_wave1_netgen.py`, `test_audit_wave1_parser_expr.py`): **71 passed, 15 skipped, 0 failed** (`1.19s`).
 - `git diff --check`: clean.
+
+
+---
+
+## 2026-12-19 (`chore/daily-code-health-2026-12-19`, base: `main`)
+
+### Summary
+- **First-party `-Wall -Wextra` compiler warnings (112 unblocked first-party TUs)**: **105 -> 2** (**-103 warnings, -98.1%**; sole remaining are ANTLR-generated `cpp/parser/generated/BNGLexer.cpp:1217` and upstream `cpp/core/Map.cpp:102`, deliberately left untouched to preserve strict behavioral equivalence; default Release build remains at **0** first-party warnings).
+- **Dead code removal**: deleted **7** genuinely unreachable internal (`anonymous`-namespace) helper functions across `cpp/bindings/bind_atomizer.cpp`, `cpp/engine/NetworkGenerator.cpp`, and `cpp/io/NetWriter.cpp` (**-100 lines**).
+- **Header fan-out & compile-time decoupling**:
+  - Migrated **21** remaining unblocked translation units off ANTLR-including `cpp/parser/BNGAstVisitor.hpp` onto zero-ANTLR `cpp/parser/ParseBngl.hpp`, removed the duplicate `BNGAstVisitor.hpp` include in `cpp/actions/ActionDispatch.cpp`, and removed 5 now-unused ANTLR headers (`parser/antlr_compat.hpp`, `<antlr4-runtime.h>`, `generated/BNGLexer.h`, `generated/BNGParser.h`, `parser/PatternGraphBuilder.hpp`) from `cpp/io/NetWriter.cpp` after deleting dead `parseObservablePattern`.
+  - Preprocessed line reduction on `cpp/io/NetWriter.cpp`: **130,856 -> 117,541** (**-13,315 lines / -10.2%**); isolated median compile time `3.600s -> 3.559s` (**-1.1%**).
+  - Clean full-tree Release build (`cmake -B build -G Ninja -DCMAKE_BUILD_TYPE=Release && cmake --build build`, 765 targets): baseline `138.06s` real / `1080.27s` user; post-change `102.82s` real / `1034.81s` user (**-45.46s user CPU / -4.2%**, **-35.24s wall-clock**).
+- **Open-PR conflict hygiene**: 0 overlapping files across all open PRs (78 touched files checked).
+
+### Changes
+1. **`chore(cpp): remove 7 dead internal helper functions`**
+   - `cpp/bindings/bind_atomizer.cpp`: `py_has`.
+   - `cpp/engine/NetworkGenerator.cpp`: `parseOverwrite`.
+   - `cpp/io/NetWriter.cpp`: `stripQuotes`, `parseObservablePattern`, `formatInitialAmountName`, `parenthesize`, `energyDeltaExpression`.
+2. **`chore(cpp): migrate 21 unblocked TUs from BNGAstVisitor.hpp to ParseBngl.hpp`**
+   - Migrated `cpp/actions/ActionDispatch.cpp` (also removing duplicate include), `cpp/actions/InMemoryActionExecutor.cpp`, `cpp/bindings/bind_parser.cpp`, `cpp/compile/SymbolLiveness.cpp`, `cpp/engine/BngsimAdapter.cpp`, `cpp/engine/HybridModelGenerator.cpp`, `cpp/io/CppExportWriter.cpp`, `cpp/io/MatlabWriter.cpp`, `cpp/io/MexWriter.cpp`, `cpp/io/NetWriter.cpp` (also dropping 5 unused ANTLR headers), `cpp/io/SbmlWriter.cpp`, and 10 C++ test / host TUs.
+3. **`chore(cpp): fix remaining -Wall -Wextra warnings in first-party TUs and NFsim/NFnext headers`**
+   - `cpp/nfsim/NFreactions/transformations/transformation.hh`, `cpp/nfsim/NFcore/NFcore.hh`, `cpp/actions/ActionDispatch.cpp`: commented out unused parameter names on trivial inline stubs/lambdas (`-85` warnings across scanned TUs).
+   - `cpp/nfnext/include/nfnext/nfir.hpp`, `cpp/nfnext/include/nfnext/function_vm.hpp`, `cpp/io/NetWriter.hpp`: added default `{}` member initializers on aggregate struct fields (`-12` `-Wmissing-field-initializers` warnings).
+
+### Verification
+- Full C++ CTest: **1010/1010 passed** (`2.03s`).
+- Python architecture & affected suites (`test_architecture_dependencies.py`, `test_bionetgen.py`, `test_bng_parsing.py`, `test_nfsim_fixed_xml.py`, `test_nfsim_rnf_action.py`, `test_h_r1_parser_core.py`): **18 passed, 15 skipped, 0 failed** (`0.50s`).
+- `git diff --check`: clean.

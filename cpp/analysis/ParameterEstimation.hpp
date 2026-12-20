@@ -3,6 +3,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <functional>
+#include <map>
 #include <string>
 #include <vector>
 
@@ -108,6 +109,41 @@ struct AbcSmcResult {
     std::vector<double> epsilonSchedule;
     std::vector<double> essSchedule;
     std::size_t totalEvaluations = 0;
+    std::string toJSON() const;
+};
+
+struct PosteriorPredictiveOptions {
+    std::size_t nSamples = 200;
+    double tEnd = 100.0;
+    std::size_t nSteps = 100;
+    std::vector<double> credibleLevels = {0.5, 0.9, 0.95};
+    std::string method = "ode"; // "ode" or "ssa"
+    std::size_t ssaReplicates = 1;
+    std::vector<std::string> observables; // empty => all observables
+    std::uint64_t seed = 12345;
+    bool keepTrajectories = false;
+};
+
+struct PredictionBand {
+    double level = 0.95;
+    std::vector<double> lower;
+    std::vector<double> upper;
+};
+
+struct ObservablePrediction {
+    std::vector<double> mean;
+    std::vector<double> median;
+    std::vector<PredictionBand> bands;
+    std::vector<std::vector<double>> trajectories;
+};
+
+struct PosteriorPredictiveResult {
+    std::vector<double> times;
+    std::vector<std::string> observableOrder;
+    std::map<std::string, ObservablePrediction> observables;
+    std::size_t nSuccessful = 0;
+    std::size_t nFailed = 0;
+    bool keepTrajectories = false;
     std::string toJSON() const;
 };
 
@@ -217,6 +253,21 @@ public:
         const std::vector<double>& lowerBounds,
         const std::vector<double>& upperBounds,
         const AbcSmcOptions& options = {});
+
+    // Kitagawa systematic resampling of nSamples indices from non-negative particle weights
+    static std::vector<std::size_t> systematicResample(
+        const std::vector<double>& weights,
+        std::size_t nSamples,
+        std::uint64_t seed = 12345);
+
+    // Forward posterior predictive simulation from weighted ABC-SMC particles
+    static PosteriorPredictiveResult posteriorPredictive(
+        ast::Model& model,
+        const engine::GeneratedNetwork& network,
+        const std::vector<std::string>& paramNames,
+        const std::vector<std::vector<double>>& particles,
+        const std::vector<double>& weights,
+        const PosteriorPredictiveOptions& options = {});
 
     // Saltelli sample generator: rows = N * (k + 2), cols = k
     static DenseMatrix sobolSample(
