@@ -7838,6 +7838,7 @@ BngExecutionResult executeFromBioNetGen(const bng::compile::CompiledModel& sourc
         }
     }
 
+    constexpr std::uint32_t kNoPerMatchCacheRadius = 0xFFFFFFFFu;
     struct RuleIncPlan {
         enum class Kind : std::uint8_t {
             None = 0,
@@ -7863,6 +7864,7 @@ BngExecutionResult executeFromBioNetGen(const bng::compile::CompiledModel& sourc
         bool collapse0{false};
         bool requiresAcyclic{false};
         double extraVolumeFactor{1.0};
+        std::uint32_t perMatchCacheRadius{kNoPerMatchCacheRadius};
     };
     auto isProductMolecularityStaticallySatisfied = [&](const ExpandedRuleIR& rule) -> bool {
         if (rule.product_molecularity.empty()) return true;
@@ -8119,8 +8121,43 @@ BngExecutionResult executeFromBioNetGen(const bng::compile::CompiledModel& sourc
             typeHasDup[rule.pattern.nodes[0].molecule_type] == 0) {
             const auto l0 = incIndex.registerSingleNode(rule.pattern, 0, nullptr);
             if (l0 != IncrementalRuleIndex::kNone) {
-                ruleIncPlans[index].kind = RuleIncPlan::Kind::SingleNodePerMatch;
-                ruleIncPlans[index].list0 = l0;
+                auto& p = ruleIncPlans[index];
+                p.kind = RuleIncPlan::Kind::SingleNodePerMatch;
+                p.list0 = l0;
+                if (rule.runtime_arrhenius.enabled) {
+                    bool localOnly = allEnergyPatternsStatic && allEnergyPatternsLocal &&
+                                     !rule.move_connected && !rule.species_level_transport &&
+                                     !rule.actions.empty();
+                    if (localOnly) {
+                        for (const auto& act : rule.actions) {
+                            if (act.kind == ActionKind::SetSiteState) {
+                                if (act.target_node != 0) { localOnly = false; break; }
+                            } else if (act.kind == ActionKind::Bind || act.kind == ActionKind::Unbind) {
+                                if (act.target_node != 0 || act.partner_node != 0) { localOnly = false; break; }
+                            } else {
+                                localOnly = false;
+                                break;
+                            }
+                        }
+                    }
+                    if (localOnly) {
+                        p.perMatchCacheRadius = static_cast<std::uint32_t>(maxEnergyPatternRadius);
+                    }
+                } else if (hasLocalFuncs && preparedRates[index].isDynamic && !hasExpressionDelays &&
+                           preparedRates[index].compiledFunction->observableDependencies().empty()) {
+                    bool localFast = !rule.local_observable_bindings.empty();
+                    for (const auto& lb : rule.local_observable_bindings) {
+                        if (lb.reactant_node != 0 || !lb.molecule_scope ||
+                            lb.observable_index >= observables.size() ||
+                            !observables[lb.observable_index].allTermsFastMoleculeLocal) {
+                            localFast = false;
+                            break;
+                        }
+                    }
+                    if (localFast) {
+                        p.perMatchCacheRadius = 1u;
+                    }
+                }
                 continue;
             }
         }
@@ -8336,6 +8373,27 @@ BngExecutionResult executeFromBioNetGen(const bng::compile::CompiledModel& sourc
 
     std::vector<std::size_t> ruleIncCounts(nExpandedRules, 0);
     std::vector<std::uint8_t> ruleUsedInc(nExpandedRules, 0);
+
+    // Incremental radius-bounded per-slot weight cache for SingleNodePerMatch rules
+    // (static local Arrhenius and molecule-scoped local-function rules).
+    std::vector<std::size_t> pmCachedRules;
+    std::uint32_t maxPmCacheRadius = 0;
+    for (std::size_t ri = 0; ri < nExpandedRules; ++ri) {
+        if (ruleIncPlans[ri].kind == RuleIncPlan::Kind::SingleNodePerMatch &&
+            ruleIncPlans[ri].perMatchCacheRadius != kNoPerMatchCacheRadius) {
+            pmCachedRules.push_back(ri);
+            if (ruleIncPlans[ri].perMatchCacheRadius > maxPmCacheRadius) {
+                maxPmCacheRadius = ruleIncPlans[ri].perMatchCacheRadius;
+            }
+        }
+    }
+    std::vector<std::vector<double>> pmCachedWeights(nExpandedRules);
+    std::vector<std::vector<std::uint8_t>> pmCachedValid(nExpandedRules);
+    std::vector<std::uint32_t> pmBfsQ;
+    std::vector<std::uint32_t> pmBfsDepth;
+    std::vector<std::uint32_t> pmBfsStamp;
+    std::uint32_t pmBfsEpoch = 0;
+    Embedding singleNodeArrEmb({ParticleId{}}, {TypeId{}});
 
     auto sampleIncMatch = [&](std::size_t ruleIdx) -> Embedding {
         const auto& plan = ruleIncPlans[ruleIdx];
@@ -8818,6 +8876,48 @@ BngExecutionResult executeFromBioNetGen(const bng::compile::CompiledModel& sourc
         for (;;) {
             if (!pending && hasAnyPopThresholds) reconcilePopulationThresholds();
             if (!pending) {
+                if (!pmCachedRules.empty()) {
+                    const auto& dirty = state.dirtySlots();
+                    if (!dirty.empty()) {
+                        const std::size_t cap = state.capacity();
+                        if (pmBfsStamp.size() < cap) pmBfsStamp.resize(cap, 0);
+                        if (++pmBfsEpoch == 0) {
+                            std::fill(pmBfsStamp.begin(), pmBfsStamp.end(), 0);
+                            pmBfsEpoch = 1;
+                        }
+                        pmBfsQ.clear();
+                        pmBfsDepth.clear();
+                        for (const std::uint32_t ds : dirty) {
+                            if (ds < cap && pmBfsStamp[ds] != pmBfsEpoch) {
+                                pmBfsStamp[ds] = pmBfsEpoch;
+                                pmBfsQ.push_back(ds);
+                                pmBfsDepth.push_back(0);
+                            }
+                        }
+                        for (std::size_t head = 0; head < pmBfsQ.size(); ++head) {
+                            const std::uint32_t s = pmBfsQ[head];
+                            const std::uint32_t d = pmBfsDepth[head];
+                            for (const std::size_t ri : pmCachedRules) {
+                                if (d <= ruleIncPlans[ri].perMatchCacheRadius && s < pmCachedValid[ri].size()) {
+                                    pmCachedValid[ri][s] = 0;
+                                }
+                            }
+                            if (d >= maxPmCacheRadius || !state.slotAlive(s)) continue;
+                            const std::size_t sc = typesById[state.typeAtSlot(s)]->sites.size();
+                            const std::size_t sBase = state.slotBase(s);
+                            for (std::size_t si = 0; si < sc; ++si) {
+                                const auto bi = state.bondAtOffset(sBase + si);
+                                if (!bi.particle.valid()) continue;
+                                const std::uint32_t ns = bi.particle.index;
+                                if (ns < cap && pmBfsStamp[ns] != pmBfsEpoch && state.slotAlive(ns)) {
+                                    pmBfsStamp[ns] = pmBfsEpoch;
+                                    pmBfsQ.push_back(ns);
+                                    pmBfsDepth.push_back(d + 1);
+                                }
+                            }
+                        }
+                    }
+                }
                 incIndex.sync(state, &matcher);
                 if (anyMatchesPopulated) {
                     for (std::size_t i = 0; i < nExpandedRules; ++i) {
@@ -9427,13 +9527,30 @@ BngExecutionResult executeFromBioNetGen(const bng::compile::CompiledModel& sourc
                             const TypeId t0 = l0.node.molecule_type;
                             const double baseRate = (!rule.runtime_arrhenius.enabled && !hasLocalFuncs)
                                 ? evalGlobalRate() : rate;
+                            const bool useSlotCache =
+                                (plan.perMatchCacheRadius != kNoPerMatchCacheRadius);
+                            if (useSlotCache) {
+                                const std::size_t cap = state.capacity();
+                                if (pmCachedWeights[index].size() < cap) {
+                                    pmCachedWeights[index].resize(cap, 0.0);
+                                    pmCachedValid[index].resize(cap, 0);
+                                }
+                            }
+                            auto& cachedW = pmCachedWeights[index];
+                            auto& cachedV = pmCachedValid[index];
                             double prop = 0.0;
                             for (const auto p : parts) {
+                                if (useSlotCache && cachedV[p.index]) {
+                                    const double w = cachedW[p.index];
+                                    weights.push_back(w);
+                                    prop += w;
+                                    continue;
+                                }
                                 double mRate = baseRate;
                                 if (rule.runtime_arrhenius.enabled) {
-                                    const Embedding singleEmb({p}, {t0});
+                                    singleNodeArrEmb.setNode(0, p, t0);
                                     mRate = evaluateRuntimeArrheniusRate(
-                                        rule, index, singleEmb, currentObservableValues);
+                                        rule, index, singleNodeArrEmb, currentObservableValues);
                                     mRate *= rule.volume_factor;
                                 } else if (hasLocalFuncs && prep.isDynamic) {
                                     ParticleId cachedComplexAnchor{};
@@ -9458,6 +9575,10 @@ BngExecutionResult executeFromBioNetGen(const bng::compile::CompiledModel& sourc
                                     mRate *= rule.volume_factor;
                                 }
                                 const double w = mRate / rule.symmetry_divisor;
+                                if (useSlotCache) {
+                                    cachedW[p.index] = w;
+                                    cachedV[p.index] = 1;
+                                }
                                 weights.push_back(w);
                                 prop += w;
                             }

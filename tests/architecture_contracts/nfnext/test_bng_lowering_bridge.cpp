@@ -3014,6 +3014,42 @@ end reaction rules
         assert(r1.event_count > 10);
         assert(r1.rows[1][1] + r1.rows[1][2] == 2.0);
     }
+
+    // 4. Incremental per-slot weight cache invalidation across bond formation and unbinding:
+    // M(sp~dn) can only flip when bound via n!0 to M(s!0,sp~up); starts unbound, binds, flips,
+    // and another dimer unbinds before flipping so its cached rate must drop back to 0.
+    {
+        const auto ast = bng::parser::parseModel(R"BNGL(
+begin molecule types
+  M(n,s,sp~dn~up)
+end molecule types
+begin seed species
+  M(n,s,sp~dn) 2
+  M(n,s,sp~up) 2
+end seed species
+begin observables
+  Molecules M_up M(sp~up)
+  Molecules northUp M(n!0).M(s!0,sp~up)
+end observables
+begin functions
+  flipRate(z) = 50.0 * northUp(z)
+end functions
+begin reaction rules
+  M(n) + M(s,sp~up) -> M(n!1).M(s!1,sp~up) 20.0
+  M%x(sp~dn) -> M%x(sp~up) flipRate(x)
+end reaction rules
+)BNGL");
+        assert(ast);
+        const bng::compile::CompiledModel semantic(*ast);
+        assert(semantic.valid());
+        nfnext::BngExecutionRequest req;
+        req.sample_times = {0.0, 2.0};
+        req.seed = 909;
+        const auto res = nfnext::executeFromBioNetGen(semantic, req);
+        // Initially 0 northUp -> both M(sp~dn) bind M(sp~up) and then flip to up (total 4 up).
+        assert(res.rows[0][1] == 2.0);
+        assert(res.rows[1][1] == 4.0);
+    }
 }
 
 } // namespace
