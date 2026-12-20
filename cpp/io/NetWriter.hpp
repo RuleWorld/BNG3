@@ -27,22 +27,22 @@ struct DerivedRateInfo {
     bool isPerReactionArrhenius = false;  // true for energy-pattern per-reaction rates
     // Per-species rate parameters for local function rules:
     // maps reactant species index -> (param name, numeric value)
-    std::unordered_map<std::size_t, std::pair<std::string, double>> perSpeciesRates;
+    std::unordered_map<std::size_t, std::pair<std::string, double>> perSpeciesRates{};
     // Per-reaction rate parameters for Arrhenius energy-pattern rules:
     // maps reaction index -> (parameter name, numeric value)
-    std::unordered_map<std::size_t, std::pair<std::string, double>> perReactionRates;
+    std::unordered_map<std::size_t, std::pair<std::string, double>> perReactionRates{};
     // Symbolic expressions for static per-reaction Arrhenius rate parameters:
     // maps reaction index -> (parameter name, symbolic expression)
-    std::unordered_map<std::size_t, std::pair<std::string, ast::Expression>> perReactionRateExpressions;
+    std::unordered_map<std::size_t, std::pair<std::string, ast::Expression>> perReactionRateExpressions{};
     // Time-dependent scoped rates remain no-argument functions evaluated by
     // the simulation clock instead of being folded to per-reaction numbers.
     std::unordered_map<std::size_t,
                        std::pair<std::string, ast::Expression>>
-        perReactionRateFunctions;
+        perReactionRateFunctions{};
     // Runtime-only constants for scoped-rate functions whose clock-bearing
     // branches are unreachable after substituting per-reaction scope counts.
     // The symbolic functions above remain unchanged for .net serialization.
-    std::unordered_map<std::size_t, double> perReactionRuntimeRateConstants;
+    std::unordered_map<std::size_t, double> perReactionRuntimeRateConstants{};
 };
 
 struct NetWriterOptions {

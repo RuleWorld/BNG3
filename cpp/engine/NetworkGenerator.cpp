@@ -119,20 +119,6 @@ bool parsePrintIter(const compile::SimulationProtocol& protocol) {
     return false;
 }
 
-bool parseOverwrite(const compile::SimulationProtocol& protocol) {
-    for (const auto& action : protocol.actions) {
-        if (action.name != "generate_network") {
-            continue;
-        }
-        const auto found = action.arguments.find("overwrite");
-        if (found == action.arguments.end()) {
-            continue;
-        }
-        return parseBooleanLike(found->second);
-    }
-    return true;  // default: always regenerate (overwrite=1)
-}
-
 bool parseCheckIso(const compile::SimulationProtocol& protocol) {
     for (const auto& action : protocol.actions) {
         if (action.name != "generate_network") {

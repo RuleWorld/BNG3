@@ -1493,18 +1493,6 @@ py::dict py_atomize_archive(const py::buffer& data,
 // Python <-> C++ conversion helpers for collapsed modern/*.py shims
 // ---------------------------------------------------------------------------
 
-bool py_has(const py::handle& obj, const char* snake, const char* camel = nullptr) {
-    if (obj.is_none()) return false;
-    if (py::hasattr(obj, snake)) return true;
-    if (camel && py::hasattr(obj, camel)) return true;
-    if (py::isinstance<py::dict>(obj)) {
-        py::dict d = py::reinterpret_borrow<py::dict>(obj);
-        if (d.contains(snake)) return true;
-        if (camel && d.contains(camel)) return true;
-    }
-    return false;
-}
-
 py::object py_get(const py::handle& obj, const char* snake, const char* camel = nullptr) {
     if (obj.is_none()) return py::none();
     if (py::hasattr(obj, snake)) {

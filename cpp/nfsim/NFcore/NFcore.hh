@@ -791,7 +791,7 @@ namespace NFcore
 
 
 			void addLocalFunction(LocalFunction *lf);
-			void getLocalFunction(string funcName) const { throw std::runtime_error("getLocalFunction not yet implemented."); };
+			void getLocalFunction(string /*funcName*/) const { throw std::runtime_error("getLocalFunction not yet implemented."); };
 
 
 			/* functions to output simulation properties to the registered file*/
@@ -2748,7 +2748,7 @@ namespace NFcore
 			 *  state-local equivalence probe compare q(s->s') per physical successor
 			 *  instead of only per channel, which matters because a compact encoding
 			 *  collapses many distinct transitions into a single channel. */
-			virtual void listMatchIds(vector <int> &ids) const { }
+			virtual void listMatchIds(vector <int> & /*ids*/) const { }
 			virtual void printDetails() const;
 			void fire(double random_A_number);
 			// AS2023 - additional call sig to use with reaction firing tracking. The call
@@ -2950,7 +2950,7 @@ namespace NFcore
 			int countMatchesInComplex(unsigned int reactantIndex, Molecule *m);
 
 			/* The list or tree that holds the matches of reactant r. */
-			virtual ReactantContainer *getReactantContainer(unsigned int r) const { return 0; }
+			virtual ReactantContainer *getReactantContainer(unsigned int /*r*/) const { return 0; }
 
 			/* NFinput splits a rule with a symmetric component in its reaction
 			 * centre into one reaction per permutation (name_sym1, _sym2, ...).
@@ -3290,7 +3290,7 @@ namespace NFcore
 			void printDetailsLong();
 
 			//Diffusion functions
-			double getDistance(Complex * c) {return 1000.0; };
+			double getDistance(Complex * /*c*/) {return 1000.0; };
 			double getXpos() { return 0; };
 			double getYpos() { return 0; };
 			double getZpos() { return 0; };

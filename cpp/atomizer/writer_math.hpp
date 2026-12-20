@@ -79,6 +79,12 @@ struct PolyTerm {
 using PolyMonomial = std::vector<std::pair<std::string, int>>;
 using Polynomial = std::map<PolyMonomial, PolyTerm>;
 
+struct FunctionDefinitionLookup {
+    std::unordered_map<std::string, std::pair<std::vector<std::string>, std::string>> entries;
+    bool all_plain = true;
+    std::vector<std::string> ordered_keys;
+};
+
 /**
  * Read-only structural lookup cache scoped to one writer invocation.
  */
@@ -94,10 +100,8 @@ struct WriterModelCache {
     std::optional<std::vector<std::string>> compartment_ids;
     std::optional<std::set<std::string>> compartment_amt_names;
     std::optional<std::set<std::string>> event_parameter_targets;
-    std::optional<std::unordered_map<std::string, std::pair<std::vector<std::string>, std::string>>>
-        fn_lookup_with_names;
-    std::optional<std::unordered_map<std::string, std::pair<std::vector<std::string>, std::string>>>
-        fn_lookup_ids_only;
+    std::optional<FunctionDefinitionLookup> fn_lookup_with_names;
+    std::optional<FunctionDefinitionLookup> fn_lookup_ids_only;
     std::optional<bool> parameters_plain_ascii;
 
     // Species reference classification index (std_to_std, amt_to_std, conc_to_std)
@@ -181,6 +185,16 @@ std::string extend_function(
     const OrderedMap<std::string, SBMLFunctionDefinition>& function_definitions);
 
 // Reserved names, synthetic amount observables, parameter curation & BNGL functions
+const std::set<std::string>& cached_reserved_model_names(
+    const SBMLModel& model, std::set<std::string>& local_storage);
+const std::set<std::string>& cached_reserved_model_names_lower(
+    const SBMLModel& model,
+    std::set<std::string>& local_storage,
+    const std::set<std::string>* reserved_names = nullptr);
+const std::set<std::string>& cached_reserved_model_amt_names(
+    const SBMLModel& model, std::set<std::string>& local_storage);
+const std::set<std::string>& cached_parameter_amt_names(
+    const SBMLModel& model, std::set<std::string>& local_storage);
 std::set<std::string> _reserved_model_names(const SBMLModel& model);
 std::set<std::string> _reserved_model_names_lower(
     const SBMLModel& model, const std::set<std::string>* reserved_names = nullptr);

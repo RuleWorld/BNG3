@@ -36,7 +36,7 @@
 #include "engine/NetworkGenerator.hpp"
 #include "engine/ObservableProjection.hpp"
 #include "io/RegulatoryGraphWriter.hpp"
-#include "parser/BNGAstVisitor.hpp"
+#include "parser/ParseBngl.hpp"
 
 namespace {
 
