@@ -48,3 +48,77 @@ Persistent log of daily adversarial bug-hunting and bug-fixing passes across `Ru
 - **Netgen, Symmetry & Pattern Matching vs `BNG2.pl`** (all passed to `<= 1e-9`): bivalent homodimer + ring closure symmetry, 4-member ring `A-B-A-B` symmetry, head-to-tail dimer/ring symmetry, trimolecular identical reactants, asymmetric state change / deletion / filters / compartments / `{MatchOnce}` / 2-arg local functions on identical reactant patterns, `include_reactants`/`exclude_reactants`/`include_products`/`exclude_products` (forward & bidirectional, multi-pattern, index 2 bond patterns), `DeleteMolecules` (partial, homodimer, 4-molecule hub, double bond, bidirectional), intramolecular `.` vs intermolecular `+`, bond rewiring/partner exchange, polyvalent double bonds, duplicate rule summing, `max_agg`, `max_stoich` hash, `Sat`/`MM`/`Hill` rates, `%tag` local functions (1-arg and 2-arg, bidirectional).
 - **Cross-backend & Independent Oracles**: `writeSBML()` -> `libRoadRunner` on cBNGL/symmetry/functional/`if()`/`Sat`/`Hill`/fixed-species (all `< 6e-6`), `NetWriter` -> `readFile(.net)` -> ODE round-trip (`0.00e+00`), `writeXML()` -> native `NFsim` on local functions & compartments, `parameter_scan` & `bifurcate` vs `BNG2.pl`, NFnext/NFcore/SSA/PLA/PSA parity on cBNGL and Netgen models.
 - **Documented BNG3 contracts verified (not bugs)**: `TotalRate` omitting compartment volume scaling (`A09-01`), `{MatchOnce}` proportional multiplicity weighting across distinct products, molecule-level `!+` wildcard enforcement (#1135), `R1-ODE-07` / `R2-ODE-10` `resetConcentrations()` session and `t_start` reset semantics.
+
+---
+
+## 2026-12-20
+
+- **Base**: `origin/fix/daily-redteam-2026-12-20-df` (`707e29d8`) — stacked on `#1214`
+- **Branch**: `fix/daily-redteam-2026-12-20`
+- **Hunted lanes**:
+  - **Lane 6**: SBML Atomizer Import/Export & Round-Tripping (`cpp/atomizer/`, `cpp/io/SbmlWriter*`, `cpp/io/SbmlMultiWriter*` vs `libRoadRunner`, `libsbml`, and analytical oracles)
+  - **Lane 1**: Parser, Lexer, Expressions & Actions (`cpp/parser/`, `cpp/ast/Expression.cpp`, `cpp/actions/` vs `BNG2.pl` and analytical oracles)
+  - **Targeted Lane 5**: Stochastic & Network-Free Solvers (SSA, NFnext, NFcore, RuleMonkey, HPP vs ODE and native `NFsim`)
+- **Open PRs deduplicated against**: #1214 (base: piecewise dense Jacobian in `OdeIntegrator`), #1213/#1212/#1211/#1210/#1199/#1193 (NetGen/NFnext perf), #1209 (WASM host ABI), #1207 (lint/CI), #1206 (FIM JSON), #1204 (`fix/daily-redteam-2026-12-19`: `identifiability.py`, `petab.py`, `to_chars_compat.hpp`), #1203 (`XppOdeWriter`, `ResolvedExpressionMathML`, `NetReader`, `BpslEvaluator`), #1200 (`cpp/analysis/*`), #1190 (`fix/daily-redteam-2026-12-18`: PLA/PSA delays, `PythonExportWriter`, `jax_ode`).
+
+### Fixed Bugs
+
+1. **RT-2026-12-20-01 (High — `cpp/atomizer/events.cpp`)**: Mixed fixed-time/scheduled SBML events and state-dependent SBML events split across imperative `begin actions` and native `begin bng3_events` silently drop `t=0` event cascades and invert priority ordering at shared execution timestamps.
+   - **Minimal reproducers**:
+     - `t=0` cascade: `E1` (`S1 > 5`, `initialValue="false"`, firing at `t = 0`) sets `S2 = 10`; `E2` (`S2 > 5`, `initialValue="true"`) sets `S3 = 42`.
+     - Shared-time priority inversion: `E_time` (`time >= 1.0`, `priority = 1`) sets `S2 = 10` while `E_state` (`S1 < 6.065306597126334`, `priority = 10`, `useValuesFromTriggerTime="false"`, crossing at `t = 1.0`) sets `S2 = S2 * 3` (initial `S2 = 1`).
+   - **Independent oracle comparison (`libRoadRunner` 2.10.0)**:
+     - Cascade: `libRoadRunner` yields `S3 = 42.0`; BNG3 before fix yielded `S3 = 0.0` (100% error) because imperative `setConcentration("S2", "10")` ran before `simulate()`, hiding the `false -> true` edge of `S2 > 5` from `bng3_events`.
+     - Priority: `libRoadRunner` yields `S2 = 10.0` (`E_state` executes first at priority 10 setting `S2 = 3`, then `E_time` executes second at priority 1 setting `S2 = 10`); BNG3 before fix executed imperative `E_time` first and `E_state` second, yielding `S2 = 30.0` (200% error).
+   - **Root cause**: `cpp/atomizer/events.cpp` kept scheduled imperative `setConcentration`/`setParameter` actions alongside `begin bng3_events` even when a scheduled event fired at `t = 0` or carried an explicit `<priority>`, causing imperative actions to execute before native `bng3_events` initialization or out of priority order.
+   - **Fix commit**: `6e090c13` (`fix(atomizer): unify mixed scheduled and native SBML events in native runtime`).
+   - **Regression tests**:
+     - `tests/python/test_redteam_2026_12_20.py::test_sbml_cascading_t0_event_into_state_event`
+     - `tests/python/test_redteam_2026_12_20.py::test_sbml_mixed_time_and_state_event_priority_ordering`
+
+2. **RT-2026-12-20-02 (High — `cpp/atomizer/events.cpp`)**: Simultaneous fixed-time SBML events with read-after-write hazards silently fold stale pre-priority values into static imperative `setConcentration`/`setParameter` actions.
+   - **Minimal reproducer**: Two events at `time >= 1`: `E_high` (`priority = 10`) sets `S1 = S1 * 3`, `E_low` (`priority = 1`) sets `S1 = S1 + 10` (both `useValuesFromTriggerTime="false"` and `"true"`), followed by `E_later` at `time >= 2` setting `S1 = S1 * 2` (with initial `S1 = 1`).
+   - **Independent oracle comparison (`libRoadRunner` 2.10.0)**:
+     - With `useValuesFromTriggerTime="false"`: `libRoadRunner` yields `S1(1.5) = 13.0`, `S1(2.5) = 26.0`; BNG3 before fix folded both against `S1(0)=1` and emitted `setConcentration(S1, "3"); setConcentration(S1, "11")`, yielding `11.0` and `6.0`.
+     - With `useValuesFromTriggerTime="true"`: `libRoadRunner` yields `S1(1.5) = 11.0`, `S1(2.5) = 22.0`; BNG3 before fix recorded `scheduled_values` in XML order rather than priority order, so `E_later` folded against `3.0` instead of `11.0`, yielding `S1(2.5) = 6.0`.
+   - **Root cause**: `synthesize_event_actions` folded simultaneous fixed-time event RHS expressions against strictly earlier `scheduled_values` (`et < time_value`) prior to priority sorting and recorded simultaneous writes in declaration order.
+   - **Fix commit**: `84d36ff6` (`fix(atomizer): defer simultaneous execution-time SBML events with read-after-write hazards`).
+   - **Regression tests**:
+     - `tests/python/test_redteam_2026_12_20.py::test_sbml_simultaneous_fixed_time_events_eval_at_exec_time[false]`
+     - `tests/python/test_redteam_2026_12_20.py::test_sbml_simultaneous_fixed_time_events_eval_at_exec_time[true]`
+
+3. **RT-2026-12-20-03 (Medium-High — `cpp/parser/BNGAstVisitor.cpp`, `cpp/parser/ParseBngl.hpp`, direct `species_def()` callers)**: BNG3 rejects dozens of `BNG2.pl`-valid molecule, compartment, and observable names colliding with BNGL lexer keywords (`min`, `max`, `if`, `sin`, `time`, `ode`, `type`, `model`, `species`, `rules`, `end`, `delay`, `tfun`, etc.), and `normalizeTfunSyntax` mis-rewrites a molecule named `tfun(a)` as a `TFUN(...)` rate-law call.
+   - **Minimal reproducers**: Models declaring molecules `min(a)`/`tfun(a)`/`end(a)`, compartments `min`/`end`/`delay` (including parent compartments and `setConcentration("@min:type(a)", 20)`), and observables `ode`/`min`/`end` (including references inside `begin functions`).
+   - **Independent oracle comparison (`BNG2.pl` + closed-form ODE)**: Across a 50-keyword differential sweep against `BNG2.pl`, BNG3 previously failed on 39 molecule names, 46 compartment names, and 47 observable names where `BNG2.pl` succeeded; after the fix, `BNG2=OK / BNG3=FAIL` dropped to `0` across all 5 roles (`mol`, `comp`, `obs`, `param`, `func`) and ODE trajectories match exact analytical solutions to `< 1e-5`.
+   - **Root cause**: `normalizeKeywordIdentifiersAndFunctions` only scanned `begin parameters` and `begin functions`, `normalizeTfunSyntaxImpl` rewrote `tfun(...)` without checking whether `tfun` was declared as a molecule type, `parseBlockTransition`/`isBlockBoundary` mistook `end <dim> <vol>` inside `begin compartments` for a block terminator, and direct `BNGParser::species_def()`/`observable_pattern()` re-parsers in `OdeIntegrator`, `NFinput_fromAst`, `ActionDispatch`, `InMemoryActionExecutor`, `BngsimAdapter`, `PopulationMappingRule`, and `HybridModelGenerator` re-parsed unmangled pattern strings without mangling keyword molecule/compartment tokens.
+   - **Fix commit**: `1e52ba88` (`fix(parser): allow BNG2-valid keyword names for molecules, compartments, and observables`).
+   - **Regression tests**:
+     - `tests/python/test_redteam_2026_12_20.py::test_parser_accepts_bng2_keyword_molecule_names` (10 cases)
+     - `tests/python/test_redteam_2026_12_20.py::test_parser_accepts_bng2_keyword_compartment_names` (10 cases)
+     - `tests/python/test_redteam_2026_12_20.py::test_parser_accepts_bng2_keyword_observable_names` (10 cases)
+     - `tests/python/test_redteam_2026_12_20.py::test_parser_keyword_observable_in_function_and_rule`
+     - `tests/python/test_redteam_2026_12_20.py::test_parser_keyword_parent_compartment_and_set_concentration`
+
+4. **RT-2026-12-20-04 (Medium-High — `cpp/parser/BNGAstVisitor.cpp`)**: BNG3 rejects 21 `BNG2.pl`-valid parameter names colliding with structural, rate-law, action, or rule-modifier BNGL keywords (`Species`, `Molecules`, `DeleteMolecules`, `MoveConnected`, `MatchOnce`, `include_reactants`, `Sat`, `Hill`, `Arrhenius`, `simulate`, `setParameter`, etc.), and naive keyword mangling in reaction rules would clobber trailing rule modifiers sharing the same name.
+   - **Minimal reproducers**: Parameters named `Species`/`Molecules` alongside `Species`/`Molecules` observables, and `DeleteMolecules`/`MoveConnected`/`TotalRate` alongside `A(b!1).B(a!1) -> B(a) DeleteMolecules DeleteMolecules`.
+   - **Independent oracle comparison (`BNG2.pl` + closed-form ODE)**: `BNG2.pl` accepted all 21 structural/modifier/rate-law/action parameter names and produced exact trajectories; after the fix, `BNG2=OK / BNG3=FAIL` is `0` across all 43 tested structural keywords and all trajectories match analytical/`BNG2.pl` solutions to `< 1e-5`.
+   - **Root cause**: `isBlockedParamKeyword` used an incomplete hardcoded lowercase list instead of checking whether `BNGParser::param_name()` accepts the identifier, and `ScanBlock::ReactionRules` mangled the entire post-product tail instead of splitting `rate_law` from trailing `rule_modifiers*`.
+   - **Fix commit**: `92765f9a` (`fix(parser): support parameter names colliding with structural BNGL keywords`).
+   - **Regression tests**:
+     - `tests/python/test_redteam_2026_12_20.py::test_parser_structural_keyword_param_with_observables`
+     - `tests/python/test_redteam_2026_12_20.py::test_parser_rule_modifier_keyword_param_with_modifier`
+     - `tests/python/test_redteam_2026_12_20.py::test_parser_rate_law_and_action_keyword_params` (7 cases)
+
+### Deferred / Reproduced Only
+
+- None.
+
+### Probed / Clean Surfaces
+
+- **Lane 6 — SBML Atomizer Import & Export vs `libRoadRunner`, `libsbml`, & analytical oracles**:
+  - Events (`<= 1e-7`): `useValuesFromTriggerTime="false"` with delay, `persistent="false"` cancellation and 3x re-triggering, `initialValue="false"` with delay, re-entrant delayed events (2 instances in flight), execution-time dynamic priority with delay, high-priority event cancelling low-priority `persistent="false"` event, simultaneous event swaps (`S1<->S2`, `k1<->k2`), dynamic compartment volume + concentration species + event, simultaneous compartment-size + concentration assignment, `speciesReference` stoichiometry event assignment, event + `conversionFactor`, event jump preserved in `delay()` history.
+  - Rules, `initialAssignment`, MathML, fast reactions & units (`<= 1e-9`): `rateRule` on concentration species in dynamic compartment, `assignmentRule` overriding compartment size at `t=0` and reverse-order chains, `initialAssignment` on compartment/stoichiometry/concentration species, `delay()` on composite/concentration/state-dependent `tau`/`csymbol time`, `rateOf()` in `rateRule` & `assignmentRule`, `csymbol avogadro`, 0-arg `functionDefinition` and param shadowing species ID, 0D compartments, autocatalytic & fractional stoichiometries, `constant="true"` species in reactions, `kineticLaw` referencing `speciesReference` ID, `fast` reactions (unimolecular, bimolecular nonlinear, homodimer `2A<->B`, 2 coupled fast chain, concentration species in non-unit compartment; fast+event explicitly refused), unit normalization (`mmol`/`mL`/`min`/`item`/`uL`; mixed incompatible units explicitly refused).
+  - SBML `comp`, `multi`, `arrays` packages vs `libsbml` `CompFlatteningConverter` + `libRoadRunner`: `timeConversionFactor` & `extentConversionFactor`, `replacedElement` with `conversionFactor`, `replacedBy`, `ports`, `deletion` (reactions and events via `metaIdRef`), 2-level nested submodels, `delay()` & `rateOf()` with `timeConversionFactor`, hand-crafted SBML-multi `subListOfSpeciesFeatures` (`relation="or"`), 1D & 2D arrays with arithmetic indices, `<vector>` `initialAssignment`, arrayed events & `rateRule`s.
+  - SBML Export (`writeSBML` & `writeSBMLMulti`, `0` `libsbml` errors, `<= 1e-8` vs `libRoadRunner` / round-trip): `TotalRate` homodimers & compartments, `Sat`/`MM`/`Hill`, `tfun` (linear & step), local functions, derived compartment volumes, time-dependent parameters, post-`setParameter`/`setVolume`/`setConcentration` state, `Species` count-filter observables, multi-arg `min`/`max`/`sum`/`avg`/`sign`/`floor`/`ceil`/`rem`/`quotient`/`rint`/trig/hyperbolic/modulo/XOR/`log2`/factorial, `bng3_events` export (L2 and L3V2 with delay/priority/`initialValue=false`/param assignments), `writeSBMLMulti` round-trip on single-compartment 3D & wildcards (clean refusals on energy patterns, `mratio`, `DeleteMolecules`, non-ground `Species` obs).
+- **Lane 1 — Parser, Expressions & Actions vs `BNG2.pl`** (`<= 1e-11`): `setParameter` (derived params, expressions, seed species, compartment volume), `saveParameters`/`resetParameters`, `setConcentration`/`addConcentration` (complexes, compartments, generated species, fixed `$` species, symbolic vs numeric overrides, post-`setParameter`), `saveConcentrations`/`resetConcentrations` (named labels + `setParameter`), `setVolume` + `continue=>1`, `parameter_scan` (`reset_conc=>0/1`, `log_scale=>1`, `par_scan_vals`, compartment volume scan), `bifurcate`, `quit()`, `stop_if` + `print_on_stop`, `sample_times`, `substanceUnits("Concentration")`, `readFile(.net)` + `setParameter` + `simulate`, `writeModel({evaluate_expressions=>1})`, `Sat`/`MM`, zero-arg functions without parens, parameter named `t`.
+- **Targeted Lane 5 — Stochastic & NFsim vs ODE & native `NFsim`**: SSA, NFnext, NFcore, RuleMonkey, and HPP (`generate_hybrid_model`) parity on 2-arg local functions, `DeleteMolecules`, `include_reactants`/`exclude_reactants`, `{MatchOnce}`, `Arrhenius` energy rules (compartments & homodimer symmetry), fixed `$Species`, `MoveConnected`, zero-order compartmental synthesis, `setParameter`/`setConcentration`/`setVolume` + `continue=>1` in NFsim, `equil`, SSA `stop_if`, and HPP basic/homodimer/functional-rate.
