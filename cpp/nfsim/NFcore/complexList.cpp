@@ -134,15 +134,12 @@ double ComplexList::outputMeanCount(MoleculeType *m)
 {
 	int count = 0;
 	int sum = 0;
-	int allSum = 0;
-	int allCount=0;
 	int size=0;
 	(sys->getOutputFileStream())<<"\t"<<sys->getCurrentTime();
 	for( complexIter = allComplexes.begin(); complexIter != allComplexes.end(); complexIter++ )
 	{
 		size = (*complexIter)->getMoleculeCountOfType(m);
 		if(size>=2) { count++; sum+=size;}
-		if(size>=1) { allSum += size; allCount++; }
 
 	}
 	//cout<<sum<<"/"<<count<<"   "<<allSum<<"/"<<allCount<<endl;
@@ -166,15 +163,12 @@ double ComplexList::calculateMeanCount(MoleculeType *m)
 {
 	int count = 0;
 	int sum = 0;
-	int allSum = 0;
-	int allCount=0;
 	int size=0;
 
 	for( complexIter = allComplexes.begin(); complexIter != allComplexes.end(); complexIter++ )
 	{
 		size = (*complexIter)->getMoleculeCountOfType(m);
 		if(size>=2) { count++; sum+=size; }
-		if(size>=1) { allSum+=size; allCount++; }
 	}
 	return ((double)sum/(double)count);
 }

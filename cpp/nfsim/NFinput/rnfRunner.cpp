@@ -13,7 +13,7 @@ using namespace std;
 
 
 // reads in the RNF file, and overwrites any argument it finds
-bool NFinput::readRNFfile(map<string,string> &argMap, vector<string> &commands, bool verbose)
+bool NFinput::readRNFfile(map<string,string> &argMap, vector<string> &commands, bool /*verbose*/)
 {
 	if (argMap.find("rnf")!=argMap.end())
 	{
@@ -153,7 +153,7 @@ bool NFinput::readRNFfile(map<string,string> &argMap, vector<string> &commands, 
 
 
 
-void echo(const string& command,System *s)
+void echo(const string& command, System* /*s*/)
 {
 	int id1=command.find("echo");
 	string message = command.substr(id1+4);
@@ -362,7 +362,7 @@ static string commandKeyword(const string& com)
 }
 
 
-bool NFinput::runRNFcommands(System *s, map<string,string> &argMap, vector<string> &commands, bool verbose)
+bool NFinput::runRNFcommands(System *s, map<string,string>& /*argMap*/, vector<string> &commands, bool verbose)
 {
 	cout<<"\n\nrunning RNF commands\n-----------------"<<endl;
 	string com = "";

@@ -82,7 +82,7 @@ std::string normalizeTimeCalls(const std::string& expression, bool allowBareT = 
 } // namespace
 
 
-CompositeFunction::CompositeFunction(System *s,
+CompositeFunction::CompositeFunction(System* /*s*/,
 					string name,
 					string expression,
 					vector <string> &functions,

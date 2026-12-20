@@ -2503,8 +2503,8 @@ bool addCompiledArrheniusDirection(const CompiledModel& model,
         const auto& matchDir =
             (isRev && rule.reverse().has_value()) ? *rule.reverse() : direction;
         const bool ruleMatchOnce = hasModifier(rule, ModifierKind::MatchOnce);
-        for (std::size_t reactant = 0; reactant < reaction->getNumOfReactants(); ++reactant) {
-            if (matchDir.isReactantMatchOnce(reactant, ruleMatchOnce)) {
+        for (int reactant = 0; reactant < reaction->getNumOfReactants(); ++reactant) {
+            if (matchDir.isReactantMatchOnce(static_cast<std::size_t>(reactant), ruleMatchOnce)) {
                 reaction->setMatchOnce(static_cast<unsigned int>(reactant), true);
             }
         }

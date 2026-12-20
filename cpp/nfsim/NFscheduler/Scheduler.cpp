@@ -86,7 +86,7 @@ vector<job*> parseJobsFile (string buffer) {
 						currentScan = NULL;
 					}
 				}
-			} else if ((*strings)[i].find("=") != -1) {
+			} else if ((*strings)[i].find("=") != string::npos) {
 				//checking for block stop
 				if ((*strings)[i].substr(((*strings)[i].length()-1),1).compare(">") == 0) {
 					inBlock = false;
@@ -266,6 +266,7 @@ const char* dtoa(double inNum) {
 
 // MPI communication routines
 void send_to_slave(int slave, int tag, int datalen, char *data) {
+	(void)slave;
 	msg.src = MASTER;
 	msg.tag = tag;
 	msg.len = datalen;
@@ -275,8 +276,8 @@ void send_to_slave(int slave, int tag, int datalen, char *data) {
 		memcpy(msg.data, data, copy_len);
 		msg.data[copy_len] = '\0';
 	}
-	int actlen = sizeof(msg.src) + sizeof(msg.tag) + sizeof(msg.len) + copy_len;
 #ifdef NF_MPI
+	int actlen = sizeof(msg.src) + sizeof(msg.tag) + sizeof(msg.len) + copy_len;
 	MPI_Send(&msg, actlen, MPI_CHAR, slave, TAG_MSG, MPI_COMM_WORLD);	
 #endif
 }
@@ -296,8 +297,8 @@ void send_to_master(int myid, int tag, int datalen, char *data) {
 		memcpy(msg.data, data, copy_len);
 		msg.data[copy_len] = '\0';
 	}
-	int actlen = sizeof(msg.src) + sizeof(msg.tag) + sizeof(msg.len) + copy_len;
 #ifdef NF_MPI
+	int actlen = sizeof(msg.src) + sizeof(msg.tag) + sizeof(msg.len) + copy_len;
 	MPI_Send(&msg, actlen, MPI_CHAR, MASTER, TAG_MSG, MPI_COMM_WORLD);	
 #endif
 	}
@@ -330,43 +331,43 @@ void job2str(job& j, char* p, size_t max_len) {
 	int n_written;
 
 	n_written = snprintf(p + written, max_len - written, "%s,", j.filename.c_str());
-	if (n_written < 0 || n_written >= max_len - written) return;
+	if (n_written < 0 || static_cast<size_t>(n_written) >= max_len - written) return;
 	written += n_written;
 
 	n_written = snprintf(p + written, max_len - written, "%d,", j.processors);
-	if (n_written < 0 || n_written >= max_len - written) return;
+	if (n_written < 0 || static_cast<size_t>(n_written) >= max_len - written) return;
 	written += n_written;
 
 	int argc = j.argument.size();
 	n_written = snprintf(p + written, max_len - written, "%d,", argc);
-	if (n_written < 0 || n_written >= max_len - written) return;
+	if (n_written < 0 || static_cast<size_t>(n_written) >= max_len - written) return;
 	written += n_written;
 
 	if (argc > 0) {
 		for (int i = 0; i < argc; ++i) {
 			n_written = snprintf(p + written, max_len - written, "%s,", j.argument[i].c_str());
-			if (n_written < 0 || n_written >= max_len - written) return;
+			if (n_written < 0 || static_cast<size_t>(n_written) >= max_len - written) return;
 			written += n_written;
 
 			n_written = snprintf(p + written, max_len - written, "%s,", j.argval[i].c_str());
-			if (n_written < 0 || n_written >= max_len - written) return;
+			if (n_written < 0 || static_cast<size_t>(n_written) >= max_len - written) return;
 			written += n_written;
 		}
 	}
 
 	int n = j.parameters.size();
 	n_written = snprintf(p + written, max_len - written, "%d,", n);
-	if (n_written < 0 || n_written >= max_len - written) return;
+	if (n_written < 0 || static_cast<size_t>(n_written) >= max_len - written) return;
 	written += n_written;
 
 	if (n > 0) {
 		for (int i = 0; i < n; ++i) {
 			n_written = snprintf(p + written, max_len - written, "%s,", j.parameters[i].c_str());
-			if (n_written < 0 || n_written >= max_len - written) return;
+			if (n_written < 0 || static_cast<size_t>(n_written) >= max_len - written) return;
 			written += n_written;
 
 			n_written = snprintf(p + written, max_len - written, "%lg,", j.values[i]);
-			if (n_written < 0 || n_written >= max_len - written) return;
+			if (n_written < 0 || static_cast<size_t>(n_written) >= max_len - written) return;
 			written += n_written;
 		}
 	}
@@ -403,7 +404,7 @@ void str2job(char* str, job& jnow) {
 	}
 }
 
-void push_stream(int rank, NFstream& strm) {
+void push_stream(int /*rank*/, NFstream& strm) {
 	string fname(strm.getStrName());
 	slave_filenames.push_back(fname);
 	slave_buffers.push_back(strm.str());
@@ -428,10 +429,10 @@ void slave_work(int rank, job& jnow) {
 	System *s = initSystemFromFlags(argMap, verbose);
 //     System* s = NFinput::initializeFromXML(jnow.filename, true, true);
 
-	for (int i = 0; i < jnow.argument.size(); ++i) {
+	for (size_t i = 0; i < jnow.argument.size(); ++i) {
 		argMap[jnow.argument[i]] = jnow.argval[i];
 	}
-	for (int i = 0; i < jnow.parameters.size(); ++i) {
+	for (size_t i = 0; i < jnow.parameters.size(); ++i) {
 		s->addParameter(jnow.parameters[i], jnow.values[i]);
 	}
 
@@ -502,6 +503,8 @@ void FinalizeMPI() {
 }
 
 void InitializeMPI(int* argc, char*** argv,int& Size,int& Rank) {
+	(void)argc;
+	(void)argv;
 	Size = 1;
 	Rank = 0;
 
@@ -530,7 +533,6 @@ void DynamicParallel (map<string, string> argMap,int rank,int size) {
 
 	vector<job*> jobQueue;
 	if (rank == 0) {
-		int CurrentJob = 0;
 		master_init(size);
 		// Calling the job file parser to get unrolled list of jobs
 		jobQueue = parseJobsFile (argMap["jobfile"]);
@@ -542,7 +544,7 @@ void DynamicParallel (map<string, string> argMap,int rank,int size) {
 		int  left = size - 1;	// # slaves still working
 		while (left > 0) {
 			if (!done && slave_available) {
-				if (jobQueue.size() <= jcount) {
+				if (jobQueue.size() <= static_cast<size_t>(jcount)) {
 					done = true;
 				}
 				pjob = jobQueue[jcount];
@@ -613,7 +615,7 @@ void DynamicParallel (map<string, string> argMap,int rank,int size) {
 			str2job(str, jnow);
 			slave_work(rank, jnow);
 
-			for (int i = 0; i < slave_filenames.size(); ++i) {
+			for (size_t i = 0; i < slave_filenames.size(); ++i) {
 				snprintf(str, MSG_DATA_SIZE, "%zu,%s", slave_buffers[i].length()+1, slave_filenames[i].c_str());
 				send_to_master(rank, rpt_pre_data, strlen(str)+1, str);
 				recv_from_master();
@@ -651,11 +653,11 @@ void EmbarrassingParallel(map<string, string> argMap,int rank,int size) {
 			bool verbose = false;
 			map<string, string> CurrentArgs = argMap;
 			CurrentArgs["xml"] = jobQueue[i]->filename;
-			for (int j = 0; j < jobQueue[i]->argument.size(); ++j) {
+			for (size_t j = 0; j < jobQueue[i]->argument.size(); ++j) {
 				CurrentArgs[jobQueue[i]->argument[j]] = jobQueue[i]->argval[j];
 			}
 			System *s = initSystemFromFlags(CurrentArgs, verbose);
-			for (int j = 0; j < jobQueue[i]->parameters.size(); ++j) {
+			for (size_t j = 0; j < jobQueue[i]->parameters.size(); ++j) {
 				s->addParameter(jobQueue[i]->parameters[j], jobQueue[i]->values[j]);
 			}
 			s->getOutputFileStream().setUseFile(false);
@@ -691,6 +693,8 @@ void EmbarrassingParallel(map<string, string> argMap,int rank,int size) {
 }
 
 string BroadcastString(int Rank,int From,string InBuffer) {
+	(void)Rank;
+	(void)From;
 	#ifdef NF_MPI
 	int Length;
 	if (Rank == From) {
@@ -733,7 +737,6 @@ string ConvertBufferMapToString(map<string, map<int, string> >& FileMap) {
 string ConvergeAllData(int Rank,int Size,string Buffer) {
 	int OtherNode = 1;
 	int CurrentRank = Rank;
-	int CurrentMessageSize = int(Buffer.length());
 	char* CurrentMessage = ConvertStringToCString(Buffer);
 	int CurrentMultiplier = 1;
 	bool Done = false;
