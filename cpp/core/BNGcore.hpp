@@ -586,6 +586,7 @@ namespace BNGcore
             node_const_iter_t  end   ( ) const {  return nodes.end();    };
             size_t             size  ( ) const {  return nodes.size();   };
             bool               empty ( ) const {  return nodes.empty();  };
+            const node_container_t & node_vector ( ) const { return nodes; };
 
 		    // gather nodes for molecule and species deletions
 		    void  gather_subtree   ( Node * curr_node, node_container_t & visited, node_container_t & bonds );
@@ -643,6 +644,9 @@ namespace BNGcore
             Map ( );
             Map ( PatternGraph * source, PatternGraph * target ); 
             Map ( const Map & source_map );
+            Map ( Map && source_map ) noexcept;
+            Map & operator= ( const Map & source_map ) = default;
+            Map & operator= ( Map && source_map ) noexcept;
             // construct an automap for this graph
             Map ( const PatternGraph & graph );
             Map * clone ( ) const { return new Map(*this); };
