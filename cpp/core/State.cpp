@@ -33,19 +33,36 @@ State::State ( const State & x )
 }
 
 // get label for canonical sorting
+void
+State::append_label ( std::string & out ) const
+{
+    out += "~<";
+    out += get_type().get_label_ref();
+    out.push_back('>');
+}
+
+void
+State::append_BNG2_string ( std::string & ) const
+{
+}
+
 std::string
-State::get_label ( ) const 
-{   
-    std::stringstream s;
-    s << "~<" << get_type().get_label() << ">";
-    return s.str();
+State::get_label ( ) const
+{
+    std::string s;
+    const auto & tl = get_type().get_label_ref();
+    s.reserve( 3 + tl.size() );
+    s += "~<";
+    s += tl;
+    s.push_back('>');
+    return s;
 }
 
 // get BNG2 string
 std::string
-State::get_BNG2_string ( ) const 
+State::get_BNG2_string ( ) const
 {
-    return std::string("");
+    return std::string();
 }
 
 // test for equality
@@ -123,13 +140,13 @@ LabelState::operator== ( const State & state2 ) const
 {
     if ( get_type() == state2.get_type() )
     {
-        if ( state == std::string("?")  ||  ((const LabelState&)state2).state == std::string("?") )
+        const std::string & other = static_cast<const LabelState&>(state2).state;
+        if ( (state.size() == 1 && state[0] == '?') ||
+             (other.size() == 1 && other[0] == '?') )
             return true;
-        else
-            return ( state == ((const LabelState&)state2).state );
+        return ( state == other );
     }
-    else
-        return false;               
+    return false;
 }
 
 // less-than method for sorting
@@ -137,36 +154,59 @@ bool
 LabelState::less ( const State & state2 ) const
 {   
     if ( get_type() == state2.get_type() )
-        return ( state < ((const LabelState&)state2).state );
+        return ( state < static_cast<const LabelState&>(state2).state );
     else
         return  get_type().less( state2.get_type() );
 }
 
 
-// get label (canonical
-std::string
-LabelState::get_label ( ) const 
+// get label (canonical)
+void
+LabelState::append_label ( std::string & out ) const
 {
-    std::stringstream s;
-    s << "~<" << get_type().get_label() << ">" << state;
-    return s.str();
+    out += "~<";
+    out += get_type().get_label_ref();
+    out.push_back('>');
+    out += state;
+}
+
+void
+LabelState::append_BNG2_string ( std::string & out ) const
+{
+    out.push_back('~');
+    out += state;
+}
+
+std::string
+LabelState::get_label ( ) const
+{
+    std::string s;
+    const auto & tl = get_type().get_label_ref();
+    s.reserve( 3 + tl.size() + state.size() );
+    s += "~<";
+    s += tl;
+    s.push_back('>');
+    s += state;
+    return s;
 }
 
              
 // get BNG2 string
 std::string
-LabelState::get_BNG2_string ( ) const 
+LabelState::get_BNG2_string ( ) const
 {
-    std::stringstream s;
-    s << "~" << state;
-    return s.str();
-}  
+    std::string s;
+    s.reserve( 1 + state.size() );
+    s.push_back('~');
+    s += state;
+    return s;
+}
 
 // check if a wildcard
 bool
 LabelState::is_wildcard ( ) const
 {
-    return (state == std::string("?"));
+    return (state.size() == 1 && state[0] == '?');
 } 
 
 
@@ -199,22 +239,45 @@ BondState::BondState ( const BondState & x )
             
 
 // get label
-std::string
-BondState::get_label ( ) const 
+void
+BondState::append_label ( std::string & out ) const
 {
-    std::stringstream s;
-    s << "~<" << get_type().get_label() << ">" << state;
-    return s.str();
+    out += "~<";
+    out += get_type().get_label_ref();
+    out.push_back('>');
+    out += state;
+}
+
+void
+BondState::append_BNG2_string ( std::string & out ) const
+{
+    out.push_back('!');
+    out += state;
+}
+
+std::string
+BondState::get_label ( ) const
+{
+    std::string s;
+    const auto & tl = get_type().get_label_ref();
+    s.reserve( 3 + tl.size() + state.size() );
+    s += "~<";
+    s += tl;
+    s.push_back('>');
+    s += state;
+    return s;
 }
 
              
 // get BNG2 string
 std::string
-BondState::get_BNG2_string ( ) const 
-{   
-    std::stringstream s;
-    s << "!" << state;
-    return s.str();
+BondState::get_BNG2_string ( ) const
+{
+    std::string s;
+    s.reserve( 1 + state.size() );
+    s.push_back('!');
+    s += state;
+    return s;
 }  
 
 
@@ -316,22 +379,38 @@ CounterState::less ( const State & state2 ) const
 
 
 // get label
-std::string
-CounterState::get_label ( ) const 
+void
+CounterState::append_label ( std::string & out ) const
 {
-    std::stringstream s;
-    s << "~<" << get_type().get_label() << ">" << state;
-    return s.str();
+    out += "~<";
+    out += get_type().get_label_ref();
+    out.push_back('>');
+    out += std::to_string( state );
+}
+
+void
+CounterState::append_BNG2_string ( std::string & out ) const
+{
+    out.push_back('~');
+    out += std::to_string( state );
+}
+
+std::string
+CounterState::get_label ( ) const
+{
+    std::string s;
+    append_label( s );
+    return s;
 } 
 
 
 // get BNG2 string
 std::string
-CounterState::get_BNG2_string ( ) const 
-{   
-    std::stringstream s;
-    s << "~" << state;
-    return s.str();
+CounterState::get_BNG2_string ( ) const
+{
+    std::string s;
+    append_BNG2_string( s );
+    return s;
 }
 
 

@@ -1,5 +1,6 @@
 #include "SpeciesList.hpp"
 
+#include <algorithm>
 #include <stdexcept>
 #include <utility>
 
@@ -124,6 +125,7 @@ std::pair<std::size_t, bool> SpeciesList::addChecked(
     // Canonical labeling is substantially more expensive than exact string
     // serialization. Only compute it after the exact-key fast path misses;
     // product graphs are frequently exact duplicates of an existing species.
+    const std::string preCanonicalExact = exact;
     const std::string label = species.getSpeciesGraph().canonicalLabel();
     // Fingerprint is only consulted by fast path 3 and the insert, and
     // computeFingerprint() is a pure read of the graph, so compute it there
@@ -136,14 +138,27 @@ std::pair<std::size_t, bool> SpeciesList::addChecked(
         exact = species.getSpeciesGraph().toStringForDedup();
     }
 
+    const auto recordExactAlias = [&](const std::string& key, std::size_t idx) {
+        if (key.empty()) {
+            return;
+        }
+        auto& bucket = indicesByExactString_[key];
+        if (std::find(bucket.begin(), bucket.end(), idx) == bucket.end()) {
+            bucket.push_back(idx);
+        }
+    };
+
     // Canonical labeling can reorder symmetric nodes and change the
     // compartment-aware serialization. Check that normalized key before
-    // falling back to graph isomorphism.
-    const auto canonicalExactBucket = indicesByExactString_.find(exact);
-    if (canonicalExactBucket != indicesByExactString_.end()) {
-        for (const auto index : canonicalExactBucket->second) {
-            if (species_[index].getCompartment() == species.getCompartment()) {
-                return {index, false};
+    // falling back to graph isomorphism (skip if exact did not change).
+    if (!exact.empty() && exact != preCanonicalExact) {
+        const auto canonicalExactBucket = indicesByExactString_.find(exact);
+        if (canonicalExactBucket != indicesByExactString_.end()) {
+            for (const auto index : canonicalExactBucket->second) {
+                if (species_[index].getCompartment() == species.getCompartment()) {
+                    recordExactAlias(preCanonicalExact, index);
+                    return {index, false};
+                }
             }
         }
     }
@@ -167,6 +182,10 @@ std::pair<std::size_t, bool> SpeciesList::addChecked(
                     species.getSpeciesGraph().getGraph())) {
                 continue;
             }
+            recordExactAlias(preCanonicalExact, index);
+            if (exact != preCanonicalExact) {
+                recordExactAlias(exact, index);
+            }
             return {index, false};
         }
     }
@@ -186,6 +205,10 @@ std::pair<std::size_t, bool> SpeciesList::addChecked(
                 continue;
             }
             indicesByLabel_[label].push_back(index);
+            recordExactAlias(preCanonicalExact, index);
+            if (exact != preCanonicalExact) {
+                recordExactAlias(exact, index);
+            }
             return {index, false};
         }
     }
@@ -194,7 +217,10 @@ std::pair<std::size_t, bool> SpeciesList::addChecked(
     species.setIndex(index);
     species_.push_back(std::move(species));
     indicesByLabel_[label].push_back(index);
-    indicesByExactString_[exact].push_back(index);
+    recordExactAlias(exact, index);
+    if (preCanonicalExact != exact) {
+        recordExactAlias(preCanonicalExact, index);
+    }
     indicesByFingerprint_[fp].push_back(index);
     return {index, true};
 }
