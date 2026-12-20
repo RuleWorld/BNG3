@@ -47,7 +47,11 @@ namespace BNGcore
             std::vector< size_t >                row_in_deg;
             std::vector< size_t >                row_req_out_deg;
             std::vector< const NodeType * >      row_type;
-            std::vector< uint8_t >               row_is_bond;
+            std::vector< uint64_t >              row_type_hash;
+            std::vector< const StateType * >     row_state_type;
+            std::vector< const LabelState * >    row_label_state;
+            // 0 = general, 1 = trivial (NullState/wildcard, no comp/anyBond), 2 = concrete LabelState
+            std::vector< uint8_t >               row_match_kind;
             std::vector< size_t >                row_eval_order;
             bool                                 ga_meta_built = false;
 

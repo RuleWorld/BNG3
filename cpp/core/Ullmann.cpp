@@ -125,7 +125,10 @@ UllmannBase::build_ga_metadata ( )
     row_in_deg.resize( pa );
     row_req_out_deg.resize( pa );
     row_type.resize( pa );
-    row_is_bond.resize( pa );
+    row_type_hash.resize( pa );
+    row_state_type.resize( pa );
+    row_label_state.assign( pa, nullptr );
+    row_match_kind.assign( pa, 0 );
     row_eval_order.clear();
     row_eval_order.reserve( pa );
 
@@ -153,12 +156,28 @@ UllmannBase::build_ga_metadata ( )
             }
         }
         const NodeType * ta = &node_a->get_type();
+        const State & sa = node_a->get_state();
         row_in_deg[i] = in_deg_a;
         row_req_out_deg[i] = req_out;
         row_type[i] = ta;
-        row_is_bond[i] = ta->is_bond_type() ? 1 : 0;
+        row_type_hash[i] = ta->type_hash();
+        row_state_type[i] = &sa.get_type();
 
-        if ( in_deg_a > 0 && !node_a->get_state().is_wildcard() )
+        const bool simple_node = node_a->get_compartment().empty() && !node_a->requires_any_bond();
+        if ( simple_node )
+        {
+            if ( sa.is_wildcard() || dynamic_cast<const NullState *>(&sa) != nullptr )
+            {
+                row_match_kind[i] = 1;
+            }
+            else if ( const auto * ls = dynamic_cast<const LabelState *>(&sa) )
+            {
+                row_match_kind[i] = 2;
+                row_label_state[i] = ls;
+            }
+        }
+
+        if ( in_deg_a > 0 && !sa.is_wildcard() )
             row_eval_order.push_back( i );
         else
             deferred_rows.push_back( i );
@@ -428,11 +447,6 @@ UllmannSGIso::build_M0 ( )
     if ( M_bits.size() < mat_words ) M_bits.resize( mat_words );
     std::memset( M_bits.data(), 0, mat_words * sizeof(uint64_t) );
 
-    // Small stack-backed cache for unequal NodeType* checks within a row.
-    constexpr size_t kTypeCacheStack = 32;
-    std::pair<const NodeType *, bool> type_cache_stack[kTypeCacheStack];
-    std::vector< std::pair<const NodeType *, bool> > type_cache_heap;
-
     auto find_constraint = [&]( size_t row_idx ) -> const Node * {
         for ( const auto & c : constraints_ )
         {
@@ -446,8 +460,25 @@ UllmannSGIso::build_M0 ( )
         const size_t in_deg_a = row_in_deg[i];
         const size_t required_out_deg_a = row_req_out_deg[i];
         const NodeType * type_a = row_type[i];
-        const bool a_is_bond = (row_is_bond[i] != 0);
+        const uint64_t type_hash_a = row_type_hash[i];
+        const StateType * state_type_a = row_state_type[i];
+        const uint8_t match_kind = row_match_kind[i];
+        const LabelState * label_state_a = row_label_state[i];
         uint64_t * row_bits = M_bits.data() + i * nWords;
+
+        auto node_matches = [&]( const Node * node_b ) -> bool {
+            if ( match_kind == 1 )
+            {
+                if ( &node_b->get_state().get_type() == state_type_a ) return true;
+            }
+            else if ( match_kind == 2 )
+            {
+                const State & sb = node_b->get_state();
+                if ( &sb.get_type() == state_type_a )
+                    return label_state_a->equals_same_type( static_cast<const LabelState &>(sb) );
+            }
+            return node_a->matches_without_type_check( *node_b );
+        };
 
         if ( !constraints_.empty() )
         {
@@ -460,9 +491,10 @@ UllmannSGIso::build_M0 ( )
                     if ( in_deg_a > node_b->in_degree() || required_out_deg_a > node_b->out_degree() )
                         return false;
                     const NodeType * type_b = &node_b->get_type();
-                    const bool type_equal = (type_b == type_a) ||
-                        (type_b->is_bond_type() == a_is_bond && (*type_a == *type_b));
-                    if ( !type_equal || !node_a->matches_without_type_check( *node_b ) )
+                    if ( type_b != type_a &&
+                         (type_b->type_hash() != type_hash_a || !type_a->equals_slow( *type_b )) )
+                        return false;
+                    if ( !node_matches( node_b ) )
                         return false;
                     row_bits[b >> 6] |= (1ULL << (b & 63));
                     return true;
@@ -471,10 +503,7 @@ UllmannSGIso::build_M0 ( )
             }
         }
 
-        size_t type_cache_len = 0;
-        type_cache_heap.clear();
         bool any_match = false;
-
         for ( size_t b = 0; b < pb; ++b )
         {
             const Node * node_b = gb_nodes[b];
@@ -482,51 +511,11 @@ UllmannSGIso::build_M0 ( )
                 continue;
 
             const NodeType * type_b = &node_b->get_type();
-            bool type_equal = false;
-            if ( type_b == type_a )
-            {
-                type_equal = true;
-            }
-            else if ( type_b->is_bond_type() != a_is_bond )
-            {
+            if ( type_b != type_a &&
+                 (type_b->type_hash() != type_hash_a || !type_a->equals_slow( *type_b )) )
                 continue;
-            }
-            else
-            {
-                bool type_seen = false;
-                for ( size_t k = 0; k < type_cache_len; ++k )
-                {
-                    if ( type_cache_stack[k].first == type_b )
-                    {
-                        type_equal = type_cache_stack[k].second;
-                        type_seen = true;
-                        break;
-                    }
-                }
-                if ( !type_seen && !type_cache_heap.empty() )
-                {
-                    for ( const auto & v : type_cache_heap )
-                    {
-                        if ( v.first == type_b )
-                        {
-                            type_equal = v.second;
-                            type_seen = true;
-                            break;
-                        }
-                    }
-                }
-                if ( !type_seen )
-                {
-                    type_equal = (*type_a == *type_b);
-                    if ( type_cache_len < kTypeCacheStack )
-                        type_cache_stack[type_cache_len++] = { type_b, type_equal };
-                    else
-                        type_cache_heap.emplace_back( type_b, type_equal );
-                }
-            }
-            if ( !type_equal ) continue;
 
-            if ( node_a->matches_without_type_check( *node_b ) )
+            if ( node_matches( node_b ) )
             {
                 row_bits[b >> 6] |= (1ULL << (b & 63));
                 any_match = true;
