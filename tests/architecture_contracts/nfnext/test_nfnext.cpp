@@ -13,6 +13,7 @@
 #include "nfnext/lattice.hpp"
 #include "nfnext/rate_laws.hpp"
 #include "nfnext/soa_arena.hpp"
+#include "nfnext/function_vm.hpp"
 #include "nfnext/scheduler.hpp"
 #include "nfnext/trajectory.hpp"
 #include "nfnext/transformation.hpp"
@@ -899,6 +900,32 @@ int main() {
             threwStale = true;
         }
         assert(threwStale);
+    }
+
+    // Focused regression test for slot-indexed FunctionEnvironment & CompiledFunction.
+    {
+        FunctionEnvironment env1;
+        env1.addParameter("k", 2.0, 0);
+        env1.addObservable("obs_0", 3.0, 0);
+        FunctionCompiler fc;
+        const auto fn = fc.compile("k * obs_0 + 1", env1);
+        assert(fn.evaluate(env1) == 7.0);
+
+        const auto obsSlot = env1.slotFor("obs_0");
+        assert(obsSlot != FunctionEnvironment::kInvalidSlot);
+        env1.setSlot(obsSlot, 5.0);
+        assert(fn.evaluate(env1) == 11.0);
+        assert(env1.value("obs_0") == 5.0);
+
+        // Cross-environment fallback when symbol layout differs
+        FunctionEnvironment env2;
+        env2.addObservable("obs_0", 10.0, 0);
+        env2.addParameter("k", 4.0, 0);
+        assert(fn.evaluate(env2) == 41.0);
+
+        // Shadowing an observable with a parameter invalidates bound layout safely
+        env1.addParameter("obs_0", 100.0, 1);
+        assert(fn.evaluate(env1) == 201.0);
     }
     std::cout << "nfnext tests: PASS\n";
     return 0;

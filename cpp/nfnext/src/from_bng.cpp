@@ -5120,14 +5120,43 @@ BngExecutionResult executeFromBioNetGen(const bng::compile::CompiledModel& sourc
         }
     }
     std::vector<std::string> localObsEnvNames;
+    std::vector<std::uint32_t> localObsEnvSlots;
     if (hasAnyLocalObs) {
         localObsEnvNames.resize(static_cast<std::size_t>(maxLocalObsSlot) + 1);
+        localObsEnvSlots.resize(static_cast<std::size_t>(maxLocalObsSlot) + 1, FunctionEnvironment::kInvalidSlot);
         for (std::uint32_t slot = 0; slot <= maxLocalObsSlot; ++slot) {
             localObsEnvNames[slot] = "local_obs_" + std::to_string(slot);
             functionEnvironment.addParameter(
                 localObsEnvNames[slot], 0.0, static_cast<ParameterId>(slot));
+            localObsEnvSlots[slot] = functionEnvironment.slotFor(localObsEnvNames[slot]);
         }
     }
+    std::vector<std::uint32_t> obsEnvSlots;
+    {
+        ObservableId maxObsId = 0;
+        for (const auto& [obsId, _] : observableIdToDefIndex) {
+            if (obsId + 1 > maxObsId) maxObsId = obsId + 1;
+        }
+        obsEnvSlots.assign(maxObsId, FunctionEnvironment::kInvalidSlot);
+        for (const auto& [obsId, _] : observableIdToDefIndex) {
+            obsEnvSlots[obsId] = functionEnvironment.slotFor("observable_" + std::to_string(obsId));
+        }
+    }
+    auto setObservableEnv = [&](ObservableId depId, double obsVal) {
+        if (depId < obsEnvSlots.size() && obsEnvSlots[depId] != FunctionEnvironment::kInvalidSlot) {
+            functionEnvironment.setSlot(obsEnvSlots[depId], obsVal);
+        } else {
+            functionEnvironment.set("observable_" + std::to_string(depId), obsVal);
+        }
+    };
+    auto setLocalObsEnv = [&](std::uint32_t slotIdx, double val) {
+        if (slotIdx < localObsEnvSlots.size() &&
+            localObsEnvSlots[slotIdx] != FunctionEnvironment::kInvalidSlot) {
+            functionEnvironment.setSlot(localObsEnvSlots[slotIdx], val);
+        } else {
+            functionEnvironment.set("local_obs_" + std::to_string(slotIdx), val);
+        }
+    };
 
     // Register expression-delay slot parameters (`delay_slot_<j>`) when present.
     const bool hasExpressionDelays = !model.delay_slots.empty();
@@ -7160,7 +7189,7 @@ BngExecutionResult executeFromBioNetGen(const bng::compile::CompiledModel& sourc
                 for (const auto depId : pep.compiledFunction->observableDependencies()) {
                     const double obsVal = getCachedObservable(
                         currentObservableValues, depId, "unresolved observable dependency in energy pattern");
-                    functionEnvironment.set("observable_" + std::to_string(depId), obsVal);
+                    setObservableEnv(depId, obsVal);
                 }
                 stepEpValues[epi] = pep.compiledFunction->evaluate(functionEnvironment);
             } else {
@@ -8834,12 +8863,7 @@ BngExecutionResult executeFromBioNetGen(const bng::compile::CompiledModel& sourc
                             for (const auto depId : prep.compiledFunction->observableDependencies()) {
                                 const double obsVal = getCachedObservable(
                                     currentObservableValues, depId, "unresolved observable dependency");
-                                const auto nameIt = obsEnvNames.find(depId);
-                                if (nameIt != obsEnvNames.end()) {
-                                    functionEnvironment.set(nameIt->second, obsVal);
-                                } else {
-                                    functionEnvironment.set("observable_" + std::to_string(depId), obsVal);
-                                }
+                                setObservableEnv(depId, obsVal);
                             }
                             rate = prep.compiledFunction->evaluate(functionEnvironment);
                             if (!std::isfinite(rate) || rate < 0.0) {
@@ -9213,7 +9237,7 @@ BngExecutionResult executeFromBioNetGen(const bng::compile::CompiledModel& sourc
                                 for (const auto depId : prep.compiledFunction->observableDependencies()) {
                                     const double obsVal = getCachedObservable(
                                         currentObservableValues, depId, "unresolved observable dependency");
-                                    functionEnvironment.set("observable_" + std::to_string(depId), obsVal);
+                                    setObservableEnv(depId, obsVal);
                                 }
                             }
                             auto& weights = matchWeights[index];
@@ -9247,7 +9271,7 @@ BngExecutionResult executeFromBioNetGen(const bng::compile::CompiledModel& sourc
                                         state.complexMembers(anchor, scratchMembers);
                                         const double localVal = evaluateObservableLocally(
                                             observables[lb.observable_index], scratchMembers, anchor, lb.molecule_scope);
-                                        functionEnvironment.set("local_obs_" + std::to_string(lb.slot), localVal);
+                                        setLocalObsEnv(lb.slot, localVal);
                                     }
                                     mRate = prep.compiledFunction->evaluate(functionEnvironment);
                                     if (!std::isfinite(mRate) || mRate < 0.0) {
@@ -9389,12 +9413,7 @@ BngExecutionResult executeFromBioNetGen(const bng::compile::CompiledModel& sourc
                                 for (const auto depId : prep.compiledFunction->observableDependencies()) {
                                     const double obsVal = getCachedObservable(
                                         currentObservableValues, depId, "unresolved observable dependency");
-                                    const auto nameIt = obsEnvNames.find(depId);
-                                    if (nameIt != obsEnvNames.end()) {
-                                        functionEnvironment.set(nameIt->second, obsVal);
-                                    } else {
-                                        functionEnvironment.set("observable_" + std::to_string(depId), obsVal);
-                                    }
+                                    setObservableEnv(depId, obsVal);
                                 }
                             }
                             auto& weights = matchWeights[index];
@@ -9430,7 +9449,7 @@ BngExecutionResult executeFromBioNetGen(const bng::compile::CompiledModel& sourc
                                         }
                                         const double localVal = evaluateObservableLocally(
                                             obsDef, scratchMembers, p, lb.molecule_scope);
-                                        functionEnvironment.set(localObsEnvNames[lb.slot], localVal);
+                                        setLocalObsEnv(lb.slot, localVal);
                                     }
                                     mRate = prep.compiledFunction->evaluate(functionEnvironment);
                                     if (!std::isfinite(mRate) || mRate < 0.0) {
@@ -10904,12 +10923,7 @@ BngExecutionResult executeFromBioNetGen(const bng::compile::CompiledModel& sourc
                             for (const auto depId : prep.compiledFunction->observableDependencies()) {
                                 const double obsVal = getCachedObservable(
                                     currentObservableValues, depId, "unresolved observable dependency");
-                                const auto nameIt = obsEnvNames.find(depId);
-                                if (nameIt != obsEnvNames.end()) {
-                                    functionEnvironment.set(nameIt->second, obsVal);
-                                } else {
-                                    functionEnvironment.set("observable_" + std::to_string(depId), obsVal);
-                                }
+                                setObservableEnv(depId, obsVal);
                             }
                         }
                         auto& weights = matchWeights[index];
@@ -10945,7 +10959,7 @@ BngExecutionResult executeFromBioNetGen(const bng::compile::CompiledModel& sourc
                                     }
                                     const double localVal = evaluateObservableLocally(
                                         obsDef, scratchMembers, anchor, lb.molecule_scope);
-                                    functionEnvironment.set(localObsEnvNames[lb.slot], localVal);
+                                    setLocalObsEnv(lb.slot, localVal);
                                 }
                                 mRate = prep.compiledFunction->evaluate(functionEnvironment);
                                 if (!std::isfinite(mRate) || mRate < 0.0) {
