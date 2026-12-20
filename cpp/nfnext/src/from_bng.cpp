@@ -8299,7 +8299,7 @@ BngExecutionResult executeFromBioNetGen(const bng::compile::CompiledModel& sourc
         }
 
         // Two-component disconnected rule where at least one component is a connected
-        // multi-node pattern (e.g., egfr_net: egfr.Shc + Grb2.Sos, egfr + Shc.Grb2.Sos).
+        // multi-node pattern (e.g., two multi-molecule signaling complexes binding).
         if (!populationMap && !rule.match_once && rule.filters.empty() &&
             rule.product_molecularity.empty() &&
             (!rule.has_unqualified_compartments || trivialCompartments) &&
@@ -8395,7 +8395,7 @@ BngExecutionResult executeFromBioNetGen(const bng::compile::CompiledModel& sourc
             }
         }
 
-        // 1-node non-dup local-function per-match rate rules (e.g. Ising spin local functions).
+        // 1-node non-dup local-function per-match rate rules (e.g. lattice local functions).
         // (1-node static local Arrhenius rules are handled below by arrRuleSingleList + per-slot cache.)
         if (!populationMap && !rule.match_once && rule.filters.empty() &&
             rule.product_molecularity.empty() && !rule.has_unqualified_compartments &&
