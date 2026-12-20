@@ -1,4 +1,5 @@
 #include "ReactionNetworkGraphWriter.hpp"
+#include "engine/NetworkGenerator.hpp"
 #include "io/JsonUtils.hpp"
 
 #include <map>
