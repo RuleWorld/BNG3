@@ -359,3 +359,76 @@ Daily profile-guided optimization ledger strictly scoped to BNG3's unique perfor
 ### Rejected / Deferred Experiments
 - None rejected on this pass.
 - **Next alternating focus**: `NFnext` (`cpp/nfnext/` and Metal GPU `cpp/engine/gpu/NfnextMetalBackend.mm`) so both surfaces remain balanced.
+
+---
+
+## 2026-12-19 (Pass 2) — Network-Free `NFnext` CPU & Metal GPU Pass (4 Optimizations, Stacked on #1210)
+
+- **Branch**: `perf/daily-netgen-nfnext-2026-12-19-2`
+- **Stacked Base**: `perf/daily-netgen-nfnext-2026-12-19` (`#1210`, `d0ee471b`)
+- **Hardware**: Apple M5 Pro, 15 CPU cores, 24 GiB RAM (macOS Darwin 27.2.0, Apple clang 21.0.0)
+- **Build configuration**: Identical Release builds (`cmake -B build -G Ninja -DCMAKE_BUILD_TYPE=Release`) in isolated baseline (`#1210`) and candidate worktrees
+- **Methodology**: CPU call-stack sampling (`sample` at 1 ms across `e4`, `PushPull`, `CaOscillate_Func`, `fceri_ji`, `ANx_noActivity`, `isingspin_energy`) and Metal GPU batch-scaling profiling (`batch_size = 1, 32, 256`), followed by per-model warmup and 5-rep interleaved A/B/A/B timing (3 inner runs per rep on CPU, isolated subprocess per rep, alternating order per rep) across 12 CPU `NFnext` models and 6 Metal GPU `NFnext` models (1 unary + 5 graph), plus 32-seed Welch z-score parity against independent native `NFsim` (`/Users/akutuva/Documents/BioNetGen/nfsim/build/NFsim` fed BNG-XML from `BNG2.pl`).
+
+### Accepted Optimizations
+
+1. **`d9d438fa` — `perf(nfnext): add zero-alloc applyTransformationDirect and lean event-loop dispatch`** (`cpp/nfnext/include/nfnext/transformation.hpp`, `cpp/nfnext/src/transformation.cpp`, `cpp/nfnext/src/from_bng.cpp`, `tests/architecture_contracts/nfnext/test_nfnext.cpp`)
+   - Added O(1) direct molecule-type lookup in `typeFor` and zero-allocation `applyTransformationDirect` (fast 1-op paths + stack-array multi-op pre-validation up to 16 ops without `std::set`, `std::map`, `MutationSet`, or `MatchEmbedding` heap allocations, preserving all `StaleEmbeddingError`/`TransformationError` checks and falling back to full transactional copy for rare complex aliasing).
+   - Replaced `std::unordered_map<ObservableId, double> currentObservableValues` with an epoch-stamped flat `StepObsCache`, precomputed static per-rule flags (`ruleIsPopOnly`, `ruleHasSimplePopEffect`, `ruleNeedsTransport`, `ruleHasSetComp`, `ruleHasCreatedInherit`), eliminated per-event `matches`/`matchWeights` teardown-rebuild churn on incremental rules, and added stack-sampled `sampleIncMatchFast` (`std::array<ParticleId, 2>`) for zero-allocation common events.
+   - Added focused regression test in `test_nfnext.cpp` covering single-op, multi-op, created-molecule capture, and error semantics.
+   - Individual interleaved gain vs `#1210`: **+20.1% to +62.1%** across `test_comp_XML` (2.64x), `simple_system` (2.09x), `PushPull` (2.06x), `isingspin_energy` (1.75x), `clonal_expansion` (1.70x), `CaOscillate_Func` (1.52x), `e4` (1.47x), `fceri_ji` (1.27x), `poly` (1.25x); **12/12 BIT-EXACT**.
+
+2. **`50ccf7e8` — `perf(nfnext): add slot-indexed FunctionEnvironment and zero-memset FunctionVM evaluation`** (`cpp/nfnext/include/nfnext/function_vm.hpp`, `cpp/nfnext/src/from_bng.cpp`, `tests/architecture_contracts/nfnext/test_nfnext.cpp`)
+   - Backed `FunctionEnvironment` with a dense `std::vector<double> slot_values_` and layout generation ID so `CompiledFunction` resolves `Op::Symbol` via O(1) array indexing (`slotValues[instruction.slot]`) when evaluated against the matching layout (with exact string-lookup fallback on cross-environment evaluation or parameter shadowing), and removed the 2,048-byte zero-initialization `memset` of `stack` on every VM call.
+   - Pre-resolved `obsEnvSlots` and `localObsEnvSlots` in `from_bng.cpp` for O(1) `setSlot()` observable updates without string formatting or hash lookups.
+   - Added focused regression test in `test_nfnext.cpp` covering `setSlot`, cross-environment fallback, and parameter-shadowing layout invalidation.
+   - Additional incremental gain over Commit 1: `CaOscillate_Func` **8.79 ms -> 4.93 ms (+43.9%, 2.63x cumulative)**, `isingspin_localfcn` **1.06 ms -> 0.68 ms (+35.8%, 1.54x cumulative)**, **12/12 BIT-EXACT**.
+
+3. **`b37fab48` — `perf(nfnext): add radius-bounded per-slot weight cache for local Arrhenius and local-function rules`** (`cpp/nfnext/src/from_bng.cpp`, `tests/architecture_contracts/nfnext/test_bng_lowering_bridge.cpp`)
+   - Added an exact radius-bounded incremental per-slot weight cache for `SingleNodePerMatch` rules (static local Arrhenius rules with `R = maxEnergyPatternRadius` and global-obs-free molecule-scoped fast local-function rules with `R = 1`), invalidating only particle slots within post-mutation graph distance `<= R` of `state.dirtySlots()` before `incIndex.sync` and hoisting `singleNodeArrEmb` to eliminate per-particle `Embedding` allocations on cache misses.
+   - Extended `executesFastLocalFunctionAndArrheniusSingleNodePaths()` in `test_bng_lowering_bridge.cpp` with dynamic bond-formation invalidation coverage.
+   - Cumulative gain: `isingspin_energy` **+43.5% (1.77x steady-state)**, `isingspin_localfcn` **+51.8% (2.07x)**, **12/12 BIT-EXACT**.
+
+4. **`23f0cf6d` — `perf(nfnext,gpu): cache Metal pipelines, add O(log N) unary heap, and optimize Metal graph kernel`** (`cpp/engine/gpu/NfnextMetalBackend.mm`, `tests/python/test_audit_loop3_nfnext_gpu.py`)
+   - Cached `MTLDevice`, `MTLCommandQueue`, and compiled unary/graph `MTLComputePipelineState`s in a mutex-protected `MetalRuntimeCache` and moved GPU-only state/scratch buffers to `MTLResourceStorageModePrivate` with SIMD-width (`pipeline.threadExecutionWidth`) threadgroup sizing.
+   - Replaced the O(`numParticles`) per-event linear scan in `nfnext_unary_state_batch` with a 100% bit-exact O(log N) binary min-heap keyed by `(nextTime, particle)`.
+   - Eliminated 2.3 KB of dynamically-indexed thread-private stack arrays (`typeHighWater[256]`, `ruleProps[256]`, `obsValues[64]`) in `nfnext_graph_batch`, switched `mlCounts` to coalesced `[mlIdx * batchSize + trajectory]` layout, added CSR per-type match-list dispatch (`typeMlOffsets`/`typeMlIndices`), O(1) `molType` lookup + dead-slot early exit in `refreshMolecule`, O(1) `Create` free-slot bypass (`typeLiveCount == hw`), `dynamicObsMask` + O(1) match-list-backed `Molecules` observables, and O(1) `mB` zero-bond early exit + lower-degree BFS start in `areInSameComplex`.
+   - Added focused regression test `test_metal_nfnext_heap_pipeline_cache_and_direct_obs_parity` in `tests/python/test_audit_loop3_nfnext_gpu.py`.
+
+### Interleaved A/B/A/B Results — CPU `NFnext` (5 reps × 3 inner runs vs Base `#1210` `d0ee471b`)
+
+| Model | Class | Events | Base `#1210` (ms) | Candidate (ms) | Speedup | Parity vs Base | Native `NFsim` Oracle (N=32) |
+|---|---|---:|---:|---:|---:|---|---|
+| `CaOscillate_Func` | Global functional rates | 30,756 | 12.67 | 4.63 | **+63.5%** (2.74x) | BIT-EXACT | N/A (NFsim XML) |
+| `test_comp_XML` | Compartmental | 18,215 | 3.83 | 1.47 | **+61.7%** (2.61x) | BIT-EXACT | — |
+| `simple_system` | Small binding/signaling | 121,432 | 29.89 | 14.38 | **+51.9%** (2.08x) | BIT-EXACT | MATCH (`max\|z\|=1.79`) |
+| `isingspin_localfcn` | Local functions (3x3 torus) | 467 | 1.04 | 0.50 | **+51.8%** (2.07x) | BIT-EXACT | N/A (local fcn) |
+| `PushPull` | Enzymatic signaling | 88,146 | 23.98 | 11.87 | **+50.5%** (2.02x) | BIT-EXACT | MATCH (`max\|z\|=0.44`) |
+| `clonal_expansion` | Immune synthesis/decay | 777 | 0.19 | 0.10 | **+48.6%** (1.94x) | BIT-EXACT | — |
+| `isingspin_energy` | Energy / Arrhenius (3x3 torus) | 10,488 | 39.92 | 22.55 | **+43.5%** (1.77x) | BIT-EXACT | N/A (energy) |
+| `e4` | Combinatorial multisite | 94,184 | 45.52 | 29.91 | **+34.3%** (1.52x) | BIT-EXACT | MATCH (`max\|z\|=2.67`) |
+| `fceri_ji` | Large signaling complexes | 42,588 | 33.90 | 26.40 | **+22.1%** (1.28x) | BIT-EXACT | MATCH (`max\|z\|=1.46`) |
+| `poly` | Polymerization / cut-edges | 3,370 | 2.30 | 1.80 | **+21.8%** (1.28x) | BIT-EXACT | MATCH (`max\|z\|=0.49`) |
+| `tlbr` | Polyvalent / dup-sites | 3,104 | 7.45 | 6.84 | **+8.3%** (1.09x) | BIT-EXACT | MATCH (`max\|z\|=2.10`) |
+| `egfr_net_perf` | Large signaling (18.5k mols) | 4,042 | 14.18 | 13.21 | **+6.9%** (1.07x) | BIT-EXACT | MATCH (`max\|z\|=2.48`) |
+
+### Interleaved A/B/A/B Results — Metal GPU `NFnext` (5 reps vs Base `#1210` `d0ee471b`)
+
+| Model | Kernel Mode | Batch | Events (traj 0) | Base `#1210` (ms) | Candidate (ms) | Speedup | Parity vs Base | Native `NFsim` Oracle (B=64 vs N=32) |
+|---|---|---:|---:|---:|---:|---:|---|---|
+| `clonal_expansion` | `graph` | 256 | 777 | 294.92 | 12.44 | **+95.8%** (23.71x) | BIT-EXACT | — |
+| `poly` | `graph` | 256 | 3,031 | 1,749.54 | 87.86 | **+95.0%** (19.91x) | BIT-EXACT | MATCH (`max\|z\|=0.24`) |
+| `unary_4state` | `unary` | 512 | 5,535 | 63.51 | 13.34 | **+79.0%** (4.76x) | BIT-EXACT | — |
+| `e4` | `graph` | 256 | 93,672 | 4,939.86 | 4,011.26 | **+18.8%** (1.23x) | BIT-EXACT | MATCH (`max\|z\|=2.76`) |
+| `PushPull` | `graph` | 256 | 42,866 | 792.03 | 654.90 | **+17.3%** (1.21x) | BIT-EXACT | MATCH (`max\|z\|=0.98`) |
+| `simple_system` | `graph` | 256 | 60,949 | 937.07 | 903.25 | **+3.6%** (1.04x) | BIT-EXACT | MATCH (`max\|z\|=0.24`) |
+
+### Verification Summary
+- **C++ CTest**: `1,016/1,016` passed (100%, 0 failures, 2.20s, including new `applyTransformationDirect`, slot-indexed `FunctionEnvironment`/`FunctionVM`, and dynamic bond-formation per-slot weight cache invalidation tests).
+- **Python NFnext & Metal GPU suites** (`tests/python/nfnext`, `tests/python/test_*nfnext*.py`, `tests/python/test_audit_r3_nf.py`, `tests/validation/test_nfnext_boundary.py`): `240/240` passed (100%, 0 failures, 22.80s, including new `test_metal_nfnext_heap_pipeline_cache_and_direct_obs_parity`).
+- **Oracle & parity**: `18/18` CPU + Metal GPU benchmark models are **100% BIT-EXACT** to unmodified baseline `#1210`; `7/7` compatible CPU models (`max|z| <= 2.67`, 47 observables) and `4/4` compatible Metal GPU models (`max|z| <= 2.76`, 15 observables) match independent native `NFsim`.
+- **Diff & formatting hygiene**: `git diff --check` clean; `black --check tests/python/test_audit_loop3_nfnext_gpu.py` clean.
+
+### Rejected / Deferred Experiments
+- **Metal `nfnext_graph_batch` register-local site cache & touched-molecule array (`cState[8]`, `cBondMol[8]`, `cBondSite[8]`, `smallMol[8]`, `smallMask[8]`)**: Although bit-exact and passing all 38 Metal GPU tests, adding 160 bytes of dynamically-indexed local arrays caused Apple Silicon GPU register spilling and regressed `simple_system` (`-22.8%`) and `PushPull` (`-10.8%`). Reverted cleanly while retaining `simdWidth` threadgroup sizing and the zero-register `alive == 0` early exit in `refreshMolecule`.
+- **Next alternating focus**: **Network Generation & Pattern Matching** (`cpp/engine/`, `cpp/ast/`, `cpp/core/`) to keep both surfaces balanced.
