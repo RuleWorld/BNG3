@@ -1219,6 +1219,33 @@ end model
     const auto zeroFim = bng::analysis::FimAnalyzer::analyzeJacobian(zeroJ, {"p1", "p2"});
     CHECK(zeroFim.rank == 0);
     CHECK(zeroFim.regularizedConditionNumber == Approx(1.0));
+
+    // Verify full FIM matrix and vector serialization in FimResult::toJSON() (#1197)
+    const std::string fimJson = fim.toJSON();
+    CHECK(fimJson.find("\"fisherMatrix\": [") != std::string::npos);
+    CHECK(fimJson.find("\"correlationMatrix\": [") != std::string::npos);
+    CHECK(fimJson.find("\"covarianceMatrix\": [") != std::string::npos);
+    CHECK(fimJson.find("\"eigenvectors\": [") != std::string::npos);
+    CHECK(fimJson.find("\"vif\": [") != std::string::npos);
+    CHECK(fimJson.find("\"normalizedEigenvalues\": [") != std::string::npos);
+    CHECK(fimJson.find("\"nullspaceVectors\": [") != std::string::npos);
+    REQUIRE(fim.fisherMatrix.rows == 3);
+    REQUIRE(fim.fisherMatrix.cols == 3);
+    REQUIRE(fim.correlationMatrix.rows == 3);
+    REQUIRE(fim.correlationMatrix.cols == 3);
+    REQUIRE(fim.covarianceMatrix.rows == 3);
+    REQUIRE(fim.covarianceMatrix.cols == 3);
+    REQUIRE(fim.eigenvectors.rows == 3);
+    REQUIRE(fim.eigenvectors.cols == 3);
+    REQUIRE(fim.vif.size() == 3);
+    REQUIRE(fim.normalizedEigenvalues.size() == 3);
+    for (std::size_t i = 0; i < 3; ++i) {
+        CHECK(fim.correlationMatrix(i, i) == Approx(1.0).margin(1e-12));
+        for (std::size_t j = 0; j < 3; ++j) {
+            CHECK(fim.fisherMatrix(i, j) == Approx(fim.fisherMatrix(j, i)).margin(1e-12));
+            CHECK(fim.correlationMatrix(i, j) == Approx(fim.correlationMatrix(j, i)).margin(1e-12));
+        }
+    }
 }
 
 TEST_CASE("FimAnalyzer exact forward sensitivities match analytic derivatives and central FD within 1e-7", "[analysis][fim][sensitivities]") {
