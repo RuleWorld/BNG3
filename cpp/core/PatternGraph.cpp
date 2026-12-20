@@ -9,12 +9,23 @@
 #include "Ullmann.hpp"
 #include "nausparse.h"  /* which includes nauty.h */
 #include <algorithm>
+#include <charconv>
 #include <iostream>
 #include <mutex>
 #include <set>
 using namespace BNGcore;
 
 namespace {
+
+inline void appendInt(std::string& out, int value) {
+    char buf[16];
+    auto [ptr, ec] = std::to_chars(buf, buf + sizeof(buf), value);
+    if (ec == std::errc()) {
+        out.append(buf, ptr);
+    } else {
+        out += std::to_string(value);
+    }
+}
 
 // Nauty 2.4 stores working buffers and graph state in file-scope static globals
 // (g, canong, orbits, stats, defltwork, workperm, etc.). Serialize calls across
@@ -256,6 +267,16 @@ PatternGraph::add_node ( Node * node )
 {
     canonical_flag = false;
     nodes.push_back( node );
+}
+
+node_container_t
+PatternGraph::release_nodes ( ) noexcept
+{
+    canonical_flag = false;
+    label.clear();
+    node_container_t released;
+    released.swap( nodes );
+    return released;
 }
 
 
@@ -529,61 +550,78 @@ PatternGraph::get_label ( bool preserve_prior_order ) const
     find_canonical_order( preserve_prior_order );
 
     // build canonical label directly in std::string (avoiding stringstream overhead)
+    const size_t nv = nodes.size();
     std::string s;
-    s.reserve( nodes.size() * 16 );
+    s.reserve( nv * 16 );
 
-    // some data structures
-    std::vector <Node*>            node_vec,  edge_vec;
-    std::vector <Node*>::iterator  node_iter, edge_iter;
-    Node                           *node;
-    bool                           first_node, first_edge;
-    
-    // sort nodes
-    node_vec.assign ( nodes.begin(), nodes.end() );
-    std::stable_sort ( node_vec.begin(), node_vec.end(), Node::less_by_index );
-    
+    // Place nodes directly by canonical index [0..nv-1] when unique (O(N)),
+    // falling back to stable_sort only if indices are out of range or duplicated.
+    std::vector<Node*> node_vec( nv, nullptr );
+    bool direct_placed = true;
+    for ( Node * node : nodes )
+    {
+        const int idx = node->get_index();
+        if ( idx < 0 || static_cast<size_t>(idx) >= nv || node_vec[static_cast<size_t>(idx)] != nullptr )
+        {
+            direct_placed = false;
+            break;
+        }
+        node_vec[static_cast<size_t>(idx)] = node;
+    }
+    if ( !direct_placed )
+    {
+        node_vec.assign( nodes.begin(), nodes.end() );
+        std::stable_sort( node_vec.begin(), node_vec.end(), Node::less_by_index );
+    }
+
+    std::vector<Node*> edge_vec;
+    edge_vec.reserve( 8 );
+
     // write nodes
-    first_node = true;
-    for ( node_iter = node_vec.begin();  node_iter != node_vec.end();  ++node_iter )
-    {   
-        node = *node_iter;
-        if ( first_node )
-        {
-            s += node->get_label();
-            first_node = false;
-        }
-        else
-        {
+    bool first_node = true;
+    for ( Node * node : node_vec )
+    {
+        if ( !first_node )
             s += "; ";
-            s += node->get_label();
+        first_node = false;
+        node->append_label( s );
+
+        const size_t deg = node->out_degree();
+        if ( deg == 0 )
+            continue;
+
+        if ( deg == 1 )
+        {
+            s += "->";
+            appendInt( s, (*node->edges_out_begin())->get_index() );
+            continue;
         }
-    
+
         // sort outbound edges
-        edge_vec.assign ( node->edges_out_begin(), node->edges_out_end() );
-        std::sort ( edge_vec.begin(), edge_vec.end(), Node::less_by_index );
+        edge_vec.assign( node->edges_out_begin(), node->edges_out_end() );
+        std::sort( edge_vec.begin(), edge_vec.end(), Node::less_by_index );
 
         // write edges
-        first_edge = true;
-        for ( edge_iter = edge_vec.begin();  edge_iter != edge_vec.end();  ++edge_iter )
+        bool first_edge = true;
+        for ( Node * edge_target : edge_vec )
         {
             if ( first_edge )
             {
                 s += "->";
-                s += std::to_string((*edge_iter)->get_index());
                 first_edge = false;
             }
             else
             {
                 s.push_back(',');
-                s += std::to_string((*edge_iter)->get_index());
             }
+            appendInt( s, edge_target->get_index() );
         }
-    }    
-    
+    }
+
     // flag this graph as canonical (returns to false if anything modifies the graph)
     canonical_flag = true;
     label = std::move(s);
-    
+
     // return string
     return label;
 }
@@ -597,7 +635,7 @@ PatternGraph::find_canonical_order ( bool preserve_prior_order ) const
     std::cout << "find_canonical_order.  preserve_prior_order=" << preserve_prior_order << std::endl;
     #endif
     
-    // reset the any prior node indexing, unless preservation is desired
+    // reset any prior node indexing, unless preservation is desired
     if ( !preserve_prior_order )
         reset_index();
 
@@ -611,207 +649,164 @@ PatternGraph::find_canonical_order ( bool preserve_prior_order ) const
         return;
     }
 
-    //std::cout << "find_canonical_order" << std::endl;
-    int   nv, m, nde;
-    int   v_index, e_index;
-    int   *lab, *ptn;
-    bool  nauty_required;
-    Node  *curr_node, *prev_node;
+    const int nv = static_cast<int>(size());
 
-    node_const_iter_t              edge_iter;
-    std::vector <Node*>::iterator  node_iter;
-
-    // a map from node address to index.
-    std::map <Node*,int>  node_index;
-
-    // nodes in a vector (element index is the node index)
-    std::vector <Node*>   node_vec ( begin(), end() );
+    // nodes in a vector (element index is the preliminary order index)
+    std::vector<Node*> node_vec( begin(), end() );
     // sort nodes
-    std::stable_sort ( node_vec.begin(), node_vec.end(), Node::less );
-    
-    #if BNGCORE_DEBUG_NAUTY==1
-    //std::cout << "preliminary_node_sort:" << std::endl;
-    //for ( node_iter = node_vec.begin();  node_iter != node_vec.end();  ++node_iter )
-    //    std::cout << (*node_iter)->get_label() << ",";
-    //std::cout << std::endl;
-    #endif
-    
-    // number of vertices and directed edges
-    nv = size();
-    nde = 0;
+    std::stable_sort( node_vec.begin(), node_vec.end(), Node::less );
 
-    // build a map from node addresses to order index
-    //  ..count edges while we're at it (store count in variable 'nde')
-    v_index = 0;
-    node_iter = node_vec.begin();
-    while ( node_iter != node_vec.end() )
+    constexpr int kStackMax = 128;
+    int lab_stack[kStackMax];
+    int ptn_stack[kStackMax];
+    std::vector<int> lab_heap;
+    std::vector<int> ptn_heap;
+    int * lab = lab_stack;
+    int * ptn = ptn_stack;
+    if ( nv > kStackMax )
     {
-        #if BNGCORE_NAUTY_DIGRAPH==1
-        nde += (*node_iter)->out_degree();       
-        #else
-        nde += (*node_iter)->in_degree() + (*node_iter)->out_degree(); 
-        #endif
-        
-        node_index.insert( std::pair <Node*, int> ( *node_iter, v_index ) );
-        ++v_index;  ++node_iter;
+        lab_heap.resize( static_cast<size_t>(nv) );
+        ptn_heap.resize( static_cast<size_t>(nv) );
+        lab = lab_heap.data();
+        ptn = ptn_heap.data();
     }
 
-    // build "lab" and "ptr" array to indicate color cells
-    //  ..recall that vec is already sorted, so we just need to check equality
-    lab    = new int [nv];
-    ptn    = new int [nv];
-
-    nauty_required = false;
-    v_index = 0;
-    for ( node_iter = node_vec.begin();  node_iter != node_vec.end();  ++node_iter )
+    // Build color cells (lab, ptn) directly from sorted node_vec.
+    bool nauty_required = false;
+    Node * prev_node = nullptr;
+    for ( int v_index = 0; v_index < nv; ++v_index )
     {
-        curr_node = *node_iter;
+        Node * curr_node = node_vec[static_cast<size_t>(v_index)];
         lab[v_index] = v_index;
         if ( v_index != 0 )
         {
             if ( Node::less( prev_node, curr_node ) )
-                ptn[v_index-1] = 0;
+            {
+                ptn[v_index - 1] = 0;
+            }
             else
             {
                 nauty_required = true;
-                ptn[v_index-1] = 1;
+                ptn[v_index - 1] = 1;
             }
         }
         prev_node = curr_node;
-        ++v_index;
     }
-    ptn[nv-1] = 0;
-    
-    #if BNGCORE_DEBUG_NAUTY==1
-    std::cout << "lab: ";    
-    for ( int i = 0; i != nv; ++i )
-        std::cout << lab[i] << ",";
-    std::cout << std::endl;
-    std::cout << "ptn: ";    
-    for ( int i = 0; i != nv; ++i )
-        std::cout << ptn[i] << ",";
-    std::cout << std::endl;    
-    #endif 
+    ptn[nv - 1] = 0;
 
-    if ( nauty_required )
+    if ( !nauty_required )
     {
-        // declare various data elements for Nauty (stack-local for thread safety)
-        DEFAULTOPTIONS_SPARSEGRAPH(options);
-        statsblk stats;
-    
-        // Select option for canonical labelling
-        options.getcanon     = TRUE;
-        options.defaultptn   = FALSE;
-        
-        // SIMPLE GRAPH:
-        #if BNGCORE_NAUTY_DIGRAPH==1
-        options.digraph       = TRUE;
-        options.invarproc     = adjacencies_sg;
-        options.mininvarlevel = 1;
-        options.maxinvarlevel = 50;
-        #else
-        options.digraph = FALSE;        
-        #endif
-
-        // define m (see Nauty documentation)
-        m = (nv + WORDSIZE - 1) / WORDSIZE;
-
-        // allocate data structures for Nauty
-        SG_DECL(sg);  SG_DECL(cg);
-        SG_ALLOC( sg, nv, nde, "malloc" );
-        sg.nv  = nv;   // Number of vertices
-        sg.nde = nde;  // Number of directed edges
-
-        int * orbits = new int [nv];
-        setword * workspace = new setword [10*m];
-    
-        // build sparse graph
-        v_index = 0;
-        e_index = 0;
-        for ( node_iter = node_vec.begin();  node_iter != node_vec.end();  ++node_iter )
-        {
-            curr_node = *node_iter;
-            
-            #if BNGCORE_NAUTY_DIGRAPH==1
-            sg.d[v_index] = curr_node->out_degree();
-            #else
-            sg.d[v_index] = curr_node->in_degree() + curr_node->out_degree();
-            #endif
-            
-            sg.v[v_index] = e_index;
-                        
-            // build in edges
-            #if BNGCORE_NAUTY_DIGRAPH==1
-            // skip in edges for digraph
-            #else
-            for ( edge_iter = curr_node->edges_in_begin();  edge_iter != curr_node->edges_in_end();  ++edge_iter )
-            {
-                sg.e[ e_index ] = node_index.find( *edge_iter )->second;
-                ++e_index;
-            }
-            #endif
-            
-            // build out edges
-            for ( edge_iter = curr_node->edges_out_begin();  edge_iter != curr_node->edges_out_end();  ++edge_iter )
-            {
-                sg.e[ e_index ] = node_index.find( *edge_iter )->second;
-                ++e_index;
-            }
-
-            ++v_index;
-        }
-
-        #if BNGCORE_DEBUG_NAUTY==1
-        std::cout << "d: "; 
-        for ( int i = 0; i != nv; ++i )
-            std::cout << sg.d[i] << ",";
-        std::cout << std::endl;    
-        std::cout << "v: ";    
-        for ( int i = 0; i != nv; ++i ) 
-            std::cout << sg.v[i] << ",";
-        std::cout << std::endl;  
-        std::cout << "e: ";    
-        for ( int i = 0; i != nde; ++i )
-            std::cout << sg.e[i] << ",";
-        std::cout << std::endl;
-        std::cout << "nv:  " << sg.nv  << std::endl;
-        std::cout << "nde: " << sg.nde << std::endl;
-        #endif
-
-       /*
-        *  Label sg, result in cg and labelling in lab.
-        *  It is not necessary to pre-allocate space in cg1 and cg2, but
-        *  they have to be initialised as we did above.
-        */
-        //std::cout << "begin nauty" << std::endl;
-        {
-            std::lock_guard<std::mutex> nautyLock( g_nautyMutex );
-            nauty_check( WORDSIZE, m, nv, NAUTYVERSIONID );
-            nauty( (graph*)&sg, lab, ptn, NULL, orbits, &options, &stats,
-                          workspace, 10*m, m, nv, (graph*)&cg );
-        }
-        //std::cout << "end nauty" << std::endl;
-
-        // Free Nauty data
-        SG_FREE( sg );    
-        SG_FREE( cg );
-        delete [] orbits;
-        delete [] workspace;
+        // Every node is already in a singleton color cell; skip Nauty completely.
+        for ( int v_index = 0; v_index < nv; ++v_index )
+            node_vec[static_cast<size_t>(v_index)]->set_index( v_index );
+        return;
     }
 
-    // set index for each node in graph
-    for ( v_index = 0;  v_index < nv;  ++v_index )
-        node_vec[ lab[v_index] ]->set_index ( v_index );
- 
-    #if BNGCORE_DEBUG_NAUTY==1
-    std::cout << "lab: ";    
-    for ( int i = 0; i != nv; ++i )
-        std::cout << lab[i] << ",";
-    std::cout << std::endl;
+    // Assign temporary dense vertex indices directly on Node::index (safe now
+    // that Node::less sorting and cell partitioning are complete, and every
+    // node's index will be overwritten by Nauty's canonical lab below).
+    int nde = 0;
+    for ( int v_index = 0; v_index < nv; ++v_index )
+    {
+        Node * curr_node = node_vec[static_cast<size_t>(v_index)];
+        curr_node->set_index( v_index );
+        #if BNGCORE_NAUTY_DIGRAPH==1
+        nde += static_cast<int>(curr_node->out_degree());
+        #else
+        nde += static_cast<int>(curr_node->in_degree() + curr_node->out_degree());
+        #endif
+    }
+
+    // declare various data elements for Nauty (stack-local for thread safety)
+    DEFAULTOPTIONS_SPARSEGRAPH(options);
+    statsblk stats;
+
+    // Select option for canonical labelling
+    options.getcanon     = TRUE;
+    options.defaultptn   = FALSE;
+
+    // SIMPLE GRAPH:
+    #if BNGCORE_NAUTY_DIGRAPH==1
+    options.digraph       = TRUE;
+    options.invarproc     = adjacencies_sg;
+    options.mininvarlevel = 1;
+    options.maxinvarlevel = 50;
+    #else
+    options.digraph = FALSE;
     #endif
- 
-    delete [] lab;
-    delete [] ptn;
+
+    // define m (see Nauty documentation)
+    const int m = (nv + WORDSIZE - 1) / WORDSIZE;
+
+    // allocate data structures for Nauty
+    SG_DECL(sg);  SG_DECL(cg);
+    SG_ALLOC( sg, nv, nde, "malloc" );
+    sg.nv  = nv;   // Number of vertices
+    sg.nde = nde;  // Number of directed edges
+
+    int orbits_stack[kStackMax];
+    std::vector<int> orbits_heap;
+    int * orbits = orbits_stack;
+    if ( nv > kStackMax )
+    {
+        orbits_heap.resize( static_cast<size_t>(nv) );
+        orbits = orbits_heap.data();
+    }
+
+    constexpr int kWorkStackMax = 64;
+    setword work_stack[kWorkStackMax];
+    std::vector<setword> work_heap;
+    const int work_len = 10 * m;
+    setword * workspace = work_stack;
+    if ( work_len > kWorkStackMax )
+    {
+        work_heap.resize( static_cast<size_t>(work_len) );
+        workspace = work_heap.data();
+    }
+
+    // build sparse graph using O(1) dense Node::index lookups
+    int e_index = 0;
+    for ( int v_index = 0; v_index < nv; ++v_index )
+    {
+        Node * curr_node = node_vec[static_cast<size_t>(v_index)];
+
+        #if BNGCORE_NAUTY_DIGRAPH==1
+        sg.d[v_index] = static_cast<int>(curr_node->out_degree());
+        #else
+        sg.d[v_index] = static_cast<int>(curr_node->in_degree() + curr_node->out_degree());
+        #endif
+
+        sg.v[v_index] = e_index;
+
+        #if BNGCORE_NAUTY_DIGRAPH!=1
+        for ( node_const_iter_t edge_iter = curr_node->edges_in_begin();
+              edge_iter != curr_node->edges_in_end(); ++edge_iter )
+        {
+            sg.e[e_index++] = (*edge_iter)->get_index();
+        }
+        #endif
+
+        for ( node_const_iter_t edge_iter = curr_node->edges_out_begin();
+              edge_iter != curr_node->edges_out_end(); ++edge_iter )
+        {
+            sg.e[e_index++] = (*edge_iter)->get_index();
+        }
+    }
+
+    {
+        std::lock_guard<std::mutex> nautyLock( g_nautyMutex );
+        nauty_check( WORDSIZE, m, nv, NAUTYVERSIONID );
+        nauty( (graph*)&sg, lab, ptn, NULL, orbits, &options, &stats,
+               workspace, work_len, m, nv, (graph*)&cg );
+    }
+
+    // Free Nauty data
+    SG_FREE( sg );
+    SG_FREE( cg );
+
+    // set canonical index for each node in graph
+    for ( int v_index = 0; v_index < nv; ++v_index )
+        node_vec[static_cast<size_t>(lab[v_index])]->set_index( v_index );
 }
 
 
@@ -895,8 +890,7 @@ PatternGraph::computeFingerprint ( ) const
                   bondIter != comp->edges_out_end(); ++bondIter )
             {
                 Node* bond = *bondIter;
-                if ( bond->get_state().is_wildcard() ||
-                     bond->get_state().get_BNG2_string() == "!" + WILDCARD_STRING )
+                if ( bond->get_state().is_wildcard() )
                 {
                     // Wildcard bond (!?): must be checked before BOUND_STATE
                     // because LabelState::operator== treats "?" as matching all states.
