@@ -8395,7 +8395,7 @@ BngExecutionResult executeFromBioNetGen(const bng::compile::CompiledModel& sourc
             }
         }
 
-        // 1-node non-dup local-function per-match rate rules (e.g. lattice local functions).
+        // 1-node non-dup local function per-match rate rules (e.g. lattice local functions).
         // (1-node static local Arrhenius rules are handled below by arrRuleSingleList + per-slot cache.)
         if (!populationMap && !rule.match_once && rule.filters.empty() &&
             rule.product_molecularity.empty() && !rule.has_unqualified_compartments &&
