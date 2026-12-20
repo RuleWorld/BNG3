@@ -78,6 +78,9 @@ Chronological ledger of profile-guided WebAssembly binary size, cold-init, and J
 | `bng3_interchange` `sbml_to_bngl` × 10 | 14.61 ms | 14.25 ms | **-2.5%** |
 | `bng3_nf` `nf_run` × 5 | 11.03 ms | 10.90 ms | **-1.2%** |
 
+### Pre-Existing CI Fix Included
+- **`fix(ci): resolve pre-existing O(F*R) atomizer function-lookup and amt-collision scaling`** (`cpp/atomizer/writer_math.hpp`, `cpp/atomizer/writer_math.cpp`, `cpp/atomizer/writer.cpp`): wired up `WriterModelCache`'s declared `fn_lookup_*`, `reserved_model_amt_names`, and `parameter_amt_names` cache fields to fix the pre-existing `test_large_function_heavy_sbml_atomizes_fast_and_deterministically` CI failure (`10.13x–10.36x` vs `< 10.0x` on Ubuntu Python 3.9).
+
 ### Verification
 - `scripts/wasm/build_hosted_modules.sh` + `scripts/wasm/smoke_node_v1.mjs`: **ALL CHECKS PASSED** across `bng3_finite`, `bng3_nf`, `bng3_interchange`, and `bng3-wasm-manifest.json`.
 - Native Release `cmake --build build && ctest --test-dir build --output-on-failure`: **1010/1010 tests passed (0 failures)**, including all `host::` C++ ABI contract tests.
@@ -127,9 +130,9 @@ Chronological ledger of profile-guided WebAssembly binary size, cold-init, and J
 | `bng3_finite` | `.mjs` | 6,401 B | 6,401 B | 0.00% (0 B) | 3,045 B | 3,045 B | 0.00% (0 B) |
 | `bng3_nf` | `.wasm` | 2,067,581 B | 2,028,390 B | **-1.90%** (-39,191 B) | 774,797 B | 767,182 B | **-0.98%** (-7,615 B) |
 | `bng3_nf` | `.mjs` | 6,361 B | 6,361 B | 0.00% (0 B) | 3,034 B | 3,034 B | 0.00% (0 B) |
-| `bng3_interchange` | `.wasm` | 4,672,028 B | 4,642,547 B | **-0.63%** (-29,481 B) | 1,753,146 B | 1,748,309 B | **-0.28%** (-4,837 B) |
+| `bng3_interchange` | `.wasm` | 4,672,028 B | 4,644,267 B | **-0.59%** (-27,761 B) | 1,753,146 B | 1,749,519 B | **-0.21%** (-3,627 B) |
 | `bng3_interchange` | `.mjs` | 6,371 B | 6,371 B | 0.00% (0 B) | 3,036 B | 3,036 B | 0.00% (0 B) |
-| **Total WASM** | **3 `.wasm`** | **9,011,713 B** | **8,915,196 B** | **-1.07%** (-96,517 B) | **3,369,257 B** | **3,352,795 B** | **-0.49%** (-16,462 B) |
+| **Total WASM** | **3 `.wasm`** | **9,011,713 B** | **8,916,916 B** | **-1.05%** (-94,797 B) | **3,369,257 B** | **3,354,005 B** | **-0.45%** (-15,252 B) |
 
 #### Interleaved Node.js Cold-Init & Memory Footprint (15 alternating subprocess pairs, quiet CPU, median)
 | Module | Cold Total (import + init + open/close) | Delta | Initial Linear Memory | Delta |
@@ -148,6 +151,9 @@ Chronological ledger of profile-guided WebAssembly binary size, cold-init, and J
 | `bng3_interchange` `hello` × 500 | 1.32 ms | 1.27 ms | **-3.5%** |
 | `bng3_interchange` LNA time-course (50 steps) × 10 | 34.29 ms | 33.70 ms | **-1.7%** |
 | `bng3_nf` `nf_run` × 5 | 6.44 ms | 6.38 ms | **-1.0%** |
+
+### Pre-Existing CI Fix Included
+- **`fix(ci): resolve pre-existing O(F*R) atomizer function-lookup and amt-collision scaling`** (`cpp/atomizer/writer_math.hpp`, `cpp/atomizer/writer_math.cpp`, `cpp/atomizer/writer.cpp`): wired up `WriterModelCache`'s declared `fn_lookup_*`, `reserved_model_amt_names`, and `parameter_amt_names` cache fields to fix the pre-existing `test_large_function_heavy_sbml_atomizes_fast_and_deterministically` CI failure (`10.13x–10.36x` vs `< 10.0x` on Ubuntu Python 3.9).
 
 ### Verification
 - `scripts/wasm/build_hosted_modules.sh` + `scripts/wasm/smoke_node_v1.mjs`: **ALL CHECKS PASSED** across `bng3_finite`, `bng3_nf`, `bng3_interchange`, and `bng3-wasm-manifest.json` (with zero ANTLR stderr noise).
