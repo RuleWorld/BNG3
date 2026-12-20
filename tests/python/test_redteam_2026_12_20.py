@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import math
+import shutil
 import subprocess
 import sys
 from pathlib import Path
@@ -20,11 +21,17 @@ def _bng_cpp_binary() -> Path:
         REPO_ROOT / "build" / "cpp" / "bng_cpp",
         REPO_ROOT / "build" / "cpp" / "Release" / "bng_cpp.exe",
         REPO_ROOT / "build" / "cpp" / "bng_cpp.exe",
+        REPO_ROOT / "build" / "Release" / "cpp" / "bng_cpp.exe",
     ]
     for path in candidates:
         if path.exists():
             return path
-    pytest.skip("bng_cpp binary not built")
+    found = shutil.which("bng_cpp")
+    if found:
+        return Path(found)
+    raise FileNotFoundError(
+        "bng_cpp binary not built in any expected build/cpp location"
+    )
 
 
 def _parse_gdat(path: Path) -> tuple[list[str], list[list[float]]]:
