@@ -7,7 +7,7 @@
 #include "compile/CompiledRateLaw.hpp"
 #include "compile/CompiledModel.hpp"
 #include "compile/SymbolTable.hpp"
-#include "parser/BNGAstVisitor.hpp"
+#include "parser/ParseBngl.hpp"
 
 TEST_CASE("rate-law classifier recognizes all supported top-level families") {
     struct Case { const char* expr; bng::compile::RateLawKind expected; };
