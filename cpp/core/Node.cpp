@@ -10,6 +10,7 @@
 #include <charconv>
 #include <climits>
 #include <iterator>
+#include <new>
 using namespace BNGcore;
 
 namespace {
@@ -55,6 +56,11 @@ int compareStatesStrict(const State& a, const State& b) {
     return 0;
 }
 
+NullState* sharedNullState() {
+    static NullState instance(NULL_STATE_TYPE);
+    return &instance;
+}
+
 } // namespace
 
 
@@ -62,11 +68,95 @@ int compareStatesStrict(const State& a, const State& b) {
 // NODE //
 //////////
 
+void
+Node::destroy_state ( ) noexcept
+{
+    if ( state_storage_ == StateStorage::OwnedHeap )
+    {
+        delete state;
+    }
+    else if ( state_storage_ == StateStorage::InlineLabel )
+    {
+        static_cast<LabelState*>(state)->~LabelState();
+    }
+    state = nullptr;
+    state_storage_ = StateStorage::SharedStatic;
+}
+
+void
+Node::assign_state_from ( const State & src )
+{
+    if ( &src.get_type() == &NULL_STATE_TYPE )
+    {
+        state = sharedNullState();
+        state_storage_ = StateStorage::SharedStatic;
+        return;
+    }
+    if ( &src == &BOUND_STATE )
+    {
+        state = const_cast<BondState*>(&BOUND_STATE);
+        state_storage_ = StateStorage::SharedStatic;
+        return;
+    }
+    if ( &src == &UNBOUND_STATE )
+    {
+        state = const_cast<BondState*>(&UNBOUND_STATE);
+        state_storage_ = StateStorage::SharedStatic;
+        return;
+    }
+    if ( src.isExactLabelState() )
+    {
+        state = ::new (inline_label_buf_) LabelState( *static_cast<const LabelState*>(&src) );
+        state_storage_ = StateStorage::InlineLabel;
+        return;
+    }
+    if ( &src.get_type() == &BOND_STATE_TYPE )
+    {
+        if ( const LabelState * ls = src.asLabelState(); ls != nullptr && !ls->is_wildcard() )
+        {
+            if ( ls->equals_same_type( BOUND_STATE ) )
+            {
+                state = const_cast<BondState*>(&BOUND_STATE);
+                state_storage_ = StateStorage::SharedStatic;
+                return;
+            }
+            if ( ls->equals_same_type( UNBOUND_STATE ) )
+            {
+                state = const_cast<BondState*>(&UNBOUND_STATE);
+                state_storage_ = StateStorage::SharedStatic;
+                return;
+            }
+        }
+    }
+    state = src.clone();
+    state_storage_ = StateStorage::OwnedHeap;
+}
+
 // Constructor
 Node::Node ( const NodeType & _type  )
   : type( &_type )
 {
-    state = type->get_state_type().get_state_object();
+    const StateType & st = type->get_state_type();
+    if ( &st == &NULL_STATE_TYPE )
+    {
+        state = sharedNullState();
+        state_storage_ = StateStorage::SharedStatic;
+    }
+    else if ( &st == &BOND_STATE_TYPE )
+    {
+        state = const_cast<BondState*>(&UNBOUND_STATE);
+        state_storage_ = StateStorage::SharedStatic;
+    }
+    else if ( const LabelStateType * lst = st.asExactLabelStateType() )
+    {
+        state = ::new (inline_label_buf_) LabelState( *lst, lst->get_default_state() );
+        state_storage_ = StateStorage::InlineLabel;
+    }
+    else
+    {
+        state = st.get_state_object();
+        state_storage_ = StateStorage::OwnedHeap;
+    }
     index = -1;
 }
 
@@ -75,7 +165,20 @@ Node::Node ( const NodeType & _type  )
 Node::Node ( const Node & orig )
   : type( orig.type )
 {
-    state = orig.state->clone();
+    if ( orig.state_storage_ == StateStorage::SharedStatic )
+    {
+        state = orig.state;
+        state_storage_ = StateStorage::SharedStatic;
+    }
+    else if ( orig.state_storage_ == StateStorage::InlineLabel )
+    {
+        state = ::new (inline_label_buf_) LabelState( *static_cast<const LabelState*>(orig.state) );
+        state_storage_ = StateStorage::InlineLabel;
+    }
+    else
+    {
+        assign_state_from( *orig.state );
+    }
     index = orig.index;
     compartment_ = orig.compartment_;
     labelTag_ = orig.labelTag_;
@@ -87,7 +190,7 @@ Node::Node ( const Node & orig )
 // Destructor
 Node::~Node ( )
 {
-    delete state;
+    destroy_state();
 }
 
 // set index
@@ -109,27 +212,22 @@ Node::set_state ( const State & new_state )
     {
         if ( &new_state == state )
             return true;
-        State * replacement = new_state.clone();
-        delete state;
-        state = replacement;
+        if ( state_storage_ == StateStorage::InlineLabel && new_state.isExactLabelState() )
+        {
+            const auto & srcLabel = *static_cast<const LabelState*>(&new_state);
+            auto * dstLabel = static_cast<LabelState*>(state);
+            if ( &dstLabel->get_type() == &srcLabel.get_type() )
+            {
+                dstLabel->~LabelState();
+                state = ::new (inline_label_buf_) LabelState( srcLabel );
+                return true;
+            }
+        }
+        destroy_state();
+        assign_state_from( new_state );
         return true;
     }
     else  return false;
-}
-
-
-// add inbound edge method
-void
-Node::add_edge_in ( Node * node )
-{
-    return edges_in.push_back( node );   
-}
-
-// add outbound edge method
-void
-Node::add_edge_out ( Node * node )
-{
-    return edges_out.push_back( node );   
 }
 
 // remove inbound edge method
@@ -169,13 +267,13 @@ Node::delete_edge_out ( Node * node )
 
 
 // find an inbound edges by node address
-node_const_iter_t
+edge_const_iter_t
 Node::find_in_edge ( Node * node ) const
 {
     return std::find( edges_in.begin(), edges_in.end(), node );
 }
 // find an inbound edges by node address
-node_const_iter_t
+edge_const_iter_t
 Node::find_out_edge ( Node * node ) const
 {
     return std::find( edges_out.begin(), edges_out.end(), node );
@@ -297,7 +395,7 @@ Node::validate_typing ( bool instance ) const
     // local variables
     typemap_const_iter_t  type_iter;
     NodeType *            adj_type;
-    node_const_iter_t     node_iter;
+    edge_const_iter_t     node_iter;
     NodeFunction *        typing_fcn;    
     int                   type_mult;
     int                   n_type;

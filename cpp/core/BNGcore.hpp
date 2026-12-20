@@ -39,6 +39,7 @@ namespace BNGcore
     // forward declarations for cyclic dependencies
     class State;
     class LabelState;
+    class LabelStateType;
     class NodeType;
     class Node;  
     class PatternGraph;
@@ -158,6 +159,7 @@ namespace BNGcore
             std::string          get_label ( ) const { return type_name; };
             const std::string &  get_label_ref ( ) const { return type_name; };
             uint64_t             type_hash ( ) const { return type_hash_; };
+            virtual const LabelStateType * asExactLabelStateType ( ) const noexcept { return nullptr; }
 
         protected:
             const std::string  type_name;
@@ -190,10 +192,12 @@ namespace BNGcore
             virtual ~LabelStateType ( ) { };            
             // get new state object
             virtual State *  get_state_object ( ) const;
+            virtual const LabelStateType * asExactLabelStateType ( ) const noexcept { return this; }
             // add an allowed label_state to this type  
             bool  add_state ( const std::string & state );
             // check a label_state is valid
             virtual bool  check_state ( const std::string & state ) const;
+            const std::string & get_default_state ( ) const noexcept { return default_state; }
             
         protected:
             const std::string            default_state;
@@ -208,6 +212,7 @@ namespace BNGcore
         
             // get new state object
             virtual State *  get_state_object ( ) const;
+            virtual const LabelStateType * asExactLabelStateType ( ) const noexcept { return nullptr; }
             State *  get_state_object ( bool bound ) const;              
     };
 
@@ -244,6 +249,7 @@ namespace BNGcore
             // get type
             const StateType &  get_type ( ) const { return *state_type; };
             virtual const LabelState* asLabelState() const noexcept { return nullptr; }
+            virtual bool isExactLabelState() const noexcept { return false; }
             virtual bool isNullState() const noexcept { return false; }
             // modify state
             virtual bool set_state ( const std::string & ) {  return false;  };
@@ -286,6 +292,7 @@ namespace BNGcore
             virtual LabelState * clone ( ) const { return new LabelState(*this); };
             virtual ~LabelState ( ) {};
             const LabelState* asLabelState() const noexcept override { return this; }
+            virtual bool isExactLabelState() const noexcept { return true; }
             // set/modify state
             virtual bool  set_state ( const std::string & _state );   
             // get labels, BNG2 string
@@ -320,6 +327,7 @@ namespace BNGcore
             BondState ( const BondState & x );
             virtual BondState * clone ( ) const { return new BondState(*this); };
             virtual ~BondState ( ) {};
+            virtual bool isExactLabelState() const noexcept { return false; }
             // get labels, BNG2 string
             virtual std::string  get_label ( ) const;
             virtual std::string  get_BNG2_string ( ) const;
@@ -472,6 +480,72 @@ namespace BNGcore
     ////    
     
     
+    // Compact 24-byte inline-capacity pointer vector (same sizeof as std::vector)
+    // for Node adjacency lists. Stores up to 2 pointers inline with zero heap
+    // allocation (covering 100% of edges_in and ~95% of edges_out: all bonds,
+    // all components, and <=2-site molecules) and spills cleanly to heap.
+    class SmallNodeVector
+    {
+        public:
+            static constexpr uint32_t kInlineCap = 2;
+            using value_type = Node*;
+            using iterator = Node**;
+            using const_iterator = Node* const*;
+
+            SmallNodeVector ( ) noexcept
+              : size_( 0 ), cap_( kInlineCap ) {}
+            ~SmallNodeVector ( )
+            {
+                if ( cap_ > kInlineCap ) delete[] storage_.heap;
+            }
+            SmallNodeVector ( const SmallNodeVector & ) = delete;
+            SmallNodeVector & operator= ( const SmallNodeVector & ) = delete;
+
+            Node **        data  ( ) noexcept       { return cap_ <= kInlineCap ? storage_.inline_buf : storage_.heap; }
+            Node * const * data  ( ) const noexcept { return cap_ <= kInlineCap ? storage_.inline_buf : storage_.heap; }
+            size_t         size  ( ) const noexcept { return size_; }
+            bool           empty ( ) const noexcept { return size_ == 0; }
+            iterator       begin ( ) noexcept       { return data(); }
+            iterator       end   ( ) noexcept       { return data() + size_; }
+            const_iterator begin ( ) const noexcept { return data(); }
+            const_iterator end   ( ) const noexcept { return data() + size_; }
+            Node *&        back  ( ) noexcept       { return data()[size_ - 1]; }
+            Node * const & back  ( ) const noexcept { return data()[size_ - 1]; }
+            Node *&        operator[] ( size_t i ) noexcept       { return data()[i]; }
+            Node * const & operator[] ( size_t i ) const noexcept { return data()[i]; }
+
+            void reserve ( size_t n )
+            {
+                if ( n <= cap_ ) return;
+                grow( n );
+            }
+            void push_back ( Node * v )
+            {
+                if ( size_ == cap_ ) grow( static_cast<size_t>(cap_) * 2 );
+                data()[size_++] = v;
+            }
+            void pop_back ( ) noexcept { --size_; }
+
+        private:
+            void grow ( size_t new_cap )
+            {
+                Node ** nb = new Node*[new_cap];
+                if ( size_ > 0 ) std::memcpy( nb, data(), size_ * sizeof(Node*) );
+                if ( cap_ > kInlineCap ) delete[] storage_.heap;
+                storage_.heap = nb;
+                cap_ = static_cast<uint32_t>(new_cap);
+            }
+
+            uint32_t size_;
+            uint32_t cap_;
+            union Storage {
+                Node *  inline_buf[kInlineCap];
+                Node ** heap;
+            } storage_;
+    };
+
+    using edge_const_iter_t = Node * const *;
+
     // A class that defines graph nodes (i.e. vertices).
     //  Each node contains knows its neighbors, which are stored in an adjacency lists (implemented as sets)s.
 	class Node
@@ -485,7 +559,15 @@ namespace BNGcore
 
 		    // get methods
             const NodeType &  get_type  ( ) const {  return *type;   };
-            State &           get_state ( )       {  return *state;  };
+            State &           get_state ( )
+            {
+                if ( state_storage_ == StateStorage::SharedStatic )
+                {
+                    state = state->clone();
+                    state_storage_ = StateStorage::OwnedHeap;
+                }
+                return *state;
+            };
             const State &     get_state ( ) const {  return *state;  };
             int               get_index ( ) const {  return index;   };
             const std::string & get_compartment ( ) const { return compartment_; };
@@ -504,11 +586,11 @@ namespace BNGcore
             size_t  out_degree  ( ) const { return edges_out.size(); };
             // add and delete edges
             void  reserve_edges   ( size_t in_cap, size_t out_cap ) {
-                if ( in_cap > 0 ) edges_in.reserve( in_cap );
-                if ( out_cap > 0 ) edges_out.reserve( out_cap );
+                if ( in_cap > SmallNodeVector::kInlineCap ) edges_in.reserve( in_cap );
+                if ( out_cap > SmallNodeVector::kInlineCap ) edges_out.reserve( out_cap );
             };
-            void  add_edge_in     ( Node * node );
-            void  add_edge_out    ( Node * node );
+            void  add_edge_in     ( Node * node ) { edges_in.push_back( node ); };
+            void  add_edge_out    ( Node * node ) { edges_out.push_back( node ); };
             bool  delete_edge_in  ( Node * node );
             bool  delete_edge_out ( Node * node );
             
@@ -536,25 +618,31 @@ namespace BNGcore
                                               int & next_bond ) const;
 
             // get iterators to look at edges
-            node_const_iter_t  edges_in_begin  ( ) const { return edges_in.begin();  };
-            node_const_iter_t  edges_in_end    ( ) const { return edges_in.end();    };
-            node_const_iter_t  edges_out_begin ( ) const { return edges_out.begin(); };
-            node_const_iter_t  edges_out_end   ( ) const { return edges_out.end();   };    
+            edge_const_iter_t  edges_in_begin  ( ) const { return edges_in.begin();  };
+            edge_const_iter_t  edges_in_end    ( ) const { return edges_in.end();    };
+            edge_const_iter_t  edges_out_begin ( ) const { return edges_out.begin(); };
+            edge_const_iter_t  edges_out_end   ( ) const { return edges_out.end();   };    
             // find edges
-            node_const_iter_t  find_in_edge    ( Node * node ) const;  
-            node_const_iter_t  find_out_edge   ( Node * node ) const;  
+            edge_const_iter_t  find_in_edge    ( Node * node ) const;  
+            edge_const_iter_t  find_out_edge   ( Node * node ) const;  
 		protected:
 		private:
+            enum class StateStorage : uint8_t { OwnedHeap = 0, SharedStatic = 1, InlineLabel = 2 };
+            void destroy_state ( ) noexcept;
+            void assign_state_from ( const State & src );
+
 		    // members
-            const NodeType      * const type;
-            State               * state;
-            node_container_t    edges_in;
-            node_container_t    edges_out;
-		    mutable int         index;
-            std::string         compartment_;
-            std::string         labelTag_;  // component tag label (e.g., "1" from %1)
-            bool                explicitStateWildcard_ = false;  // explicit '~?' in pattern
-            bool                requireAnyBond_ = false;         // molecule-level '!+' wildcard
+            const NodeType       * const type;
+            State                * state = nullptr;
+            SmallNodeVector        edges_in;
+            SmallNodeVector        edges_out;
+            alignas(LabelState) unsigned char inline_label_buf_[sizeof(LabelState)];
+		    mutable int            index;
+            std::string            compartment_;
+            std::string            labelTag_;  // component tag label (e.g., "1" from %1)
+            StateStorage           state_storage_ = StateStorage::SharedStatic;
+            bool                   explicitStateWildcard_ = false;  // explicit '~?' in pattern
+            bool                   requireAnyBond_ = false;         // molecule-level '!+' wildcard
 	};
 
 

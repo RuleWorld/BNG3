@@ -135,7 +135,8 @@ PatternGraph::copy_from_source ( const PatternGraph & source )
     // don't set source graph, so we preserve const-ness of source
     copy_map->set_target_graph ( this );
 
-    node_const_iter_t  node_iter, edge_iter, edges_end; 
+    node_const_iter_t  node_iter;
+    edge_const_iter_t  edge_iter, edges_end; 
     Node               *orig_node, *copy_node, *orig_edge;
 
     // copy nodes and build map from original nodes to copied nodes    
@@ -837,14 +838,14 @@ PatternGraph::find_canonical_order ( bool preserve_prior_order ) const
         sg.v[v_index] = e_index;
 
         #if BNGCORE_NAUTY_DIGRAPH!=1
-        for ( node_const_iter_t edge_iter = curr_node->edges_in_begin();
+        for ( edge_const_iter_t edge_iter = curr_node->edges_in_begin();
               edge_iter != curr_node->edges_in_end(); ++edge_iter )
         {
             sg.e[e_index++] = (*edge_iter)->get_index();
         }
         #endif
 
-        for ( node_const_iter_t edge_iter = curr_node->edges_out_begin();
+        for ( edge_const_iter_t edge_iter = curr_node->edges_out_begin();
               edge_iter != curr_node->edges_out_end(); ++edge_iter )
         {
             sg.e[e_index++] = (*edge_iter)->get_index();
@@ -884,7 +885,8 @@ PatternGraph::reset_index ( ) const
 void
 PatternGraph::print ( ) const
 {
-    node_const_iter_t  node_const_iter, edge_iter;
+    node_const_iter_t  node_const_iter;
+    edge_const_iter_t  edge_iter;
 
     std::cout << "/// PatternGraph::print_graph : " << this << " ///" << std::endl;
     std::cout << "number of nodes: " << nodes.size() << std::endl;
@@ -931,7 +933,7 @@ PatternGraph::computeFingerprint ( ) const
         std::vector<std::string> compSigs;
 
         // Iterate over component children (out-edges of molecule)
-        for ( node_const_iter_t compIter = mol->edges_out_begin();
+        for ( edge_const_iter_t compIter = mol->edges_out_begin();
               compIter != mol->edges_out_end(); ++compIter )
         {
             Node* comp = *compIter;
@@ -944,7 +946,7 @@ PatternGraph::computeFingerprint ( ) const
                 sig += stLabel;
 
             // Describe bond connectivity
-            for ( node_const_iter_t bondIter = comp->edges_out_begin();
+            for ( edge_const_iter_t bondIter = comp->edges_out_begin();
                   bondIter != comp->edges_out_end(); ++bondIter )
             {
                 Node* bond = *bondIter;
@@ -963,13 +965,13 @@ PatternGraph::computeFingerprint ( ) const
                     else
                     {
                         // Find partner component (other in-edge of bond node)
-                        for ( node_const_iter_t partnerIter = bond->edges_in_begin();
+                        for ( edge_const_iter_t partnerIter = bond->edges_in_begin();
                               partnerIter != bond->edges_in_end(); ++partnerIter )
                         {
                             Node* partner = *partnerIter;
                             if ( partner == comp ) continue;
                             // Get partner's parent molecule (in-edge of partner component)
-                            for ( node_const_iter_t pmIter = partner->edges_in_begin();
+                            for ( edge_const_iter_t pmIter = partner->edges_in_begin();
                                   pmIter != partner->edges_in_end(); ++pmIter )
                             {
                                 sig += "!" + (*pmIter)->get_type().get_type_name()
@@ -1032,7 +1034,7 @@ PatternGraph::splice ( PatternGraph & g2, Map & overlap_map )
     // local variables
     Node               *node1, *node2;
     node_iter_t        node_iter;
-    node_const_iter_t  node_const_iter;
+    edge_const_iter_t  edge_const_iter;
     // a map from nodes in g2 to their copy in g1. 
     Map                  node_map;
     // a vector of nodes added to g1 from g2.
@@ -1077,11 +1079,11 @@ PatternGraph::splice ( PatternGraph & g2, Map & overlap_map )
         // get overlap node in graph1
         node1 = node_map.mapf( node2 );  
         // add inbound edges
-        for ( node_const_iter = node2->edges_in_begin();  node_const_iter != node2->edges_in_end();  ++node_const_iter )
-            g1.add_edge ( node_map.mapf( *node_const_iter ), node1 );
+        for ( edge_const_iter = node2->edges_in_begin();  edge_const_iter != node2->edges_in_end();  ++edge_const_iter )
+            g1.add_edge ( node_map.mapf( *edge_const_iter ), node1 );
         // add outbound edges
-        for ( node_const_iter = node2->edges_out_begin();  node_const_iter != node2->edges_out_end();  ++node_const_iter )
-            g1.add_edge ( node1, node_map.mapf( *node_const_iter ) );
+        for ( edge_const_iter = node2->edges_out_begin();  edge_const_iter != node2->edges_out_end();  ++edge_const_iter )
+            g1.add_edge ( node1, node_map.mapf( *edge_const_iter ) );
         // NOTE: some edges may be added twice, but this won't cause any problems (edges will simply be
         //  ignored when added the second time).
     }
@@ -1144,8 +1146,8 @@ PatternGraph::validate_instance_types ( ) const
     const Node *       child_node;
     const Node *       bond_neighbor;
     node_const_iter_t  node_iter;
-    node_const_iter_t  child_iter;
-    node_const_iter_t  neighbor_iter;
+    edge_const_iter_t  child_iter;
+    edge_const_iter_t  neighbor_iter;
 
     // loop over nodes
     for ( node_iter = nodes.begin();  node_iter != nodes.end();  ++node_iter )

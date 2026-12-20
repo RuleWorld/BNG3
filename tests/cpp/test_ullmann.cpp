@@ -582,3 +582,50 @@ TEST_CASE("PatternGraph MatchIndex invalidates on mutation and survives move", "
     maps.clear();
     REQUIRE(matcher.find_maps(maps) == 0);
 }
+
+TEST_CASE("Node SmallNodeVector spill and inline/shared State copy-on-write", "[ullmann][core]") {
+    BNGcore::LabelStateType stType("S", "0");
+    stType.add_state("P");
+    BNGcore::EntityType molA("A", BNGcore::ENTITY_NODE_TYPE, BNGcore::NULL_STATE_TYPE);
+    BNGcore::EntityType compX("x", molA, stType);
+
+    // Inline LabelState construction, copy, state update, and destruction.
+    BNGcore::Node c1(compX);
+    REQUIRE(c1.get_state().get_BNG2_string() == "~0");
+    REQUIRE(c1.set_state(BNGcore::LabelState(stType, "P")));
+    REQUIRE(c1.get_state().get_BNG2_string() == "~P");
+    BNGcore::Node c2(c1);
+    REQUIRE(c2.get_state().get_BNG2_string() == "~P");
+    REQUIRE(c2.set_state(BNGcore::LabelState(stType, "0")));
+    REQUIRE(c1.get_state().get_BNG2_string() == "~P");
+    REQUIRE(c2.get_state().get_BNG2_string() == "~0");
+
+    // Shared static BondState copy-on-write through mutable get_state().
+    BNGcore::Node b1(BNGcore::BOND_NODE_TYPE);
+    REQUIRE(b1.get_state() == BNGcore::UNBOUND_STATE);
+    REQUIRE(b1.set_state(BNGcore::BOUND_STATE));
+    REQUIRE(b1.get_state() == BNGcore::BOUND_STATE);
+    BNGcore::Node b2(b1);
+    REQUIRE(b2.get_state().set_state("-"));
+    REQUIRE(b2.get_state() == BNGcore::UNBOUND_STATE);
+    REQUIRE(b1.get_state() == BNGcore::BOUND_STATE);
+    REQUIRE(BNGcore::BOUND_STATE.get_BNG2_string() == "!+");
+
+    // SmallNodeVector heap spill (>2 in-edges, >8 out-edges) and swap-remove delete.
+    BNGcore::Node hub(molA);
+    std::vector<std::unique_ptr<BNGcore::Node>> children;
+    for (int i = 0; i < 12; ++i) {
+        children.push_back(std::make_unique<BNGcore::Node>(compX));
+        hub.add_edge_out(children.back().get());
+        hub.add_edge_in(children.back().get());
+    }
+    REQUIRE(hub.out_degree() == 12);
+    REQUIRE(hub.in_degree() == 12);
+    REQUIRE(hub.find_out_edge(children[9].get()) != hub.edges_out_end());
+    REQUIRE(hub.delete_edge_out(children[9].get()));
+    REQUIRE(hub.delete_edge_in(children[3].get()));
+    REQUIRE(hub.out_degree() == 11);
+    REQUIRE(hub.in_degree() == 11);
+    REQUIRE(hub.find_out_edge(children[9].get()) == hub.edges_out_end());
+    REQUIRE(hub.find_in_edge(children[3].get()) == hub.edges_in_end());
+}
