@@ -10431,8 +10431,10 @@ EventLoweringResult lower_events_impl(
         std::vector<SBMLEvent> native_events;
         native_events.reserve(event_result.untranslated.size());
         for (const auto& [ev, _] : event_result.untranslated) native_events.push_back(ev);
+        const bool has_scheduled_actions =
+            event_result.actions_block.has_value() && !event_result.actions_block->empty();
         EventTranslationContext native_ctx = ctx;
-        if (event_result.actions_block.has_value() && !event_result.actions_block->empty()) {
+        if (has_scheduled_actions) {
             native_ctx.scheduled_events_present = true;
             native_ctx.scheduled_execution_times = event_result.scheduled_times;
         }
@@ -10440,7 +10442,57 @@ EventLoweringResult lower_events_impl(
         if (native_lowering.block.has_value()) native_event_block = *native_lowering.block;
         if (native_lowering.reason.has_value()) native_event_refusal = *native_lowering.reason;
         if (!native_event_block.empty()) {
-            native_event_count = static_cast<int>(native_events.size());
+            // Unify scheduled and native events into one native bng3_events block
+            // whenever splitting across imperative actions and bng3_events would
+            // break SBML semantics:
+            //   1. A scheduled event fires at t=0 (imperative actions before
+            //      simulate() would mutate initial state before native t=0
+            //      cascades evaluate).
+            //   2. A scheduled event specifies an explicit <priority> (imperative
+            //      actions always precede native events at shared timestamps,
+            //      inverting SBML priority order).
+            bool unified_native = false;
+            if (has_scheduled_actions && !event_translation_events.empty()) {
+                bool has_t0_scheduled = false;
+                for (double st : event_result.scheduled_times) {
+                    if (std::abs(st) <= 1e-15) {
+                        has_t0_scheduled = true;
+                        break;
+                    }
+                }
+                bool has_scheduled_priority = false;
+                for (const auto& ev : event_translation_events) {
+                    if (ev.priority.has_value() && !ev.priority->empty()) {
+                        bool is_native = false;
+                        for (const auto& nev : native_events) {
+                            if (same_sbml_event_content(nev, ev)) {
+                                is_native = true;
+                                break;
+                            }
+                        }
+                        if (!is_native) {
+                            has_scheduled_priority = true;
+                            break;
+                        }
+                    }
+                }
+                if (has_t0_scheduled || has_scheduled_priority) {
+                    auto all_native = lower_native_events(event_translation_events, ctx);
+                    if (all_native.block.has_value() && !all_native.block->empty()) {
+                        native_event_block = *all_native.block;
+                        native_event_refusal.clear();
+                        native_event_count = static_cast<int>(event_translation_events.size());
+                        event_result.actions_block.reset();
+                        event_result.scheduled_times.clear();
+                        event_result.converted = 0;
+                        event_result.untranslated.clear();
+                        unified_native = true;
+                    }
+                }
+            }
+            if (!unified_native) {
+                native_event_count = static_cast<int>(native_events.size());
+            }
         } else {
             auto all_native = lower_native_events(native_event_candidates, ctx);
             if (all_native.block.has_value() && !all_native.block->empty()) {
@@ -10448,6 +10500,7 @@ EventLoweringResult lower_events_impl(
                 native_event_refusal.clear();
                 native_event_count = static_cast<int>(native_event_candidates.size());
                 event_result.actions_block.reset();
+                event_result.scheduled_times.clear();
                 event_result.converted = 0;
                 event_result.untranslated.clear();
             }
