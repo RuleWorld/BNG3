@@ -470,14 +470,28 @@ Node::append_BNG2_string ( std::string & out,
 
     // Precompute bond count and min assigned bond number once per entity child
     // before sorting, avoiding repeated scans inside the comparator.
-    std::vector<ChildSortEntry> children;
-    children.reserve( edges_out.size() );
+    // Use a stack buffer for the common case (<= 16 children) to avoid heap allocations.
+    constexpr size_t kChildStackMax = 16;
+    ChildSortEntry childStack[kChildStackMax];
+    std::vector<ChildSortEntry> childHeap;
+    const size_t nChildren = edges_out.size();
+    ChildSortEntry* childrenData = childStack;
+    if ( nChildren > kChildStackMax )
+    {
+        childHeap.resize( nChildren );
+        childrenData = childHeap.data();
+    }
+
+    size_t childIdx = 0;
+    bool has_link_child = false;
+    bool has_entity_child = false;
     for ( Node* child : edges_out )
     {
         int bonds = 0;
         int min_bond = INT_MAX;
         if ( child->get_type().is_entity_subtype() )
         {
+            has_entity_child = true;
             for ( const Node* link : child->edges_out )
             {
                 if ( link->get_type().is_link_subtype() &&
@@ -490,10 +504,14 @@ Node::append_BNG2_string ( std::string & out,
                 }
             }
         }
-        children.push_back({ child, bonds, min_bond });
+        else if ( child->get_type().is_link_subtype() )
+        {
+            has_link_child = true;
+        }
+        childrenData[childIdx++] = { child, bonds, min_bond };
     }
 
-    std::sort( children.begin(), children.end(),
+    std::sort( childrenData, childrenData + nChildren,
         []( const ChildSortEntry& a, const ChildSortEntry& b ) -> bool {
             const int typeCmp = compareNodeTypesStrict( a.node->get_type(), b.node->get_type() );
             if ( typeCmp != 0 ) return typeCmp < 0;
@@ -513,26 +531,18 @@ Node::append_BNG2_string ( std::string & out,
     // children precede `(...)` AND bond numbering follows `children` order!
     // Check if any link child exists; if none (the common molecule case), stream
     // entity children directly into `out` without allocating `t`.
-    bool has_link_child = false;
-    bool has_entity_child = false;
-    for ( const auto& entry : children )
-    {
-        if ( entry.node->get_type().is_entity_subtype() ) has_entity_child = true;
-        else if ( entry.node->get_type().is_link_subtype() ) has_link_child = true;
-    }
-
     if ( !has_link_child )
     {
         if ( has_entity_child )
         {
             out.push_back('(');
             bool first = true;
-            for ( const auto& entry : children )
+            for ( size_t i = 0; i < nChildren; ++i )
             {
-                if ( entry.node->get_type().is_entity_subtype() )
+                if ( childrenData[i].node->get_type().is_entity_subtype() )
                 {
                     if ( !first ) out.push_back(',');
-                    entry.node->append_BNG2_string( out, link_index, next_bond );
+                    childrenData[i].node->append_BNG2_string( out, link_index, next_bond );
                     first = false;
                 }
             }
@@ -547,8 +557,9 @@ Node::append_BNG2_string ( std::string & out,
 
     std::string t;
     bool found_entity_child = false;
-    for ( const auto& entry : children )
+    for ( size_t i = 0; i < nChildren; ++i )
     {
+        const auto& entry = childrenData[i];
         Node* child_node = entry.node;
         if ( child_node->get_type().is_entity_subtype() )
         {
