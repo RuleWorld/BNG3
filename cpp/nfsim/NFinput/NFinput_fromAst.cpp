@@ -70,6 +70,7 @@
 #include "parser/antlr_compat.hpp"
 
 #include "PatternGraphBuilder.hpp"
+#include "ParseBngl.hpp"
 #include "BNGLexer.h"
 #include "BNGParser.h"
 #include "../NFreactions/transformations/moleculeCreator.hh"
@@ -2236,7 +2237,9 @@ bool parseObservablePattern(const std::string& text,
                             const bng::ast::Model& model,
                             ParsedObservablePattern& result,
                             std::string& diagnostic) {
-    antlr4::ANTLRInputStream input(text);
+    const std::string normalizedText =
+        bng::parser::normalizeSpeciesPatternForParser(text);
+    antlr4::ANTLRInputStream input(normalizedText);
     BNGLexer lexer(&input);
     antlr4::CommonTokenStream tokens(&lexer);
     BNGParser parser(&tokens);
@@ -2261,7 +2264,8 @@ bool parseObservablePattern(const std::string& text,
             diagnostic = "invalid stoichiometric observable pattern '" + text + "'";
             return false;
         }
-        const std::string moleculeName = pattern->STRING()->getText();
+        const std::string moleculeName =
+            bng::parser::unmangleKeywordIdentifier(pattern->STRING()->getText());
         const bool knownMolecule = std::any_of(
             model.getMoleculeTypes().begin(), model.getMoleculeTypes().end(),
             [&](const auto& moleculeType) {
@@ -2273,7 +2277,9 @@ bool parseObservablePattern(const std::string& text,
             return false;
         }
 
-        antlr4::ANTLRInputStream syntheticInput(moleculeName + "()");
+        const std::string syntheticText =
+            bng::parser::normalizeSpeciesPatternForParser(moleculeName + "()");
+        antlr4::ANTLRInputStream syntheticInput(syntheticText);
         BNGLexer syntheticLexer(&syntheticInput);
         antlr4::CommonTokenStream syntheticTokens(&syntheticLexer);
         BNGParser syntheticParser(&syntheticTokens);
@@ -2427,7 +2433,9 @@ bool parseSpeciesFilterPattern(const std::string& text,
                                const bng::ast::Model& model,
                                bng::ast::SpeciesGraph& result,
                                std::string& diagnostic) {
-    antlr4::ANTLRInputStream input(text);
+    const std::string normalizedText =
+        bng::parser::normalizeSpeciesPatternForParser(text);
+    antlr4::ANTLRInputStream input(normalizedText);
     BNGLexer lexer(&input);
     antlr4::CommonTokenStream tokens(&lexer);
     BNGParser parser(&tokens);

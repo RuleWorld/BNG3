@@ -236,3 +236,187 @@ def test_sbml_simultaneous_fixed_time_events_eval_at_exec_time(
     row30 = dict(zip(header, rows[idx30]))
     assert math.isclose(row15["S1"], expected_t1, abs_tol=1e-6)
     assert math.isclose(row30["S1"], expected_t2, abs_tol=1e-6)
+
+
+def _run_bngl(
+    tmp_path: Path, bngl: str, name: str = "model"
+) -> tuple[list[str], list[list[float]]]:
+    bngl_path = tmp_path / f"{name}.bngl"
+    bngl_path.write_text(bngl, encoding="utf-8")
+    proc = subprocess.run(
+        [str(_bng_cpp_binary()), str(bngl_path), "--outdir", str(tmp_path)],
+        capture_output=True,
+        text=True,
+        timeout=30,
+    )
+    assert proc.returncode == 0, f"bng_cpp failed:\n{proc.stderr}\n{proc.stdout}"
+    return _parse_gdat(tmp_path / f"{name}.gdat")
+
+
+@pytest.mark.parametrize(
+    "mol_name",
+    ["min", "max", "if", "sin", "time", "ode", "type", "complex", "end", "tfun"],
+)
+def test_parser_accepts_bng2_keyword_molecule_names(tmp_path: Path, mol_name: str):
+    """RT-2026-12-20-03: BNG2-valid molecule names colliding with lexer keywords must parse and simulate."""
+    bngl = f"""begin model
+begin parameters
+  k 0.5
+end parameters
+begin molecule types
+  {mol_name}(a)
+end molecule types
+begin seed species
+  {mol_name}(a) 10
+end seed species
+begin observables
+  Molecules O1 {mol_name}(a)
+end observables
+begin reaction rules
+  {mol_name}(a) -> 0 k
+end reaction rules
+end model
+generate_network({{overwrite=>1}})
+simulate({{method=>"ode",t_end=>2,n_steps=>10,rtol=>1e-10,atol=>1e-12}})
+"""
+    header, rows = _run_bngl(tmp_path, bngl, name=f"mol_{mol_name}")
+    row = dict(zip(header, rows[-1]))
+    assert math.isclose(row["O1"], 10.0 * math.exp(-1.0), rel_tol=1e-5)
+
+
+@pytest.mark.parametrize(
+    "comp_name",
+    ["min", "max", "time", "type", "model", "species", "rules", "end", "ode", "delay"],
+)
+def test_parser_accepts_bng2_keyword_compartment_names(tmp_path: Path, comp_name: str):
+    """RT-2026-12-20-03: BNG2-valid compartment names colliding with lexer keywords must parse and simulate."""
+    bngl = f"""begin model
+begin parameters
+  k 0.5
+end parameters
+begin compartments
+  {comp_name} 3 2
+end compartments
+begin molecule types
+  A(b)
+  B(a)
+end molecule types
+begin seed species
+  @{comp_name}:A(b) 10
+  @{comp_name}:B(a) 10
+end seed species
+begin observables
+  Molecules Afree @{comp_name}:A(b)
+end observables
+begin reaction rules
+  @{comp_name}:A(b) + @{comp_name}:B(a) -> @{comp_name}:A(b!1).B(a!1) k
+end reaction rules
+end model
+generate_network({{overwrite=>1}})
+simulate({{method=>"ode",t_end=>2,n_steps=>10,rtol=>1e-10,atol=>1e-12}})
+"""
+    header, rows = _run_bngl(tmp_path, bngl, name=f"comp_{comp_name}")
+    row = dict(zip(header, rows[-1]))
+    # dA/dt = -(k/V) A^2 = -0.25 A^2 => A(t) = 1 / (1/10 + 0.25*t) = 1 / 0.6 at t=2
+    assert math.isclose(row["Afree"], 1.0 / 0.6, rel_tol=1e-5)
+
+
+@pytest.mark.parametrize(
+    "obs_name",
+    ["min", "max", "time", "type", "model", "species", "rules", "end", "ode", "delay"],
+)
+def test_parser_accepts_bng2_keyword_observable_names(tmp_path: Path, obs_name: str):
+    """RT-2026-12-20-03: BNG2-valid observable names colliding with lexer keywords must parse and simulate."""
+    bngl = f"""begin model
+begin parameters
+  k 0.5
+end parameters
+begin molecule types
+  A()
+end molecule types
+begin seed species
+  A() 10
+end seed species
+begin observables
+  Molecules {obs_name} A()
+end observables
+begin reaction rules
+  A() -> 0 k
+end reaction rules
+end model
+generate_network({{overwrite=>1}})
+simulate({{method=>"ode",t_end=>2,n_steps=>10,rtol=>1e-10,atol=>1e-12}})
+"""
+    header, rows = _run_bngl(tmp_path, bngl, name=f"obs_{obs_name}")
+    row = dict(zip(header, rows[-1]))
+    assert math.isclose(row[obs_name], 10.0 * math.exp(-1.0), rel_tol=1e-5)
+
+
+def test_parser_keyword_observable_in_function_and_rule(tmp_path: Path):
+    """RT-2026-12-20-03: Keyword-named observable referenced in a function and rate expression."""
+    bngl = """begin model
+begin parameters
+  k0 0.25
+end parameters
+begin molecule types
+  min(a)
+  B()
+end molecule types
+begin seed species
+  min(a) 4
+  B() 0
+end seed species
+begin observables
+  Molecules ode min(a)
+  Molecules Btot B()
+end observables
+begin functions
+  rate() = k0 * ode
+end functions
+begin reaction rules
+  0 -> B() rate()
+end reaction rules
+end model
+generate_network({overwrite=>1})
+simulate({method=>"ode",t_end=>2,n_steps=>10,rtol=>1e-10,atol=>1e-12})
+"""
+    header, rows = _run_bngl(tmp_path, bngl, name="kw_obs_in_func")
+    row = dict(zip(header, rows[-1]))
+    # rate() = 0.25 * 4 = 1.0 => B(2) = 2.0
+    assert math.isclose(row["ode"], 4.0, rel_tol=1e-6)
+    assert math.isclose(row["Btot"], 2.0, rel_tol=1e-6)
+
+
+def test_parser_keyword_parent_compartment_and_set_concentration(tmp_path: Path):
+    """RT-2026-12-20-03: Keyword-named parent compartment, suffix syntax, and setConcentration."""
+    bngl = """begin model
+begin parameters
+  k 0.5
+end parameters
+begin compartments
+  min 3 2
+  pm 2 1 min
+  max 3 4 pm
+end compartments
+begin molecule types
+  type(a)
+end molecule types
+begin seed species
+  type(a)@min 10
+end seed species
+begin observables
+  Molecules T_min @min:type(a)
+  Molecules T_max @max:type(a)
+end observables
+begin reaction rules
+  type(a)@min -> type(a)@max k
+end reaction rules
+end model
+generate_network({overwrite=>1})
+setConcentration("@min:type(a)", 20)
+simulate({method=>"ode",t_end=>2,n_steps=>10,rtol=>1e-10,atol=>1e-12})
+"""
+    header, rows = _run_bngl(tmp_path, bngl, name="kw_parent_comp")
+    row = dict(zip(header, rows[-1]))
+    assert math.isclose(row["T_min"], 20.0 * math.exp(-1.0), rel_tol=1e-5)
+    assert math.isclose(row["T_max"], 20.0 * (1.0 - math.exp(-1.0)), rel_tol=1e-5)

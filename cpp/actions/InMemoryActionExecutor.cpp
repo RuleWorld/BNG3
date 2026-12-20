@@ -197,7 +197,9 @@ std::optional<ParsedTargetSpecies> tryParseTargetSpeciesGraph(
             cleanPattern.erase(cleanPattern.begin());
         }
 
-        antlr4::ANTLRInputStream input(cleanPattern);
+        const std::string normalizedPattern =
+            bng::parser::normalizeSpeciesPatternForParser(cleanPattern);
+        antlr4::ANTLRInputStream input(normalizedPattern);
         BNGLexer lexer(&input);
         lexer.removeErrorListeners();
         antlr4::CommonTokenStream tokens(&lexer);
@@ -828,7 +830,9 @@ std::optional<std::size_t> InMemoryActionExecutor::findSpeciesIndex(
                 cleanPattern.erase(cleanPattern.begin());
             }
 
-            antlr4::ANTLRInputStream input(cleanPattern);
+            const std::string normalizedPattern =
+                bng::parser::normalizeSpeciesPatternForParser(cleanPattern);
+            antlr4::ANTLRInputStream input(normalizedPattern);
             BNGLexer lexer(&input);
             lexer.removeErrorListeners();
             antlr4::CommonTokenStream tokens(&lexer);

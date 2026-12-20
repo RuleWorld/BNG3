@@ -47,6 +47,7 @@
 #include "io/NetWriter.hpp"
 #include "parser/BNGAstVisitor.hpp"
 #include "parser/PatternGraphBuilder.hpp"
+#include "parser/ParseBngl.hpp"
 #include "parser/antlr_compat.hpp"
 
 // SUNDIALS/CVODE includes (v7.x API)
@@ -4291,7 +4292,9 @@ void OdeIntegrator::compileGroups() {
 
                 auto cacheIt = parsedObservableCache.find(cleanPattern);
                 if (cacheIt == parsedObservableCache.end()) {
-                    antlr4::ANTLRInputStream input(cleanPattern);
+                    const std::string normalizedPattern =
+                        bng::parser::normalizeSpeciesPatternForParser(cleanPattern);
+                    antlr4::ANTLRInputStream input(normalizedPattern);
                     BNGLexer lexer(&input);
                     antlr4::CommonTokenStream tokens(&lexer);
                     BNGParser parser(&tokens);

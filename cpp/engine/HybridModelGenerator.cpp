@@ -176,7 +176,8 @@ bool HybridModelGenerator::isIsomorphic(const std::string& pattern1,
     try {
         auto& mutableModel = const_cast<ast::Model&>(model_);
 
-        antlr4::ANTLRInputStream input1(pattern1);
+        const std::string norm1 = bng::parser::normalizeSpeciesPatternForParser(pattern1);
+        antlr4::ANTLRInputStream input1(norm1);
         BNGLexer lexer1(&input1);
         antlr4::CommonTokenStream tokens1(&lexer1);
         BNGParser parser1(&tokens1);
@@ -184,7 +185,8 @@ bool HybridModelGenerator::isIsomorphic(const std::string& pattern1,
         if (parser1.getNumberOfSyntaxErrors() != 0) return false;
         auto graph1 = bng::parser::buildPatternGraph(species1, mutableModel, false);
 
-        antlr4::ANTLRInputStream input2(pattern2);
+        const std::string norm2 = bng::parser::normalizeSpeciesPatternForParser(pattern2);
+        antlr4::ANTLRInputStream input2(norm2);
         BNGLexer lexer2(&input2);
         antlr4::CommonTokenStream tokens2(&lexer2);
         BNGParser parser2(&tokens2);
@@ -237,7 +239,8 @@ std::size_t HybridModelGenerator::countMatches(const std::string& obsPattern,
     try {
         auto& mutableModel = const_cast<ast::Model&>(model_);
 
-        antlr4::ANTLRInputStream input1(obsPattern);
+        const std::string normObs = bng::parser::normalizeSpeciesPatternForParser(obsPattern);
+        antlr4::ANTLRInputStream input1(normObs);
         BNGLexer lexer1(&input1);
         antlr4::CommonTokenStream tokens1(&lexer1);
         BNGParser parser1(&tokens1);
@@ -245,7 +248,8 @@ std::size_t HybridModelGenerator::countMatches(const std::string& obsPattern,
         if (parser1.getNumberOfSyntaxErrors() != 0) return 0;
         const auto pattern = bng::parser::buildPatternGraph(species1, mutableModel, false);
 
-        antlr4::ANTLRInputStream input2(speciesPattern);
+        const std::string normSp = bng::parser::normalizeSpeciesPatternForParser(speciesPattern);
+        antlr4::ANTLRInputStream input2(normSp);
         BNGLexer lexer2(&input2);
         antlr4::CommonTokenStream tokens2(&lexer2);
         BNGParser parser2(&tokens2);
@@ -510,7 +514,8 @@ HybridModelGenerator::generate(const std::filesystem::path& sourcePath, const Op
         std::string compartment;      // Species-level compartment of the pattern
     };
     auto speciesCompartmentOf = [&](const std::string& text) {
-        antlr4::ANTLRInputStream input(text);
+        const std::string normText = bng::parser::normalizeSpeciesPatternForParser(text);
+        antlr4::ANTLRInputStream input(normText);
         BNGLexer lexer(&input);
         antlr4::CommonTokenStream tokens(&lexer);
         BNGParser parser(&tokens);
@@ -631,7 +636,8 @@ HybridModelGenerator::generate(const std::filesystem::path& sourcePath, const Op
     };
     const auto countPredicate = [](const std::string& text)
         -> std::optional<ObservableCountPredicate> {
-        antlr4::ANTLRInputStream input(text);
+        const std::string normText = bng::parser::normalizeSpeciesPatternForParser(text);
+        antlr4::ANTLRInputStream input(normText);
         BNGLexer lexer(&input);
         antlr4::CommonTokenStream tokens(&lexer);
         BNGParser parser(&tokens);
@@ -650,9 +656,9 @@ HybridModelGenerator::generate(const std::filesystem::path& sourcePath, const Op
 
         std::string pattern;
         if (predicate->species_def() != nullptr) {
-            pattern = predicate->species_def()->getText();
+            pattern = bng::parser::stripKeywordIdentifierPrefix(predicate->species_def()->getText());
         } else if (predicate->STRING() != nullptr) {
-            pattern = predicate->STRING()->getText();
+            pattern = bng::parser::unmangleKeywordIdentifier(predicate->STRING()->getText());
             if (predicate->LPAREN() != nullptr) pattern += "()";
         } else {
             return std::nullopt;
@@ -681,7 +687,8 @@ HybridModelGenerator::generate(const std::filesystem::path& sourcePath, const Op
 
     const auto patternAutomorphismCount = [&](const std::string& text) -> std::size_t {
         try {
-            antlr4::ANTLRInputStream input(text);
+            const std::string normText = bng::parser::normalizeSpeciesPatternForParser(text);
+            antlr4::ANTLRInputStream input(normText);
             BNGLexer lexer(&input);
             antlr4::CommonTokenStream tokens(&lexer);
             BNGParser parser(&tokens);
@@ -861,7 +868,9 @@ HybridModelGenerator::generate(const std::filesystem::path& sourcePath, const Op
     std::vector<ast::SpeciesGraph> popSpeciesPatterns;
     std::vector<ast::SpeciesGraph> populationGraphs;
     for (const auto& pop : populations) {
-        antlr4::ANTLRInputStream particleInput(pop.speciesPattern);
+        const std::string normParticle =
+            bng::parser::normalizeSpeciesPatternForParser(pop.speciesPattern);
+        antlr4::ANTLRInputStream particleInput(normParticle);
         BNGLexer particleLexer(&particleInput);
         antlr4::CommonTokenStream particleTokens(&particleLexer);
         BNGParser particleParser(&particleTokens);
@@ -884,7 +893,9 @@ HybridModelGenerator::generate(const std::filesystem::path& sourcePath, const Op
         }
         popSpeciesPatterns.emplace_back(std::move(particleGraph), std::move(particleComp));
 
-        antlr4::ANTLRInputStream populationInput(pop.populationName + "()");
+        const std::string normPopulation =
+            bng::parser::normalizeSpeciesPatternForParser(pop.populationName + "()");
+        antlr4::ANTLRInputStream populationInput(normPopulation);
         BNGLexer populationLexer(&populationInput);
         antlr4::CommonTokenStream populationTokens(&populationLexer);
         BNGParser populationParser(&populationTokens);

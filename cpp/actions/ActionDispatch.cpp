@@ -196,7 +196,9 @@ ast::SpeciesGraph parseNetSpeciesGraph(const std::string& pattern,
             cleanPattern.replace(separator, 2, ":");
         }
     }
-    antlr4::ANTLRInputStream input(cleanPattern);
+    const std::string normalizedPattern =
+        bng::parser::normalizeSpeciesPatternForParser(cleanPattern);
+    antlr4::ANTLRInputStream input(normalizedPattern);
     BNGLexer lexer(&input);
     antlr4::CommonTokenStream tokens(&lexer);
     BNGParser parser(&tokens);
@@ -682,7 +684,9 @@ engine::GeneratedNetwork networkFromNetData(
             cleanPattern.erase(cleanPattern.begin());
         }
         try {
-            antlr4::ANTLRInputStream input(cleanPattern);
+            const std::string normalizedPattern =
+                bng::parser::normalizeSpeciesPatternForParser(cleanPattern);
+            antlr4::ANTLRInputStream input(normalizedPattern);
             BNGLexer lexer(&input);
             antlr4::CommonTokenStream tokens(&lexer);
             BNGParser parser(&tokens);
@@ -2146,7 +2150,9 @@ std::optional<std::size_t> findSpeciesIndex(
                 cleanPattern.erase(cleanPattern.begin());
             }
 
-            antlr4::ANTLRInputStream input(cleanPattern);
+            const std::string normalizedPattern =
+                bng::parser::normalizeSpeciesPatternForParser(cleanPattern);
+            antlr4::ANTLRInputStream input(normalizedPattern);
             BNGLexer lexer(&input);
             lexer.removeErrorListeners();
             antlr4::CommonTokenStream tokens(&lexer);
@@ -2366,7 +2372,9 @@ std::optional<ParsedTargetSpecies> tryParseTargetSpeciesGraph(
             cleanPattern.erase(cleanPattern.begin());
         }
 
-        antlr4::ANTLRInputStream input(cleanPattern);
+        const std::string normalizedPattern =
+            bng::parser::normalizeSpeciesPatternForParser(cleanPattern);
+        antlr4::ANTLRInputStream input(normalizedPattern);
         BNGLexer lexer(&input);
         lexer.removeErrorListeners();
         antlr4::CommonTokenStream tokens(&lexer);
