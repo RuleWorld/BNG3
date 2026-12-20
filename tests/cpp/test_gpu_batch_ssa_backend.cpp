@@ -9,12 +9,17 @@
 #include <catch2/matchers/catch_matchers_string.hpp>
 
 #include <algorithm>
+#include <cmath>
 #include <stdexcept>
 #include <string>
 #include <vector>
 
+#include "compile/CompiledModel.hpp"
 #include "engine/BatchSsa.hpp"
 #include "engine/gpu/GpuSsaBackend.hpp"
+#include "engine/gpu/NfnextGpuBackend.hpp"
+#include "nfnext/from_bng.hpp"
+#include "parser/ParseBngl.hpp"
 
 using namespace bng::engine;
 
@@ -127,4 +132,137 @@ TEST_CASE("accelerators are only attempted above the launch-overhead threshold",
     CHECK_FALSE(gpuBatchSsaWorthwhile(kGpuBatchMinReactions, kGpuBatchMinTrajectories - 1));
     CHECK_FALSE(gpuBatchSsaWorthwhile(kGpuBatchMinReactions - 1, kGpuBatchMinTrajectories));
     CHECK(gpuBatchSsaWorthwhile(kGpuBatchMinReactions, kGpuBatchMinTrajectories));
+}
+
+TEST_CASE("NFnext Metal unary min-heap, pipeline cache, and direct-obs graph fast paths match CPU",
+          "[gpu][nfnext]") {
+    bool metalAvailable = false;
+    for (const auto& entry : gpuBackendInventory()) {
+        if (entry.name == "metal" && entry.available) {
+            metalAvailable = true;
+            break;
+        }
+    }
+    if (!metalAvailable) {
+        SUCCEED("Metal backend not available on this host");
+        return;
+    }
+
+    // 1. Unary-state min-heap deterministic replay across repeated calls (cached pipeline) + CPU parity.
+    {
+        const auto ast = bng::parser::parseModel(R"BNGL(
+begin parameters
+  k01 1.2
+  k10 0.8
+  k12 1.5
+  k20 0.9
+end parameters
+begin molecule types
+  R(s~0~1~2)
+end molecule types
+begin seed species
+  R(s~0) 150
+end seed species
+begin observables
+  Molecules R0 R(s~0)
+  Molecules R1 R(s~1)
+  Molecules R2 R(s~2)
+end observables
+begin reaction rules
+  R(s~0) -> R(s~1) k01
+  R(s~1) -> R(s~0) k10
+  R(s~1) -> R(s~2) k12
+  R(s~2) -> R(s~0) k20
+end reaction rules
+)BNGL");
+        REQUIRE(ast);
+        const bng::compile::CompiledModel model(*ast);
+        REQUIRE(model.valid());
+
+        NfnextGpuRequest req;
+        req.sampleTimes = {0.0, 2.0};
+        req.batchSize = 128;
+        req.seed = 4242;
+        req.backend = "metal";
+        req.mode = "unary";
+
+        const auto r1 = simulateNfnextGpu(model, req);
+        const auto r2 = simulateNfnextGpu(model, req);
+        REQUIRE(r1.eventCounts == r2.eventCounts);
+        REQUIRE(r1.observables == r2.observables);
+
+        double cpuMeanR2 = 0.0;
+        constexpr int kCpuRuns = 40;
+        for (int i = 0; i < kCpuRuns; ++i) {
+            nfnext::BngExecutionRequest creq;
+            creq.sample_times = {0.0, 2.0};
+            creq.seed = static_cast<std::uint64_t>(4300 + i);
+            const auto cres = nfnext::executeFromBioNetGen(model, creq);
+            cpuMeanR2 += cres.rows.back().at(3);
+        }
+        cpuMeanR2 /= static_cast<double>(kCpuRuns);
+
+        double gpuMeanR2 = 0.0;
+        const std::size_t nObs = r1.observableNames.size();
+        for (std::size_t t = 0; t < r1.batchSize; ++t) {
+            gpuMeanR2 += r1.observables[(t * 2u + 1u) * nObs + 2u];
+        }
+        gpuMeanR2 /= static_cast<double>(r1.batchSize);
+        CHECK(std::abs(gpuMeanR2 - cpuMeanR2) <= 5.0);
+    }
+
+    // 2. Graph kernel: O(1) Create + direct match-list dynamic observable (logistic growth).
+    {
+        const auto ast = bng::parser::parseModel(R"BNGL(
+begin parameters
+  K 400
+  r 0.6
+end parameters
+begin molecule types
+  E()
+end molecule types
+begin seed species
+  E() 80
+end seed species
+begin observables
+  Molecules Etot E()
+end observables
+begin reaction rules
+  E() -> E() + E() r*(K-Etot())/K
+end reaction rules
+)BNGL");
+        REQUIRE(ast);
+        const bng::compile::CompiledModel model(*ast);
+        REQUIRE(model.valid());
+
+        NfnextGpuRequest req;
+        req.sampleTimes = {0.0, 3.0};
+        req.batchSize = 128;
+        req.seed = 5151;
+        req.backend = "metal";
+        req.mode = "graph";
+
+        const auto g1 = simulateNfnextGpu(model, req);
+        const auto g2 = simulateNfnextGpu(model, req);
+        REQUIRE(g1.eventCounts == g2.eventCounts);
+        REQUIRE(g1.observables == g2.observables);
+
+        double cpuMeanE = 0.0;
+        constexpr int kCpuRuns = 40;
+        for (int i = 0; i < kCpuRuns; ++i) {
+            nfnext::BngExecutionRequest creq;
+            creq.sample_times = {0.0, 3.0};
+            creq.seed = static_cast<std::uint64_t>(5200 + i);
+            const auto cres = nfnext::executeFromBioNetGen(model, creq);
+            cpuMeanE += cres.rows.back().at(1);
+        }
+        cpuMeanE /= static_cast<double>(kCpuRuns);
+
+        double gpuMeanE = 0.0;
+        for (std::size_t t = 0; t < g1.batchSize; ++t) {
+            gpuMeanE += g1.observables[t * 2u + 1u];
+        }
+        gpuMeanE /= static_cast<double>(g1.batchSize);
+        CHECK(std::abs(gpuMeanE - cpuMeanE) <= 10.0);
+    }
 }

@@ -389,11 +389,11 @@ Daily profile-guided optimization ledger strictly scoped to BNG3's unique perfor
    - Extended `executesFastLocalFunctionAndArrheniusSingleNodePaths()` in `test_bng_lowering_bridge.cpp` with dynamic bond-formation invalidation coverage.
    - Cumulative gain: `isingspin_energy` **+43.5% (1.77x steady-state)**, `isingspin_localfcn` **+51.8% (2.07x)**, **12/12 BIT-EXACT**.
 
-4. **`23f0cf6d` — `perf(nfnext,gpu): cache Metal pipelines, add O(log N) unary heap, and optimize Metal graph kernel`** (`cpp/engine/gpu/NfnextMetalBackend.mm`, `tests/python/nfnext/test_nfnext_metal_gpu_perf_regressions.py`)
+4. **`23f0cf6d` — `perf(nfnext,gpu): cache Metal pipelines, add O(log N) unary heap, and optimize Metal graph kernel`** (`cpp/engine/gpu/NfnextMetalBackend.mm`, `tests/cpp/test_gpu_batch_ssa_backend.cpp`)
    - Cached `MTLDevice`, `MTLCommandQueue`, and compiled unary/graph `MTLComputePipelineState`s in a mutex-protected `MetalRuntimeCache` and moved GPU-only state/scratch buffers to `MTLResourceStorageModePrivate` with SIMD-width (`pipeline.threadExecutionWidth`) threadgroup sizing.
    - Replaced the O(`numParticles`) per-event linear scan in `nfnext_unary_state_batch` with a 100% bit-exact O(log N) binary min-heap keyed by `(nextTime, particle)`.
    - Eliminated 2.3 KB of dynamically-indexed thread-private stack arrays (`typeHighWater[256]`, `ruleProps[256]`, `obsValues[64]`) in `nfnext_graph_batch`, switched `mlCounts` to coalesced `[mlIdx * batchSize + trajectory]` layout, added CSR per-type match-list dispatch (`typeMlOffsets`/`typeMlIndices`), O(1) `molType` lookup + dead-slot early exit in `refreshMolecule`, O(1) `Create` free-slot bypass (`typeLiveCount == hw`), `dynamicObsMask` + O(1) match-list-backed `Molecules` observables, and O(1) `mB` zero-bond early exit + lower-degree BFS start in `areInSameComplex`.
-   - Added focused regression test `test_metal_nfnext_heap_pipeline_cache_and_direct_obs_parity` in `tests/python/nfnext/test_nfnext_metal_gpu_perf_regressions.py`.
+   - Added focused C++ regression test in `tests/cpp/test_gpu_batch_ssa_backend.cpp` covering Metal unary min-heap replay, pipeline cache reuse, and O(1) create/direct-observable parity against CPU `NFnext`.
 
 ### Interleaved A/B/A/B Results — CPU `NFnext` (5 reps × 3 inner runs vs Base `#1210` `d0ee471b`)
 
@@ -424,10 +424,10 @@ Daily profile-guided optimization ledger strictly scoped to BNG3's unique perfor
 | `simple_system` | `graph` | 256 | 60,949 | 937.07 | 903.25 | **+3.6%** (1.04x) | BIT-EXACT | MATCH (`max\|z\|=0.24`) |
 
 ### Verification Summary
-- **C++ CTest**: `1,016/1,016` passed (100%, 0 failures, 2.20s, including new `applyTransformationDirect`, slot-indexed `FunctionEnvironment`/`FunctionVM`, and dynamic bond-formation per-slot weight cache invalidation tests).
-- **Python NFnext & Metal GPU suites** (`tests/python/nfnext`, `tests/python/test_*nfnext*.py`, `tests/python/test_audit_r3_nf.py`, `tests/validation/test_nfnext_boundary.py`): `240/240` passed (100%, 0 failures, 22.80s, including new `test_metal_nfnext_heap_pipeline_cache_and_direct_obs_parity`).
+- **C++ CTest**: `1,017/1,017` passed (100%, 0 failures, including new `applyTransformationDirect`, slot-indexed `FunctionEnvironment`/`FunctionVM`, dynamic bond-formation per-slot weight cache invalidation, and Metal GPU unary min-heap + direct-obs tests).
+- **Python NFnext & Metal GPU suites** (`tests/python/nfnext`, `tests/python/test_*nfnext*.py`, `tests/python/test_audit_r3_nf.py`, `tests/validation/test_nfnext_boundary.py`): `239/239` passed (100%, 0 failures).
 - **Oracle & parity**: `18/18` CPU + Metal GPU benchmark models are **100% BIT-EXACT** to unmodified baseline `#1210`; `7/7` compatible CPU models (`max|z| <= 2.67`, 47 observables) and `4/4` compatible Metal GPU models (`max|z| <= 2.76`, 15 observables) match independent native `NFsim`.
-- **Diff & formatting hygiene**: `git diff --check` clean; `black --check tests/python/nfnext/test_nfnext_metal_gpu_perf_regressions.py` clean.
+- **Diff & formatting hygiene**: `git diff --check` clean (no Python files modified).
 
 ### Rejected / Deferred Experiments
 - **Metal `nfnext_graph_batch` register-local site cache & touched-molecule array (`cState[8]`, `cBondMol[8]`, `cBondSite[8]`, `smallMol[8]`, `smallMask[8]`)**: Although bit-exact and passing all 38 Metal GPU tests, adding 160 bytes of dynamically-indexed local arrays caused Apple Silicon GPU register spilling and regressed `simple_system` (`-22.8%`) and `PushPull` (`-10.8%`). Reverted cleanly while retaining `simdWidth` threadgroup sizing and the zero-register `alive == 0` early exit in `refreshMolecule`.
