@@ -10,11 +10,13 @@
 #include "nfnext/incremental_index.hpp"
 #include "nfnext/counter_rng.hpp"
 #include "nfnext/fenwick.hpp"
+#include "nfnext/function_vm.hpp"
 #include "nfnext/lattice.hpp"
 #include "nfnext/rate_laws.hpp"
 #include "nfnext/soa_arena.hpp"
 #include "nfnext/scheduler.hpp"
 #include "nfnext/trajectory.hpp"
+#include "nfnext/transformation.hpp"
 
 #include <cassert>
 #include <chrono>

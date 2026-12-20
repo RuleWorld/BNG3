@@ -8078,13 +8078,16 @@ BngExecutionResult executeFromBioNetGen(const bng::compile::CompiledModel& sourc
             SingleNodeFactored,
             TwoNodeFactoredUnbound,
             SimpleBond,
-            ConnectedPattern
+            ConnectedPattern,
+            TwoCompIndep
         };
         Kind kind{Kind::None};
         std::uint32_t list0{IncrementalRuleIndex::kNone};
         std::uint32_t list1{IncrementalRuleIndex::kNone};
         std::uint32_t bondList{IncrementalRuleIndex::kNone};
         std::uint32_t connList{IncrementalRuleIndex::kNone};
+        bool comp0IsConn{false};
+        bool comp1IsConn{false};
         bool differentComplex{false};
         bool sameTypePair{false};
         bool interchangeablePair{false};
@@ -8294,6 +8297,103 @@ BngExecutionResult executeFromBioNetGen(const bng::compile::CompiledModel& sourc
             }
         }
 
+        // Two-component disconnected rule where at least one component is a connected
+        // multi-node pattern (e.g., egfr_net: egfr.Shc + Grb2.Sos, egfr + Shc.Grb2.Sos).
+        if (!populationMap && !rule.match_once && rule.filters.empty() &&
+            rule.product_molecularity.empty() &&
+            (!rule.has_unqualified_compartments || trivialCompartments) &&
+            rule.destroy_complex_patterns.empty() &&
+            !hasLocalFuncs && !rule.runtime_arrhenius.enabled &&
+            !hasHierarchyCheckedTransport && trivialCompartments &&
+            rule.reactant_pattern_offsets.size() == 2 &&
+            rule.pattern.aliases.empty() && rule.pattern.connected_to.empty() &&
+            rule.pattern.species_compartments.empty() && rule.pattern.interchangeable.empty()) {
+            const std::size_t off1 = rule.reactant_pattern_offsets[1];
+            const std::size_t k0 = off1;
+            const std::size_t k1 = nNodes - off1;
+            if (k0 >= 1 && k1 >= 1 && (k0 >= 2 || k1 >= 2)) {
+                bool crossBond = false;
+                for (const auto& b : rule.pattern.bonds) {
+                    if ((b.first < off1) != (b.second < off1)) { crossBond = true; break; }
+                }
+                bool crossDiff = false;
+                bool molOk = true;
+                for (const auto& mc : rule.pattern.molecularity) {
+                    const bool leftIn0 = (mc.left < off1);
+                    const bool rightIn0 = (mc.right < off1);
+                    if (leftIn0 != rightIn0) {
+                        if (mc.kind == MolecularityKind::DifferentComplex) crossDiff = true;
+                        else { molOk = false; break; }
+                    } else if (mc.kind != MolecularityKind::SameComplex) {
+                        molOk = false;
+                        break;
+                    }
+                }
+                if (!crossBond && crossDiff && molOk) {
+                    PatternIR pat0, pat1;
+                    for (std::size_t u = 0; u < k0; ++u) pat0.nodes.push_back(rule.pattern.nodes[u]);
+                    for (std::size_t u = 0; u < k1; ++u) pat1.nodes.push_back(rule.pattern.nodes[off1 + u]);
+                    for (const auto& b : rule.pattern.bonds) {
+                        if (b.first < off1) {
+                            pat0.bonds.push_back(b);
+                        } else {
+                            auto shifted = b;
+                            shifted.first -= off1;
+                            shifted.second -= off1;
+                            pat1.bonds.push_back(shifted);
+                        }
+                    }
+                    bool relOk = true;
+                    std::vector<bool> rn0, rn1;
+                    std::vector<std::vector<std::uint16_t>> rs0, rs1;
+                    if (ruleNeedsUnmodDedup[index]) {
+                        bool anyRel0 = false, anyRel1 = false;
+                        rn0.resize(k0, true);
+                        rs0.resize(k0);
+                        for (std::size_t u = 0; u < k0; ++u) {
+                            if (u < ruleRelevantNodes[index].size()) rn0[u] = ruleRelevantNodes[index][u];
+                            if (u < ruleRelevantSites[index].size()) rs0[u] = ruleRelevantSites[index][u];
+                            if (rn0[u]) anyRel0 = true;
+                        }
+                        rn1.resize(k1, true);
+                        rs1.resize(k1);
+                        for (std::size_t u = 0; u < k1; ++u) {
+                            const std::size_t g = off1 + u;
+                            if (g < ruleRelevantNodes[index].size()) rn1[u] = ruleRelevantNodes[index][g];
+                            if (g < ruleRelevantSites[index].size()) rs1[u] = ruleRelevantSites[index][g];
+                            if (rn1[u]) anyRel1 = true;
+                        }
+                        if (!anyRel0 || !anyRel1) relOk = false;
+                    }
+                    if (relOk) {
+                        const std::uint32_t id0 = (k0 == 1)
+                            ? incIndex.registerSingleNode(pat0, 0, ruleNeedsUnmodDedup[index] ? &rs0[0] : nullptr)
+                            : incIndex.registerConnectedPattern(
+                                  pat0,
+                                  ruleNeedsUnmodDedup[index] ? &rn0 : nullptr,
+                                  ruleNeedsUnmodDedup[index] ? &rs0 : nullptr);
+                        const std::uint32_t id1 = (k1 == 1)
+                            ? incIndex.registerSingleNode(pat1, 0, ruleNeedsUnmodDedup[index] ? &rs1[0] : nullptr)
+                            : incIndex.registerConnectedPattern(
+                                  pat1,
+                                  ruleNeedsUnmodDedup[index] ? &rn1 : nullptr,
+                                  ruleNeedsUnmodDedup[index] ? &rs1 : nullptr);
+                        if (id0 != IncrementalRuleIndex::kNone && id1 != IncrementalRuleIndex::kNone) {
+                            auto& p = ruleIncPlans[index];
+                            p.kind = RuleIncPlan::Kind::TwoCompIndep;
+                            p.list0 = id0;
+                            p.list1 = id1;
+                            p.comp0IsConn = (k0 >= 2);
+                            p.comp1IsConn = (k1 >= 2);
+                            p.differentComplex = true;
+                            p.extraVolFactor = singleCompUnqualFactor(rule);
+                            continue;
+                        }
+                    }
+                }
+            }
+        }
+
         // Incremental SingleNodeList + per-slot cached local Arrhenius rates for 1-node
         // static-energy rules (e.g. Ising spin lattices), invalidated only within radius maxEnergyPatternRadius.
         if (allEnergyPatternsLocal && allEnergyPatternsStatic &&
@@ -8333,6 +8433,9 @@ BngExecutionResult executeFromBioNetGen(const bng::compile::CompiledModel& sourc
             } else if (p.kind == RuleIncPlan::Kind::TwoNodeFactoredUnbound) {
                 if (p.list0 < needsBound.size()) needsBound[p.list0] = 1;
                 if (p.list1 < needsBound.size()) needsBound[p.list1] = 1;
+            } else if (p.kind == RuleIncPlan::Kind::TwoCompIndep) {
+                if (!p.comp0IsConn && p.list0 < needsBound.size()) needsBound[p.list0] = 1;
+                if (!p.comp1IsConn && p.list1 < needsBound.size()) needsBound[p.list1] = 1;
             }
         }
         for (std::uint32_t id = 0; id < static_cast<std::uint32_t>(needsBound.size()); ++id) {
@@ -8375,7 +8478,8 @@ BngExecutionResult executeFromBioNetGen(const bng::compile::CompiledModel& sourc
             if (plan.kind != RuleIncPlan::Kind::SingleNodeIndep &&
                 plan.kind != RuleIncPlan::Kind::TwoNodeIndep &&
                 plan.kind != RuleIncPlan::Kind::SimpleBond &&
-                plan.kind != RuleIncPlan::Kind::ConnectedPattern) {
+                plan.kind != RuleIncPlan::Kind::ConnectedPattern &&
+                plan.kind != RuleIncPlan::Kind::TwoCompIndep) {
                 allRulesStaticInc = false;
                 break;
             }
@@ -8396,6 +8500,15 @@ BngExecutionResult executeFromBioNetGen(const bng::compile::CompiledModel& sourc
                 bondListToRules[plan.bondList].push_back(index);
             } else if (plan.kind == RuleIncPlan::Kind::ConnectedPattern) {
                 connListToRules[plan.connList].push_back(index);
+            } else if (plan.kind == RuleIncPlan::Kind::TwoCompIndep) {
+                if (plan.comp0IsConn) connListToRules[plan.list0].push_back(index);
+                else singleListToRules[plan.list0].push_back(index);
+                if (plan.comp1IsConn) {
+                    if (!plan.comp0IsConn || plan.list1 != plan.list0) connListToRules[plan.list1].push_back(index);
+                } else {
+                    if (plan.comp0IsConn || plan.list1 != plan.list0) singleListToRules[plan.list1].push_back(index);
+                }
+                topoSensitiveRules.push_back(index);
             }
 
             bool direct = rule.created_compartment_inherit.empty() && !rule.actions.empty();
@@ -8445,6 +8558,104 @@ BngExecutionResult executeFromBioNetGen(const bng::compile::CompiledModel& sourc
             const auto& cl = incIndex.connectedList(plan.connList);
             const std::size_t pick = drawIndex(cl.size());
             return cl.buildEmbeddingAt(pick);
+        }
+        if (plan.kind == RuleIncPlan::Kind::TwoCompIndep) {
+            const std::size_t c0 = plan.comp0IsConn
+                ? incIndex.connectedList(plan.list0).size()
+                : incIndex.singleList(plan.list0).size();
+            const std::size_t c1 = plan.comp1IsConn
+                ? incIndex.connectedList(plan.list1).size()
+                : incIndex.singleList(plan.list1).size();
+            auto cidOf0 = [&](std::size_t i) -> std::uint32_t {
+                return plan.comp0IsConn
+                    ? state.complexIdAtSlot(incIndex.connectedList(plan.list0).entry_slot[i])
+                    : state.complexIdAtSlot(incIndex.singleList(plan.list0).particles()[i].index);
+            };
+            auto cidOf1 = [&](std::size_t j) -> std::uint32_t {
+                return plan.comp1IsConn
+                    ? state.complexIdAtSlot(incIndex.connectedList(plan.list1).entry_slot[j])
+                    : state.complexIdAtSlot(incIndex.singleList(plan.list1).particles()[j].index);
+            };
+            std::size_t p0Idx = 0, p1Idx = 0;
+            bool picked = false;
+            for (int attempt = 0; attempt < 32; ++attempt) {
+                const std::size_t i0 = drawIndex(c0);
+                const std::size_t i1 = drawIndex(c1);
+                if (cidOf0(i0) != cidOf1(i1)) {
+                    p0Idx = i0; p1Idx = i1; picked = true; break;
+                }
+            }
+            if (!picked) {
+                const std::uint32_t ep = nextFactEpoch();
+                for (std::size_t j = 0; j < c1; ++j) {
+                    const std::uint32_t k = cidOf1(j);
+                    if (factStamp[k] != ep) { factStamp[k] = ep; factVal[k] = 1; }
+                    else ++factVal[k];
+                }
+                std::size_t target = drawIndex(ruleIncCounts[ruleIdx]);
+                for (std::size_t i = 0; i < c0; ++i) {
+                    const std::uint32_t k = cidOf0(i);
+                    const std::size_t f1 = (factStamp[k] == ep) ? factVal[k] : 0;
+                    const std::size_t validPartners = c1 - f1;
+                    if (target < validPartners) { p0Idx = i; break; }
+                    target -= validPartners;
+                }
+                const std::uint32_t k0Cid = cidOf0(p0Idx);
+                for (std::size_t j = 0; j < c1; ++j) {
+                    if (cidOf1(j) == k0Cid) continue;
+                    if (target == 0) { p1Idx = j; break; }
+                    --target;
+                }
+            }
+            const std::size_t nTotal = rule.pattern.nodes.size();
+            std::vector<ParticleId> parts;
+            std::vector<TypeId> types;
+            parts.reserve(nTotal);
+            types.reserve(nTotal);
+            const bool hasMaps0 = plan.comp0IsConn
+                ? incIndex.connectedList(plan.list0).use_site_maps
+                : incIndex.singleList(plan.list0).hasSiteMaps();
+            const bool hasMaps1 = plan.comp1IsConn
+                ? incIndex.connectedList(plan.list1).use_site_maps
+                : incIndex.singleList(plan.list1).hasSiteMaps();
+            const bool anyMaps = hasMaps0 || hasMaps1;
+            std::vector<std::vector<std::uint16_t>> smaps;
+            if (anyMaps) smaps.reserve(nTotal);
+            auto appendComp = [&](bool isConn, std::uint32_t lid, std::size_t idx) {
+                if (isConn) {
+                    const auto emb = incIndex.connectedList(lid).buildEmbeddingAt(idx);
+                    for (std::size_t u = 0; u < emb.particles().size(); ++u) {
+                        const auto p = emb.particle(u);
+                        const TypeId t = state.typeAtSlot(p.index);
+                        parts.push_back(p);
+                        types.push_back(t);
+                        if (anyMaps) {
+                            if (emb.hasSiteMaps() && u < emb.siteMaps().size()) {
+                                smaps.push_back(emb.siteMaps()[u]);
+                            } else {
+                                std::vector<std::uint16_t> idMap(model.molecule_types.at(t).sites.size());
+                                std::iota(idMap.begin(), idMap.end(), static_cast<std::uint16_t>(0));
+                                smaps.push_back(std::move(idMap));
+                            }
+                        }
+                    }
+                } else {
+                    const auto& lst = incIndex.singleList(lid);
+                    const auto p = lst.particles()[idx];
+                    const TypeId t = state.typeAtSlot(p.index);
+                    parts.push_back(p);
+                    types.push_back(t);
+                    if (anyMaps) {
+                        std::vector<std::uint16_t> sm;
+                        lst.appendSiteMapAt(idx, model.molecule_types.at(t), sm);
+                        smaps.push_back(std::move(sm));
+                    }
+                }
+            };
+            appendComp(plan.comp0IsConn, plan.list0, p0Idx);
+            appendComp(plan.comp1IsConn, plan.list1, p1Idx);
+            if (anyMaps) return Embedding(std::move(parts), std::move(types), std::move(smaps));
+            return Embedding(std::move(parts), std::move(types));
         }
         if (plan.kind == RuleIncPlan::Kind::SingleNodeIndep ||
             plan.kind == RuleIncPlan::Kind::SingleNodeFactored) {
@@ -8806,6 +9017,77 @@ BngExecutionResult executeFromBioNetGen(const bng::compile::CompiledModel& sourc
         return plan.interchangeablePair ? (ordered / 2) : ordered;
     };
 
+    auto computeTwoCompIncCount = [&](const RuleIncPlan& plan) -> std::size_t {
+        const std::size_t c0 = plan.comp0IsConn
+            ? incIndex.connectedList(plan.list0).size()
+            : incIndex.singleList(plan.list0).size();
+        const std::size_t c1 = plan.comp1IsConn
+            ? incIndex.connectedList(plan.list1).size()
+            : incIndex.singleList(plan.list1).size();
+        if (c0 == 0 || c1 == 0) return 0;
+        if (c1 > std::numeric_limits<std::size_t>::max() / c0) return 0;
+        std::size_t invalidPairs = 0;
+        const std::size_t bsz0 = plan.comp0IsConn
+            ? c0 : incIndex.singleList(plan.list0).boundParticles().size();
+        const std::size_t bsz1 = plan.comp1IsConn
+            ? c1 : incIndex.singleList(plan.list1).boundParticles().size();
+        if (bsz0 > 0 && bsz1 > 0) {
+            const std::uint32_t ep = nextFactEpoch();
+            if (bsz0 <= bsz1) {
+                if (plan.comp0IsConn) {
+                    for (const auto s : incIndex.connectedList(plan.list0).entry_slot) {
+                        const std::uint32_t k = state.complexIdAtSlot(s);
+                        if (factStamp[k] != ep) { factStamp[k] = ep; factVal[k] = 1; }
+                        else ++factVal[k];
+                    }
+                } else {
+                    for (const auto p : incIndex.singleList(plan.list0).boundParticles()) {
+                        const std::uint32_t k = state.complexIdAtSlot(p.index);
+                        if (factStamp[k] != ep) { factStamp[k] = ep; factVal[k] = 1; }
+                        else ++factVal[k];
+                    }
+                }
+                if (plan.comp1IsConn) {
+                    for (const auto s : incIndex.connectedList(plan.list1).entry_slot) {
+                        const std::uint32_t k = state.complexIdAtSlot(s);
+                        if (factStamp[k] == ep) invalidPairs += factVal[k];
+                    }
+                } else {
+                    for (const auto p : incIndex.singleList(plan.list1).boundParticles()) {
+                        const std::uint32_t k = state.complexIdAtSlot(p.index);
+                        if (factStamp[k] == ep) invalidPairs += factVal[k];
+                    }
+                }
+            } else {
+                if (plan.comp1IsConn) {
+                    for (const auto s : incIndex.connectedList(plan.list1).entry_slot) {
+                        const std::uint32_t k = state.complexIdAtSlot(s);
+                        if (factStamp[k] != ep) { factStamp[k] = ep; factVal[k] = 1; }
+                        else ++factVal[k];
+                    }
+                } else {
+                    for (const auto p : incIndex.singleList(plan.list1).boundParticles()) {
+                        const std::uint32_t k = state.complexIdAtSlot(p.index);
+                        if (factStamp[k] != ep) { factStamp[k] = ep; factVal[k] = 1; }
+                        else ++factVal[k];
+                    }
+                }
+                if (plan.comp0IsConn) {
+                    for (const auto s : incIndex.connectedList(plan.list0).entry_slot) {
+                        const std::uint32_t k = state.complexIdAtSlot(s);
+                        if (factStamp[k] == ep) invalidPairs += factVal[k];
+                    }
+                } else {
+                    for (const auto p : incIndex.singleList(plan.list0).boundParticles()) {
+                        const std::uint32_t k = state.complexIdAtSlot(p.index);
+                        if (factStamp[k] == ep) invalidPairs += factVal[k];
+                    }
+                }
+            }
+        }
+        return (c0 * c1 >= invalidPairs) ? (c0 * c1 - invalidPairs) : 0;
+    };
+
     if (allRulesStaticInc) {
         auto computeStaticIncRule = [&](std::size_t index) {
             const auto& plan = ruleIncPlans[index];
@@ -8817,6 +9099,8 @@ BngExecutionResult executeFromBioNetGen(const bng::compile::CompiledModel& sourc
                 incCount = incIndex.bondList(plan.bondList).size();
             } else if (plan.kind == RuleIncPlan::Kind::ConnectedPattern) {
                 incCount = incIndex.connectedList(plan.connList).size();
+            } else if (plan.kind == RuleIncPlan::Kind::TwoCompIndep) {
+                incCount = computeTwoCompIncCount(plan);
             } else {
                 incCount = computeTwoNodeIncCount(plan);
             }
@@ -8912,6 +9196,10 @@ BngExecutionResult executeFromBioNetGen(const bng::compile::CompiledModel& sourc
                     }
                 }
                 return true;
+            }
+
+            if (plan.kind == RuleIncPlan::Kind::TwoCompIndep) {
+                return false;
             }
 
             // TwoNodeIndep (including dup-site via direct flat/single site lookup!).
@@ -9710,6 +9998,9 @@ BngExecutionResult executeFromBioNetGen(const bng::compile::CompiledModel& sourc
                             handledInc = true;
                         } else if (plan.kind == RuleIncPlan::Kind::ConnectedPattern) {
                             incCount = incIndex.connectedList(plan.connList).size();
+                            handledInc = true;
+                        } else if (plan.kind == RuleIncPlan::Kind::TwoCompIndep) {
+                            incCount = computeTwoCompIncCount(plan);
                             handledInc = true;
                         } else if (plan.kind == RuleIncPlan::Kind::SingleNodeFactored) {
                             const auto& l0 = incIndex.singleList(plan.list0);
