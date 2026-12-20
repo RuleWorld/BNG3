@@ -533,3 +533,52 @@ TEST_CASE("Core: NodeType hash equality and LabelState fast comparison semantics
     REQUIRE(bs0 == bsPP);
     REQUIRE(bs0 != bsP);
 }
+
+TEST_CASE("PatternGraph MatchIndex invalidates on mutation and survives move", "[ullmann][core]") {
+    BNGcore::LabelStateType stType("S", "0");
+    stType.add_state("P");
+    BNGcore::EntityType molA("A", BNGcore::ENTITY_NODE_TYPE, BNGcore::NULL_STATE_TYPE);
+    BNGcore::EntityType compX("x", molA, stType);
+
+    // Pattern: A(x~P!+) — molecule A with component x~P bound to a bond node.
+    BNGcore::PatternGraph pat;
+    auto* pMol = pat.add_node(*std::make_unique<BNGcore::Node>(molA));
+    auto* pComp = pat.add_node(*std::make_unique<BNGcore::Node>(compX));
+    pat.set_node_state(pComp, BNGcore::LabelState(stType, "P"));
+    auto* pBond = pat.add_node(*std::make_unique<BNGcore::Node>(BNGcore::BOND_NODE_TYPE));
+    pat.set_node_state(pBond, BNGcore::BOUND_STATE);
+    pat.add_edge(pMol, pComp);
+    pat.add_edge(pComp, pBond);
+
+    // Target starts without bond -> 0 matches (populates MatchIndex).
+    BNGcore::PatternGraph target;
+    auto* tMol = target.add_node(*std::make_unique<BNGcore::Node>(molA));
+    auto* tComp = target.add_node(*std::make_unique<BNGcore::Node>(compX));
+    target.set_node_state(tComp, BNGcore::LabelState(stType, "P"));
+    target.add_edge(tMol, tComp);
+
+    BNGcore::UllmannSGIso matcher(pat, target);
+    BNGcore::List<BNGcore::Map> maps;
+    REQUIRE(matcher.find_maps(maps) == 0);
+
+    // Mutate target by adding bound bond node & edge -> MatchIndex must invalidate.
+    auto* tBond = target.add_node(*std::make_unique<BNGcore::Node>(BNGcore::BOND_NODE_TYPE));
+    target.set_node_state(tBond, BNGcore::BOUND_STATE);
+    target.add_edge(tComp, tBond);
+
+    matcher.reset_target(target);
+    maps.clear();
+    REQUIRE(matcher.find_maps(maps) == 1);
+
+    // Move target into a new graph and verify cached MatchIndex & adjacency remain valid.
+    BNGcore::PatternGraph movedTarget(std::move(target));
+    matcher.reset_target(movedTarget);
+    maps.clear();
+    REQUIRE(matcher.find_maps(maps) == 1);
+
+    // Delete edge -> MatchIndex must invalidate and match count drops to 0.
+    movedTarget.delete_edge(tComp, tBond);
+    matcher.reset_target(movedTarget);
+    maps.clear();
+    REQUIRE(matcher.find_maps(maps) == 0);
+}

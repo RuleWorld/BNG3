@@ -11,6 +11,7 @@
 #ifndef BNGCORE_HPP_
 #define BNGCORE_HPP_
 
+#include <atomic>
 #include <cstdint>
 #include <cstring>
 #include <string>
@@ -561,6 +562,79 @@ namespace BNGcore
     //////////////////
     // PatternGraph //
     //////////////////
+
+    // Lazy, thread-safe structural index for target PatternGraphs used by
+    // UllmannSGIso and ReactionRule pre-filtering. Caches only immutable node
+    // type hashes, graph degrees, node indices, and lazy bitset adjacency; never
+    // caches mutable Node::state or compartment values. Invalidated on any
+    // PatternGraph structural mutation.
+    struct PatternGraphMatchIndex
+    {
+        struct NodeEntry
+        {
+            const Node * node;
+            uint32_t     b_idx;
+            uint16_t     in_deg;
+            uint16_t     out_deg;
+        };
+        struct TypeBucket
+        {
+            uint64_t type_hash;
+            uint32_t start;
+            uint32_t end;
+            uint32_t mol_count;
+        };
+        struct AdjBits
+        {
+            size_t                  nWords = 0;
+            size_t                  half_words = 0;
+            std::vector<uint64_t>   bits; // [0..half_words) = out_bits, [half_words..2*half_words) = in_bits
+            const uint64_t * out_data ( ) const noexcept { return bits.data(); }
+            const uint64_t * in_data  ( ) const noexcept { return bits.data() + half_words; }
+        };
+
+        std::vector<NodeEntry>           entries;
+        std::vector<TypeBucket>          buckets;
+        int32_t                          bond_bucket_idx = -1;
+        mutable std::atomic<AdjBits*>    adj_bits{ nullptr };
+
+        PatternGraphMatchIndex ( ) = default;
+        PatternGraphMatchIndex ( const PatternGraphMatchIndex & ) = delete;
+        PatternGraphMatchIndex & operator= ( const PatternGraphMatchIndex & ) = delete;
+        ~PatternGraphMatchIndex ( )
+        {
+            delete adj_bits.load( std::memory_order_relaxed );
+        }
+
+        const TypeBucket * find_bucket ( uint64_t type_hash ) const noexcept
+        {
+            const size_t n = buckets.size();
+            if ( n <= 12 )
+            {
+                for ( size_t i = 0; i < n; ++i )
+                {
+                    const uint64_t h = buckets[i].type_hash;
+                    if ( h == type_hash ) return &buckets[i];
+                    if ( h > type_hash ) return nullptr;
+                }
+                return nullptr;
+            }
+            size_t lo = 0;
+            size_t hi = n;
+            while ( lo < hi )
+            {
+                const size_t mid = lo + ( (hi - lo) >> 1 );
+                const uint64_t h = buckets[mid].type_hash;
+                if ( h == type_hash ) return &buckets[mid];
+                if ( h < type_hash ) lo = mid + 1;
+                else hi = mid;
+            }
+            return nullptr;
+        }
+
+        const AdjBits & ensure_adjacency ( const node_container_t & gb_nodes ) const;
+    };
+
 	class PatternGraph
 	{
 		public:
@@ -624,6 +698,8 @@ namespace BNGcore
             size_t             size  ( ) const {  return nodes.size();   };
             bool               empty ( ) const {  return nodes.empty();  };
             const node_container_t & node_vector ( ) const { return nodes; };
+            // Lazy, thread-safe structural index for fast subgraph matching.
+            const PatternGraphMatchIndex & match_index ( ) const;
 
 		    // gather nodes for molecule and species deletions
 		    void  gather_subtree   ( Node * curr_node, node_container_t & visited, node_container_t & bonds );
@@ -654,12 +730,18 @@ namespace BNGcore
             Map * copy_from_source ( const PatternGraph & source );		    
 		    // find canonical ordering of the graph nodes (this info stored internal to nodes)
 		    void  find_canonical_order ( bool preserve_prior_order ) const;
+            void  invalidate_match_index ( ) noexcept
+            {
+                PatternGraphMatchIndex * old = match_index_.exchange( nullptr, std::memory_order_acq_rel );
+                delete old;
+            }
 
 		    // members
             node_container_t     nodes;
             mutable std::string  label;
             mutable bool         canonical_flag;
             std::string          rawString_;  // raw string for species loaded from .net files
+            mutable std::atomic<PatternGraphMatchIndex*> match_index_{ nullptr };
 
 		private:
 		    // members
