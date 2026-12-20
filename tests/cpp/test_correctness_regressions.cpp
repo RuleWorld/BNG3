@@ -70,22 +70,6 @@ std::vector<double> observableAtTimeZero(ast::Model& model, std::size_t obs) {
     return result.observables[0];
 }
 
-std::vector<double> speciesAtTimeZero(ast::Model& model, std::size_t species) {
-    engine::NetworkGenerator generator(model);
-    auto network = generator.generateNative();
-    engine::OdeIntegrator integrator(model, network);
-    engine::OdeOptions options;
-    options.method = "cvode";
-    options.tStart = 0.0;
-    options.tEnd = 1.0;
-    options.nSteps = 1;
-    options.seed = 1;
-    const auto result = integrator.integrate(options);
-    REQUIRE(result.concentrations.size() > 0);
-    REQUIRE(result.concentrations[0].size() > species);
-    return result.concentrations[0];
-}
-
 } // namespace
 
 // Component labels connect repeated component names while a rule is matched.
