@@ -1,0 +1,84 @@
+# BNG3 WASM Optimization Ledger
+
+Chronological ledger of profile-guided WebAssembly binary size, cold-init, and JS↔WASM marshaling optimizations for BNG3's hosted Emscripten targets (`bng3_finite`, `bng3_nf`, `bng3_interchange`).
+
+---
+
+## 2026-12-17 — Skipped (Active WASM v1 Feature PR #1161 Open & Conflicting)
+
+*Folded from local pending log.*
+
+- **Base (`origin/main`)**: `76189f65`
+- **Reason**: PR [#1161](https://github.com/RuleWorld/BNG3/pull/1161) (`feat/bng3-wasm-v1`) introducing the ABI v1 modules (`bng3_finite`, `bng3_nf`, `bng3_interchange`) was still open and conflicting with `main`. Skipped editing legacy B0 smoke targets to avoid merge conflicts.
+
+---
+
+## 2026-12-18 — Daily WASM Optimization Pass (`perf/daily-wasm-2026-12-18`)
+
+- **Base**: `origin/main` (`0995e171`, immediately after PR #1161 merged)
+- **Toolchain**: `emcc 6.0.10-git` (matches `scripts/wasm/versions.json` CI pin `6.0.10`), `node v26.10.0`, `Ninja`, `Release` + `-Oz -flto -fwasm-exceptions`
+
+### Profiling Findings
+1. **SUNDIALS 7.x Object Libraries Missed `-Oz -flto`**: `cpp/CMakeLists.txt` applied `bng3_apply_hosted_wasm_size_flags` to wrapper static targets (`sundials_cvode_static`, etc.), leaving the underlying `sundials_*_obj_static` object libraries compiled at `-O3` without `-Oz` or `-flto`.
+2. **RTTI Metadata Bloat**: `bng3_interchange.wasm` contained 58 KB of mangled C++ RTTI typeinfo strings (25.8 KB from `bng::atomizer` alone) plus RTTI vtables and `std::function` RTTI thunks across targets with zero `dynamic_cast`/`typeid` usage. `host_finite.cpp`, `host_nf.cpp`, and `host_interchange.cpp` also pulled in `parser/BNGAstVisitor.hpp` (and transitively ANTLR4 RTTI headers) when they only needed `parser/ParseBngl.hpp`.
+3. **JS Glue & Linker Code Folding**: Emscripten JS glue (`.mjs`) was emitted without Closure Compiler (`--closure=1`, 43.3 KB raw across 3 modules), and LTO ran without `-Wl,-mllvm,-enable-merge-functions` or hidden default visibility (`-fvisibility=hidden -fvisibility-inlines-hidden`).
+4. **Oversized Initial Linear Memory**: All three modules reserved `INITIAL_MEMORY=33554432` (32 MiB each = 96 MiB combined) upfront despite `ALLOW_MEMORY_GROWTH=1` and ~2.3–2.7 MiB of static stack + data.
+5. **Duplicated `std::ostringstream` / `std::map` Host ABI JSON Marshaling**: `host_finite.cpp`, `host_nf.cpp`, and `host_interchange.cpp` duplicated ~300 lines each of recursive-descent JSON parsing (`std::map<std::string, JsonValue>`, char-by-char string parsing, heap `std::string` per number, `const std::string&` lookup keys causing ~360+ temporary `std::string`s and WasmEH cleanup pads) and emitted JSON via `std::ostringstream` + per-double `std::ostringstream` (`jsonDouble`, `bng::io::formatJsonDouble`).
+
+### Optimizations Implemented
+1. **`perf(wasm): optimize hosted WASM codegen, SUNDIALS LTO, selective -fno-rtti, and Closure JS minification`** (`cmake/HostedProfile.cmake`, `cpp/CMakeLists.txt`, `cpp/atomizer/CMakeLists.txt`, `cpp/host/CMakeLists.txt`, `cpp/host/host_*.cpp`)
+   - Applied `bng3_apply_hosted_wasm_size_flags` to SUNDIALS 7.x object libraries (`sundials_*_obj_static`) and `sundials_core_static`.
+   - Enabled `-fvisibility=hidden -fvisibility-inlines-hidden` on hosted WASM targets and `-Wl,-mllvm,-enable-merge-functions` on LTO WASM links.
+   - Added `BNG3_WASM_ENABLE_CLOSURE` (`AUTO`/`ON`/`OFF`, default `AUTO` with configure-time probe) enabling `--closure=1` whenever Closure Compiler executes cleanly.
+   - Switched `host_finite.cpp`, `host_nf.cpp`, and `host_interchange.cpp` from `parser/BNGAstVisitor.hpp` to `parser/ParseBngl.hpp`, and applied `-fno-rtti` strictly to Emscripten targets/TUs with zero RTTI or ANTLR4 header dependencies (`bng_atomizer`, `bng_tinyxml`, `bng_units`, `bng3_*_lib`, and non-RTTI TUs of `bng_hosted_core` and `bng_interchange_hosted_core`).
+2. **`perf(wasm): reduce initial WASM linear memory from 32 MiB to 8 MiB for faster cold-start`** (`cmake/HostedProfile.cmake`, `cpp/host/CMakeLists.txt`, `scripts/wasm/generate_manifest.mjs`)
+   - Reduced `INITIAL_MEMORY` from 32 MiB (`33554432`) to 8 MiB (`8388608`) across `bng3_finite`, `bng3_nf`, and `bng3_interchange` while preserving `ALLOW_MEMORY_GROWTH=1` and `MAXIMUM_MEMORY` (256 MiB / 512 MiB).
+3. **`perf(wasm): deduplicate Host ABI JSON parser/emitter with zero-ostringstream marshaling`** (`cpp/host/host_json.hpp`, `cpp/host/host_finite.cpp`, `cpp/host/host_nf.cpp`, `cpp/host/host_interchange.cpp`, `cpp/io/JsonUtils.hpp`)
+   - Extracted shared `cpp/host/host_json.hpp` (net `-330` lines): flat `std::vector<std::pair<std::string, JsonValue>>` objects with `std::string_view` field lookups, span-copy string parsing/escaping, stack-buffered number parsing and formatting (`std::to_chars` / `std::snprintf("%.17g")`), zero-`ostringstream` `JsonWriter`, and cached static `hello` responses.
+   - Replaced `std::ostringstream` in `cpp/io/JsonUtils.hpp` (`escapeJsonString`, `formatJsonDouble`) with span-copy escaping and stack `std::snprintf("%.15g")`.
+
+### Rejected / Deferred Experiments
+- **`-Wl,--icf=all`**: Rejected — `wasm-ld` fails with exit code 1 under current Emscripten LTO + WasmEH link flags.
+- **`-sEVAL_CTORS=2`**: Rejected — increased `.wasm` size (`bng3_finite`: +21.3 KB, `bng3_interchange`: +27.0 KB) by materializing pre-evaluated constructor heap into static data segments.
+- **`-sEVAL_CTORS=1` / `-sSUPPORT_LONGJMP=0`**: Neutral (<0.01% delta); omitted to keep link configuration minimal.
+- **`wasm-opt --outlining`**: Rejected — Binaryen `stringify-walker` asserts on legacy WasmEH `try-delegate` instructions.
+- **`wasm-opt -Oz --converge` / `--merge-similar-functions` post-pass**: Only `-0.1%` beyond Emscripten's built-in `-Oz` pass; omitted.
+
+### Measured Results (Baseline `0995e171` vs. Candidate `perf/daily-wasm-2026-12-18`)
+
+#### Binary & JS Glue Sizes
+| Module | Artifact | Baseline Raw | Candidate Raw | Delta Raw | Baseline Gzip-9 | Candidate Gzip-9 | Delta Gzip-9 |
+| --- | --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| `bng3_finite` | `.wasm` | 2,300,915 B | 2,270,978 B | **-1.30%** (-29,937 B) | 852,312 B | 841,166 B | **-1.31%** (-11,146 B) |
+| `bng3_finite` | `.mjs` | 14,661 B | 6,401 B | **-56.34%** (-8,260 B) | 5,033 B | 3,045 B | **-39.50%** (-1,988 B) |
+| `bng3_nf` | `.wasm` | 2,075,033 B | 2,067,432 B | **-0.37%** (-7,601 B) | 776,849 B | 774,720 B | **-0.27%** (-2,129 B) |
+| `bng3_nf` | `.mjs` | 14,347 B | 6,361 B | **-55.66%** (-7,986 B) | 4,955 B | 3,034 B | **-38.77%** (-1,921 B) |
+| `bng3_interchange` | `.wasm` | 4,886,917 B | 4,645,631 B | **-4.94%** (-241,286 B) | 1,779,660 B | 1,742,791 B | **-2.07%** (-36,869 B) |
+| `bng3_interchange` | `.mjs` | 14,342 B | 6,371 B | **-55.58%** (-7,971 B) | 4,957 B | 3,036 B | **-38.75%** (-1,921 B) |
+| **Total WASM** | **3 `.wasm`** | **9,262,865 B** | **8,984,041 B** | **-3.01%** (-278,824 B) | **3,408,821 B** | **3,358,677 B** | **-1.47%** (-50,144 B) |
+| **Total JS Glue** | **3 `.mjs`** | **43,350 B** | **19,133 B** | **-55.86%** (-24,217 B) | **14,945 B** | **9,115 B** | **-39.01%** (-5,830 B) |
+| **Total Bundle** | **WASM + JS** | **9,306,215 B** | **9,003,174 B** | **-3.26%** (-303,041 B) | **3,423,766 B** | **3,367,792 B** | **-1.63%** (-55,974 B) |
+
+#### Interleaved Node.js Cold-Init & Memory Footprint (11 alternating subprocess pairs, median)
+| Module | Cold Total (import + init + open/close) | Delta | Initial Linear Memory | Delta |
+| --- | ---: | ---: | ---: | ---: |
+| `bng3_finite` | 4.98 ms → 4.79 ms | **-3.7%** | 32 MiB → 8 MiB | **-75.0%** |
+| `bng3_nf` | 4.49 ms → 4.41 ms | **-1.9%** | 32 MiB → 8 MiB | **-75.0%** |
+| `bng3_interchange` | 7.51 ms → 7.45 ms | **-0.8%** | 32 MiB → 8 MiB | **-75.0%** |
+
+#### Interleaved Node.js Host ABI & JSON Marshaling Timings (7 alternating pairs, median)
+| Workload | Baseline | Candidate | Delta |
+| --- | ---: | ---: | ---: |
+| `bng3_finite` `hello` × 500 | 7.08 ms | 3.71 ms | **-47.6%** |
+| `bng3_nf` `hello` × 500 | 6.30 ms | 2.30 ms | **-63.5%** |
+| `bng3_interchange` `hello` × 500 | 4.97 ms | 2.38 ms | **-52.0%** |
+| `bng3_interchange` LNA time-course JSON × 10 | 96.81 ms | 76.56 ms | **-20.9%** |
+| `bng3_finite` `session_export_text` JSON × 50 | 2.75 ms | 2.70 ms | **-2.2%** |
+| `bng3_finite` 50-pt CVODE scan × 5 | 326.58 ms | 321.52 ms | **-1.5%** |
+| `bng3_interchange` `sbml_to_bngl` × 10 | 14.61 ms | 14.25 ms | **-2.5%** |
+| `bng3_nf` `nf_run` × 5 | 11.03 ms | 10.90 ms | **-1.2%** |
+
+### Verification
+- `scripts/wasm/build_hosted_modules.sh` + `scripts/wasm/smoke_node_v1.mjs`: **ALL CHECKS PASSED** across `bng3_finite`, `bng3_nf`, `bng3_interchange`, and `bng3-wasm-manifest.json`.
+- Native Release `cmake --build build && ctest --test-dir build --output-on-failure`: **1010/1010 tests passed (0 failures)**, including all `host::` C++ ABI contract tests.
+- Native hosted smoke (`SKIP_WASM=1 bash scripts/wasm/build_host_smoke.sh`): **passed**.

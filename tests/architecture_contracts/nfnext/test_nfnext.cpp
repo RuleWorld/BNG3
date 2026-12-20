@@ -557,6 +557,290 @@ int main() {
             verifyBond(bid2, b2);
         }
     }
+    // Dynamic connectivity (lazy activation, small-to-large merge, O(1) leaf/dimer detach,
+    // cycle/parallel-bond unbind, bidirectional-BFS bridge split, copy, and 500-step fuzz).
+    {
+        ModelIR m;
+        MoleculeTypeIR mt;
+        mt.id = 0; mt.name = "M";
+        mt.sites = {SiteSpec{"s0", {}}, SiteSpec{"s1", {}}, SiteSpec{"s2", {}}, SiteSpec{"s3", {}}};
+        m.molecule_types.push_back(mt);
+
+        auto verifyConnectivityBruteForce = [&](const GenericGraphState& st) {
+            const auto live = st.liveParticles();
+            std::vector<std::uint32_t> slotToComp(st.capacity(), 0xFFFFFFFFu);
+            std::uint32_t nextComp = 0;
+            std::vector<std::vector<std::uint32_t>> refComps;
+            for (const auto p : live) {
+                if (slotToComp[p.index] != 0xFFFFFFFFu) continue;
+                std::vector<std::uint32_t> comp;
+                std::vector<ParticleId> q{p};
+                slotToComp[p.index] = nextComp;
+                for (std::size_t h = 0; h < q.size(); ++h) {
+                    const auto cur = q[h];
+                    comp.push_back(cur.index);
+                    for (std::uint16_t s = 0; s < 4; ++s) {
+                        if (!st.bound(cur, s)) continue;
+                        const auto nb = st.bond(cur, s).particle;
+                        if (st.alive(nb) && slotToComp[nb.index] == 0xFFFFFFFFu) {
+                            slotToComp[nb.index] = nextComp;
+                            q.push_back(nb);
+                        }
+                    }
+                }
+                std::sort(comp.begin(), comp.end());
+                refComps.push_back(std::move(comp));
+                ++nextComp;
+            }
+            std::vector<ParticleId> members;
+            for (const auto p : live) {
+                st.complexMembers(p, members);
+                std::vector<std::uint32_t> got;
+                got.reserve(members.size());
+                for (const auto mp : members) got.push_back(mp.index);
+                std::sort(got.begin(), got.end());
+                assert(got == refComps[slotToComp[p.index]]);
+            }
+            for (std::size_t i = 0; i < live.size(); ++i) {
+                for (std::size_t j = i; j < live.size(); ++j) {
+                    const bool refSame = (slotToComp[live[i].index] == slotToComp[live[j].index]);
+                    assert(st.sameComplex(live[i], live[j]) == refSame);
+                    assert((st.complexId(live[i]) == st.complexId(live[j])) == refSame);
+                }
+            }
+        };
+
+        GenericGraphState st(m);
+        // Lazy activation: mutate before first complex query.
+        const auto p0 = st.create(0);
+        const auto p1 = st.create(0);
+        const auto p2 = st.create(0);
+        const auto p3 = st.create(0);
+        st.bind(p0, 0, p1, 0);
+        st.bind(p1, 1, p2, 0);
+        st.bind(p2, 1, p3, 0);
+        st.bind(p3, 1, p0, 1); // 4-cycle
+        verifyConnectivityBruteForce(st);
+
+        // Parallel double-bond between p0 and p1; unbinding one must NOT split.
+        st.bind(p0, 2, p1, 2);
+        verifyConnectivityBruteForce(st);
+        st.unbind(p0, 0); // cycle still intact via p0-p1 (site 2) & p3
+        verifyConnectivityBruteForce(st);
+        st.unbind(p0, 2); // still connected via p0-p3-p2-p1
+        verifyConnectivityBruteForce(st);
+        st.unbind(p1, 1); // bridge split: {p1} and {p0, p3, p2}
+        verifyConnectivityBruteForce(st);
+
+        // Verify copy preserves dynamic connectivity state cleanly.
+        GenericGraphState copySt = st;
+        verifyConnectivityBruteForce(copySt);
+        copySt.bind(p1, 0, p2, 2);
+        verifyConnectivityBruteForce(copySt);
+        verifyConnectivityBruteForce(st);
+
+        // 500-step randomized fuzz against brute-force BFS.
+        std::uint64_t rngState = 0xDEADBEEF01234567ULL;
+        auto nextRand = [&]() -> std::uint64_t {
+            rngState ^= rngState << 13;
+            rngState ^= rngState >> 7;
+            rngState ^= rngState << 17;
+            return rngState;
+        };
+        for (int step = 0; step < 500; ++step) {
+            const auto live = st.liveParticles();
+            const int op = static_cast<int>(nextRand() % 6);
+            if (op == 0 || live.size() < 4) {
+                if (live.size() < 24) st.create(0);
+            } else if (op == 1 && live.size() > 6) {
+                st.destroy(live[nextRand() % live.size()]);
+            } else if (op == 2 || op == 3) {
+                const auto a = live[nextRand() % live.size()];
+                const auto b = live[nextRand() % live.size()];
+                const std::uint16_t sa = static_cast<std::uint16_t>(nextRand() % 4);
+                const std::uint16_t sb = static_cast<std::uint16_t>(nextRand() % 4);
+                if (a != b && !st.bound(a, sa) && !st.bound(b, sb)) {
+                    st.bind(a, sa, b, sb);
+                }
+            } else {
+                const auto a = live[nextRand() % live.size()];
+                const std::uint16_t start = static_cast<std::uint16_t>(nextRand() % 4);
+                for (std::uint16_t k = 0; k < 4; ++k) {
+                    const std::uint16_t s = static_cast<std::uint16_t>((start + k) % 4);
+                    if (st.bound(a, s)) { st.unbind(a, s); break; }
+                }
+            }
+            verifyConnectivityBruteForce(st);
+        }
+    }
+    // ConnectedPatternList + watched_mask_by_type + per-anchor context dedup fuzz test.
+    {
+        ModelIR m;
+        // Type 0: L(l, l, l) — trivalent duplicate-site ligand
+        MoleculeTypeIR mtL; mtL.id = 0; mtL.name = "L";
+        mtL.sites = {SiteSpec{"l", {}}, SiteSpec{"l", {}}, SiteSpec{"l", {}}};
+        m.molecule_types.push_back(mtL);
+        // Type 1: R(r, r, y~0~1, u~0~1) — bivalent dup-site receptor + watched state y + unwatched state u
+        MoleculeTypeIR mtR; mtR.id = 1; mtR.name = "R";
+        mtR.sites = {SiteSpec{"r", {}}, SiteSpec{"r", {}}, SiteSpec{"y", {"0", "1"}}, SiteSpec{"u", {"0", "1"}}};
+        m.molecule_types.push_back(mtR);
+        // Type 2: A(a, b) — non-dup adapter for triangle cycle check
+        MoleculeTypeIR mtA; mtA.id = 2; mtA.name = "A";
+        mtA.sites = {SiteSpec{"a", {}}, SiteSpec{"b", {}}};
+        m.molecule_types.push_back(mtA);
+
+        // c0: 2-node dup-site bond with 3 mentioned sites: L(l!1, l).R(r!1, r, y~0)
+        PatternIR c0;
+        {
+            PatternIR::Node n0; n0.molecule_type = 0;
+            n0.constraints.push_back({PatternIR::SiteConstraintKind::Bound, 0, 0, {}});
+            n0.constraints.push_back({PatternIR::SiteConstraintKind::Free, 1, 0, {}});
+            PatternIR::Node n1; n1.molecule_type = 1;
+            n1.constraints.push_back({PatternIR::SiteConstraintKind::Bound, 0, 0, {}});
+            n1.constraints.push_back({PatternIR::SiteConstraintKind::Free, 1, 0, {}});
+            n1.constraints.push_back({PatternIR::SiteConstraintKind::State, 2, 0, {}});
+            c0.nodes = {n0, n1};
+            c0.bonds.push_back({0, 0, 1, 0});
+        }
+        // c1: 3-node chain L(l!1).R(r!1, r!2).L(l!2)
+        PatternIR c1;
+        {
+            PatternIR::Node n0; n0.molecule_type = 0;
+            n0.constraints.push_back({PatternIR::SiteConstraintKind::Bound, 0, 0, {}});
+            PatternIR::Node n1; n1.molecule_type = 1;
+            n1.constraints.push_back({PatternIR::SiteConstraintKind::Bound, 0, 0, {}});
+            n1.constraints.push_back({PatternIR::SiteConstraintKind::Bound, 1, 0, {}});
+            PatternIR::Node n2; n2.molecule_type = 0;
+            n2.constraints.push_back({PatternIR::SiteConstraintKind::Bound, 0, 0, {}});
+            c1.nodes = {n0, n1, n2};
+            c1.bonds.push_back({0, 0, 1, 0});
+            c1.bonds.push_back({1, 1, 2, 0});
+        }
+        // c2: same 3-node chain with unmodified context node 2 (dedup by nodes {0,1}, site 0 on node 0, site 0 on node 1)
+        const std::vector<bool> c2RelNodes{true, true, false};
+        const std::vector<std::vector<std::uint16_t>> c2RelSites{{0}, {0}, {}};
+        // c3: 3-node triangle cycle A(a!1, b!2).R(r!1, r!3).A(a!3, b!2)
+        PatternIR c3;
+        {
+            PatternIR::Node n0; n0.molecule_type = 2;
+            n0.constraints.push_back({PatternIR::SiteConstraintKind::Bound, 0, 0, {}});
+            n0.constraints.push_back({PatternIR::SiteConstraintKind::Bound, 1, 0, {}});
+            PatternIR::Node n1; n1.molecule_type = 1;
+            n1.constraints.push_back({PatternIR::SiteConstraintKind::Bound, 0, 0, {}});
+            n1.constraints.push_back({PatternIR::SiteConstraintKind::Bound, 1, 0, {}});
+            PatternIR::Node n2; n2.molecule_type = 2;
+            n2.constraints.push_back({PatternIR::SiteConstraintKind::Bound, 0, 0, {}});
+            n2.constraints.push_back({PatternIR::SiteConstraintKind::Bound, 1, 0, {}});
+            c3.nodes = {n0, n1, n2};
+            c3.bonds.push_back({0, 0, 1, 0});
+            c3.bonds.push_back({1, 1, 2, 0});
+            c3.bonds.push_back({0, 1, 2, 1});
+        }
+
+        IncrementalRuleIndex idx(m);
+        const auto id0 = idx.registerConnectedPattern(c0, nullptr, nullptr);
+        const auto id1 = idx.registerConnectedPattern(c1, nullptr, nullptr);
+        const auto id2 = idx.registerConnectedPattern(c1, &c2RelNodes, &c2RelSites);
+        const auto id3 = idx.registerConnectedPattern(c3, nullptr, nullptr);
+        assert(id0 != IncrementalRuleIndex::kNone);
+        assert(id1 != IncrementalRuleIndex::kNone);
+        assert(id2 != IncrementalRuleIndex::kNone);
+        assert(id3 != IncrementalRuleIndex::kNone);
+
+        GenericGraphState st(m);
+        for (int i = 0; i < 4; ++i) st.create(0);
+        for (int i = 0; i < 4; ++i) st.create(1);
+        for (int i = 0; i < 4; ++i) st.create(2);
+        idx.initialize(st);
+
+        GenericMatcher matcher(m);
+        auto makeKey = [](const Embedding& emb,
+                          const std::vector<bool>* relNodes,
+                          const std::vector<std::vector<std::uint16_t>>* relSites) {
+            std::vector<std::uint32_t> k;
+            const std::size_t n = emb.particles().size();
+            for (std::size_t u = 0; u < n; ++u) {
+                if (relNodes && !(*relNodes)[u]) continue;
+                k.push_back(emb.particle(u).index);
+                if (emb.hasSiteMaps() && u < emb.siteMaps().size()) {
+                    if (relSites) {
+                        for (const auto rs : (*relSites)[u]) {
+                            k.push_back(rs < emb.siteMaps()[u].size() ? emb.siteMaps()[u][rs] : rs);
+                        }
+                    } else {
+                        for (const auto cs : emb.siteMaps()[u]) k.push_back(cs);
+                    }
+                }
+            }
+            return k;
+        };
+        auto verifyConn = [&](std::uint32_t cid, const PatternIR& pat,
+                              const std::vector<bool>* relNodes,
+                              const std::vector<std::vector<std::uint16_t>>* relSites) {
+            const auto refEmbs = matcher.enumerate(pat, st);
+            std::vector<std::vector<std::uint32_t>> refKeys;
+            refKeys.reserve(refEmbs.size());
+            for (const auto& e : refEmbs) refKeys.push_back(makeKey(e, relNodes, relSites));
+            std::sort(refKeys.begin(), refKeys.end());
+            if (relNodes) {
+                refKeys.erase(std::unique(refKeys.begin(), refKeys.end()), refKeys.end());
+            }
+            const auto& cl = idx.connectedList(cid);
+            std::vector<std::vector<std::uint32_t>> incKeys;
+            incKeys.reserve(cl.size());
+            for (std::size_t i = 0; i < cl.size(); ++i) {
+                incKeys.push_back(makeKey(cl.buildEmbeddingAt(i), relNodes, relSites));
+            }
+            std::sort(incKeys.begin(), incKeys.end());
+            assert(incKeys == refKeys);
+        };
+
+        std::uint64_t rngState = 0x13579BDF2468ACE0ULL;
+        auto nextRand = [&]() -> std::uint64_t {
+            rngState ^= rngState << 13;
+            rngState ^= rngState >> 7;
+            rngState ^= rngState << 17;
+            return rngState;
+        };
+        for (int step = 0; step < 350; ++step) {
+            const auto live = st.liveParticles();
+            const int op = static_cast<int>(nextRand() % 7);
+            if (op == 0 || live.size() < 6) {
+                if (live.size() < 20) st.create(static_cast<TypeId>(nextRand() % 3));
+            } else if (op == 1 && live.size() > 8) {
+                st.destroy(live[nextRand() % live.size()]);
+                if (nextRand() % 2 == 0) st.create(static_cast<TypeId>(nextRand() % 3));
+            } else if (op == 2) {
+                // Toggle watched (site 2) or unwatched (site 3) state on R
+                const auto p = live[nextRand() % live.size()];
+                if (st.type(p) == 1) {
+                    const std::uint16_t s = static_cast<std::uint16_t>(2 + (nextRand() % 2));
+                    st.setSiteState(p, s, static_cast<std::int32_t>(nextRand() % 2));
+                }
+            } else if (op == 3 || op == 4 || op == 5) {
+                const auto a = live[nextRand() % live.size()];
+                const auto b = live[nextRand() % live.size()];
+                if (a != b) {
+                    const auto saMax = (st.type(a) == 0) ? 3u : 2u;
+                    const auto sbMax = (st.type(b) == 0) ? 3u : 2u;
+                    const std::uint16_t sa = static_cast<std::uint16_t>(nextRand() % saMax);
+                    const std::uint16_t sb = static_cast<std::uint16_t>(nextRand() % sbMax);
+                    if (!st.bound(a, sa) && !st.bound(b, sb)) st.bind(a, sa, b, sb);
+                }
+            } else {
+                const auto a = live[nextRand() % live.size()];
+                const auto sMax = (st.type(a) == 0) ? 3u : 2u;
+                for (std::uint16_t s = 0; s < sMax; ++s) {
+                    if (st.bound(a, s)) { st.unbind(a, s); break; }
+                }
+            }
+            idx.sync(st);
+            verifyConn(id0, c0, nullptr, nullptr);
+            verifyConn(id1, c1, nullptr, nullptr);
+            verifyConn(id2, c1, &c2RelNodes, &c2RelSites);
+            verifyConn(id3, c3, nullptr, nullptr);
+        }
+    }
     std::cout << "nfnext tests: PASS\n";
     return 0;
 }
