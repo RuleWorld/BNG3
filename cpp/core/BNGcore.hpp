@@ -11,6 +11,8 @@
 #ifndef BNGCORE_HPP_
 #define BNGCORE_HPP_
 
+#include <cstdint>
+#include <cstring>
 #include <string>
 #include <set>
 #include <vector>
@@ -112,17 +114,22 @@ namespace BNGcore
     
 
     // base class for StateTypes
+    inline uint64_t hashTypeString(const std::string& s, uint64_t seed = 14695981039346656037ULL) {
+        uint64_t h = seed;
+        for (unsigned char c : s) {
+            h ^= c;
+            h *= 1099511628211ULL;
+        }
+        return h;
+    }
+
     class StateType
     {
         public:
             StateType ( const std::string & _type_name )
-               : type_name(_type_name), parent_type( 0 ) { }; 
+               : type_name(_type_name), parent_type( 0 ), type_hash_(hashTypeString(_type_name)) { };
             StateType ( const std::string & _type_name, const StateType & _parent_type )
-               : type_name(_type_name), parent_type( &_parent_type ) { };            
-            //StateType ( const StateType & _x )
-            //   : type_name(_x.type_name), parent_type(_x.parent_type) { };
-            //StateType & operator= (const StateType & _x) 
-            //{ type_name = _x.type_name; parent_type = _x.parent_type; };
+               : type_name(_type_name), parent_type( &_parent_type ), type_hash_(hashTypeString(_type_name)) { };
             virtual ~StateType ( ) { };
 
             // get new state object
@@ -130,7 +137,7 @@ namespace BNGcore
     
             // state type equivalence operator
             bool  operator== ( const StateType & type2 ) const
-            {   return (this == &type2) || (type_name == type2.type_name);   };
+            {   return (this == &type2) || (type_hash_ == type2.type_hash_ && type_name == type2.type_name);   };
             bool  operator!= ( const StateType & type2 ) const
             {   return !(*this == type2);   };
 
@@ -148,10 +155,12 @@ namespace BNGcore
             // get state_type label
             std::string          get_label ( ) const { return type_name; };
             const std::string &  get_label_ref ( ) const { return type_name; };
+            uint64_t             type_hash ( ) const { return type_hash_; };
 
         protected:
             const std::string  type_name;
             const StateType    * const parent_type;
+            const uint64_t     type_hash_;
     };
 
     // a state type with a finite set of possible labels
@@ -281,10 +290,20 @@ namespace BNGcore
             // test equality, compare for sorting
             virtual bool  operator== ( const State & state2 ) const;
             virtual bool  less ( const State & state2 ) const;
-            virtual bool  is_wildcard ( ) const;            
+            virtual bool  is_wildcard ( ) const;
+            inline bool   equals_same_type ( const LabelState & other ) const
+            {
+                if ( is_wildcard_ || other.is_wildcard_ ) return true;
+                const size_t n = state.size();
+                if ( n != other.state.size() ) return false;
+                if ( n == 1 ) return state[0] == other.state[0];
+                if ( n == 0 ) return true;
+                return std::memcmp( state.data(), other.state.data(), n ) == 0;
+            }
  
         protected:
             std::string  state;
+            bool         is_wildcard_ = false;
     };
 
     class BondState : public LabelState
@@ -347,9 +366,16 @@ namespace BNGcore
             // complete further down this header.
             virtual ~NodeType ( );
             
-            // equivalent operator
-            bool  operator== ( const NodeType & type2 ) const;
+            // equivalent operator (inline pointer + 64-bit hash fast path)
+            inline bool  operator== ( const NodeType & type2 ) const
+            {
+                if ( this == &type2 ) return true;
+                if ( type_hash_ != type2.type_hash_ ) return false;
+                return equals_slow( type2 );
+            }
+            bool  equals_slow ( const NodeType & type2 ) const;
             bool  operator!= ( const NodeType & type2 ) const { return !(*this == type2); };
+            uint64_t type_hash ( ) const { return type_hash_; };
             // less than comparator for sorting
             bool  less ( const NodeType & type2 ) const;
             // partial ordering operator (not same as sorting less than!)
@@ -398,6 +424,7 @@ namespace BNGcore
             bool                     is_entity_subtype_ = false;
             bool                     is_link_subtype_ = false;
             bool                     is_bond_type_ = false;
+            uint64_t                 type_hash_ = 0;
         private:
             const std::string        type_name;
             const NodeType * const   parent_type;

@@ -486,3 +486,44 @@ end actions
     REQUIRE(core::countPatternMatchesForScopedMolecule(boundWildPat, species, dMols[0]) == 0);
     REQUIRE(core::countPatternMatchesForScopedMolecule(anyWildPat, species, dMols[0]) == 0);
 }
+
+TEST_CASE("Core: NodeType hash equality and LabelState fast comparison semantics", "[Ullmann][Core]") {
+    BNGcore::LabelStateType stType1("S", "0");
+    stType1.add_state("P");
+    stType1.add_state("PP");
+    BNGcore::LabelStateType stType2("S", "0");
+    stType2.add_state("P");
+    stType2.add_state("PP");
+
+    // Distinct NodeType instances with identical name+parent must compare equal;
+    // same name with different parent (molecule vs component) must compare unequal.
+    BNGcore::EntityType molA1("X", BNGcore::ENTITY_NODE_TYPE, BNGcore::NULL_STATE_TYPE);
+    BNGcore::EntityType molA2("X", BNGcore::ENTITY_NODE_TYPE, BNGcore::NULL_STATE_TYPE);
+    BNGcore::EntityType compX("X", molA1, stType1);
+    REQUIRE(molA1 == molA2);
+    REQUIRE(molA1.type_hash() == molA2.type_hash());
+    REQUIRE(molA1 != compX);
+    REQUIRE(BNGcore::BOND_NODE_TYPE.is_bond_type());
+    REQUIRE(BNGcore::BOND_NODE_TYPE == BNGcore::BOND_NODE_TYPE);
+
+    // LabelState wildcard transitions via set_state and 1-char/multi-char equality.
+    BNGcore::LabelState s0(stType1, "0");
+    BNGcore::LabelState sP(stType1, "P");
+    BNGcore::LabelState sPP(stType1, "PP");
+    BNGcore::LabelState sWild(stType2, "?");
+    REQUIRE_FALSE(s0.is_wildcard());
+    REQUIRE(sWild.is_wildcard());
+    REQUIRE(s0 == sWild);
+    REQUIRE(sWild == sPP);
+    REQUIRE(s0 != sP);
+    REQUIRE(sP != sPP);
+    REQUIRE(s0.less(sP));
+    REQUIRE(sP.less(sPP));
+    REQUIRE(s0.set_state("?"));
+    REQUIRE(s0.is_wildcard());
+    REQUIRE(s0 == sP);
+    REQUIRE(s0.set_state("PP"));
+    REQUIRE_FALSE(s0.is_wildcard());
+    REQUIRE(s0 == sPP);
+    REQUIRE(s0 != sP);
+}
