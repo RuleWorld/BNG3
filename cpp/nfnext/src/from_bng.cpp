@@ -8375,7 +8375,7 @@ BngExecutionResult executeFromBioNetGen(const bng::compile::CompiledModel& sourc
     std::vector<std::uint8_t> ruleUsedInc(nExpandedRules, 0);
 
     // Incremental radius-bounded per-slot weight cache for SingleNodePerMatch rules
-    // (static local Arrhenius and molecule-scoped local-function rules).
+    // (static local Arrhenius and molecule-scoped functional rules).
     std::vector<std::size_t> pmCachedRules;
     std::uint32_t maxPmCacheRadius = 0;
     for (std::size_t ri = 0; ri < nExpandedRules; ++ri) {
