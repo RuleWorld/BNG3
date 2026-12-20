@@ -70,13 +70,13 @@ struct PatternIR {
 
     struct Node {
         TypeId molecule_type{0};
-        std::vector<SiteConstraint> constraints;
-        std::optional<CompartmentId> compartment;
+        std::vector<SiteConstraint> constraints{};
+        std::optional<CompartmentId> compartment{};
         // Wildcard-only mentioned sites (e.g. `!?` on duplicate sites) that
         // impose no runtime predicate yet must participate in duplicate-site
         // multiplicity enumeration. Kept separate from SiteConstraintKind to
         // preserve the Lean NFnextSiteConstraint enum contract.
-        std::vector<std::uint32_t> mentioned_sites;
+        std::vector<std::uint32_t> mentioned_sites{};
 
         void siteState(std::uint32_t site, std::int32_t state) {
             constraints.push_back({SiteConstraintKind::State, site, state, {}});

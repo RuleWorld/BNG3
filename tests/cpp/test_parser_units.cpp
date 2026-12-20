@@ -15,7 +15,7 @@
 #include "io/BnglWriter.hpp"
 #include "io/NetReader.hpp"
 #include "io/XmlWriter.hpp"
-#include "parser/BNGAstVisitor.hpp"
+#include "parser/ParseBngl.hpp"
 
 TEST_CASE("BNGL observable species-count patterns allow empty parentheses") {
     const std::string source = R"BNGL(

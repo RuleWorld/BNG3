@@ -19,16 +19,10 @@
 #include <unordered_map>
 #include <unordered_set>
 
-#include "parser/antlr_compat.hpp"
-#include <antlr4-runtime.h>
-
 #include "core/List.hpp"
 #include "core/PatternMatching.hpp"
 #include "core/Ullmann.hpp"
-#include "generated/BNGLexer.h"
-#include "generated/BNGParser.h"
-#include "parser/BNGAstVisitor.hpp"
-#include "parser/PatternGraphBuilder.hpp"
+#include "parser/ParseBngl.hpp"
 #include "compile/CompiledModel.hpp"
 #include "compile/TotalRate.hpp"
 #include "compile/RuleUnitConversion.hpp"
@@ -44,15 +38,6 @@
 namespace bng::io {
 
 namespace {
-
-std::string stripQuotes(std::string value) {
-    if (value.size() >= 2 &&
-        ((value.front() == '"' && value.back() == '"') ||
-         (value.front() == '\'' && value.back() == '\''))) {
-        return value.substr(1, value.size() - 2);
-    }
-    return value;
-}
 
 // BNG built-in rate law functions — written directly in reactions, not as _rateLaw params
 const std::unordered_set<std::string> builtinRateLawFunctions = {
@@ -812,18 +797,6 @@ bool containsFunctionProduct(const ast::Expression &expression,
   return false;
 }
 
-BNGcore::PatternGraph parseObservablePattern(const std::string& patternText, ast::Model& model) {
-    antlr4::ANTLRInputStream input(patternText);
-    BNGLexer lexer(&input);
-    antlr4::CommonTokenStream tokens(&lexer);
-    BNGParser parser(&tokens);
-    auto* species = parser.species_def();
-    if (parser.getNumberOfSyntaxErrors() != 0) {
-        throw std::runtime_error("Could not parse observable pattern: " + patternText);
-    }
-    return bng::parser::buildPatternGraph(species, model, false);
-}
-
 std::string formatSpecies(const ast::Species& species) {
     // The BNG2-canonical species identity is shared with the public network
     // API so that both name the same species the same way.
@@ -893,10 +866,6 @@ std::string compactExpression(std::string text) {
         }
     }
     return text;
-}
-
-std::string formatInitialAmountName(std::size_t index) {
-    return "_InitialConc" + std::to_string(index + 1);
 }
 
 std::string formatSpeciesAmount(const ast::Species& species,
@@ -1128,55 +1097,6 @@ std::string formatNetExpression(const ast::Expression& expr, const ast::Model& m
     }
     }
     return expr.toBnglString();
-}
-
-std::string parenthesize(const std::string& text) {
-    return "(" + text + ")";
-}
-
-std::string energyDeltaExpression(
-    const ast::Rxn& reaction,
-    const ast::Model& model,
-    const engine::GeneratedNetwork& network) {
-    std::vector<std::string> terms;
-    for (const auto& energyPattern : model.getEnergyPatterns()) {
-        long long delta = 0;
-        for (const auto reactantIndex : reaction.getReactants()) {
-            delta -= static_cast<long long>(countEnergyPatternMatches(energyPattern, network.species.get(reactantIndex)));
-        }
-        for (const auto productIndex : reaction.getProducts()) {
-            delta += static_cast<long long>(countEnergyPatternMatches(energyPattern, network.species.get(productIndex)));
-        }
-        if (delta == 0) {
-            continue;
-        }
-
-        const auto expr = compactExpression(energyPattern.getExpression().toString());
-        const auto addTerm = [&](const std::string& term) {
-            terms.push_back(term);
-        };
-
-        for (long long i = 0; i < std::llabs(delta); ++i) {
-            if (delta > 0) {
-                addTerm(parenthesize(expr));
-            } else {
-                addTerm("(-" + parenthesize(expr) + ")");
-            }
-        }
-    }
-
-    if (terms.empty()) {
-        return {};
-    }
-
-    std::string joined;
-    for (std::size_t i = 0; i < terms.size(); ++i) {
-        if (i != 0) {
-            joined += "+";
-        }
-        joined += terms[i];
-    }
-    return joined;
 }
 
 struct ArrheniusInfo {
