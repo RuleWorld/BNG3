@@ -559,15 +559,6 @@ namespace BNGcore
 
 		    // get methods
             const NodeType &  get_type  ( ) const {  return *type;   };
-            State &           get_state ( )
-            {
-                if ( state_storage_ == StateStorage::SharedStatic )
-                {
-                    state = state->clone();
-                    state_storage_ = StateStorage::OwnedHeap;
-                }
-                return *state;
-            };
             const State &     get_state ( ) const {  return *state;  };
             int               get_index ( ) const {  return index;   };
             const std::string & get_compartment ( ) const { return compartment_; };
@@ -621,10 +612,10 @@ namespace BNGcore
             edge_const_iter_t  edges_in_begin  ( ) const { return edges_in.begin();  };
             edge_const_iter_t  edges_in_end    ( ) const { return edges_in.end();    };
             edge_const_iter_t  edges_out_begin ( ) const { return edges_out.begin(); };
-            edge_const_iter_t  edges_out_end   ( ) const { return edges_out.end();   };    
+            edge_const_iter_t  edges_out_end   ( ) const { return edges_out.end();   };
             // find edges
-            edge_const_iter_t  find_in_edge    ( Node * node ) const;  
-            edge_const_iter_t  find_out_edge   ( Node * node ) const;  
+            edge_const_iter_t  find_in_edge    ( Node * node ) const;
+            edge_const_iter_t  find_out_edge   ( Node * node ) const;
 		protected:
 		private:
             enum class StateStorage : uint8_t { OwnedHeap = 0, SharedStatic = 1, InlineLabel = 2 };
@@ -1183,40 +1174,42 @@ namespace BNGcore
     ////
 
 
-    // define some useful static objects
-    
-    // define some common strings
-    static const std::string NULL_STRING = std::string("");
-    static const std::string BOUND_STRING = std::string("+");
-    static const std::string UNBOUND_STRING = std::string("-");
-    static const std::string WILDCARD_STRING = std::string("?");
+    // Global singleton type and state constants (defined once in NodeType.cpp).
+    // Sharing a single process-wide address across all translation units ensures
+    // O(1) pointer-identity fast paths succeed for BondType, BondStateType,
+    // NullStateType, BOUND_STATE, UNBOUND_STATE, and ancestor NodeTypes.
 
-    // instantiate ancestor state types
-    static StateType  LABEL_STATE_TYPE   = StateType ( "Label" );
-    static StateType  COUNTER_STATE_TYPE = StateType ( "Counter" );
+    // Common strings
+    extern const std::string NULL_STRING;
+    extern const std::string BOUND_STRING;
+    extern const std::string UNBOUND_STRING;
+    extern const std::string WILDCARD_STRING;
 
-    // create state types for Null and Bonds  
-    static NullStateType  NULL_STATE_TYPE = NullStateType ( );
-    static BondStateType  BOND_STATE_TYPE = BondStateType ( );
+    // Ancestor state types
+    extern StateType  LABEL_STATE_TYPE;
+    extern StateType  COUNTER_STATE_TYPE;
 
-    // declare static states for bound and unbound states
-    static BondState  UNBOUND_STATE = BondState ( BOND_STATE_TYPE, UNBOUND_STRING );
-    static BondState  BOUND_STATE   = BondState ( BOND_STATE_TYPE, BOUND_STRING );
+    // State types for Null and Bonds
+    extern NullStateType  NULL_STATE_TYPE;
+    extern BondStateType  BOND_STATE_TYPE;
 
-    // instantiate ancestor node types for each category
-    static NodeType  ENTITY_NODE_TYPE = NodeType ( "Entity", NULL_STATE_TYPE );
+    // Singleton states for bound and unbound bonds
+    extern BondState  UNBOUND_STATE;
+    extern BondState  BOUND_STATE;
+
+    // Ancestor node types for each category
+    extern NodeType  ENTITY_NODE_TYPE;
     // Component node type: a child of ENTITY_NODE_TYPE, used to distinguish
     // component nodes from molecule nodes during subgraph matching.  Without
     // this, a component whose name collides with a molecule name (e.g. the
     // component "CDKN1A" on molecule CCNE vs. the molecule "CDKN1A") would
     // be treated as matchable, producing wrong observable groups.
-    static NodeType  COMPONENT_NODE_TYPE = NodeType ( "Component", ENTITY_NODE_TYPE, NULL_STATE_TYPE );
-    static NodeType  LINK_NODE_TYPE   = NodeType ( "Link", NULL_STATE_TYPE );
-    
-    // create static BondTyping object
-    static BondNodeFunction  BOND_TYPING_FCN;    
-    // instantiate static bond node type
-    static BondType  BOND_NODE_TYPE = BondType ( BOND_TYPING_FCN );
+    extern NodeType  COMPONENT_NODE_TYPE;
+    extern NodeType  LINK_NODE_TYPE;
+
+    // Bond typing object and bond node type
+    extern BondNodeFunction  BOND_TYPING_FCN;
+    extern BondType  BOND_NODE_TYPE;
 
     ////
     ////

@@ -354,6 +354,7 @@ UllmannSGIso::build_M0 ( )
             else if ( match_kind == 2 )
             {
                 const State & sb = node_b->get_state();
+                if ( &sb == label_state_a ) return true;
                 if ( &sb.get_type() == state_type_a )
                     return label_state_a->equals_same_type( static_cast<const LabelState &>(sb) );
             }

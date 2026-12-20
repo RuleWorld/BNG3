@@ -3623,9 +3623,11 @@ std::vector<ReactionRule::EmbeddingResult> ReactionRule::findEmbeddingsForSpecie
                 std::size_t targetBoundBonds = 0;
                 for (uint32_t k = bbucket.start; k < bbucket.end; ++k) {
                     const auto& st = entries[k].node->get_state();
-                    const bool isBound = (&st.get_type() == &BNGcore::BOND_STATE_TYPE)
-                        ? static_cast<const BNGcore::LabelState&>(st).equals_same_type(BNGcore::BOUND_STATE)
-                        : (st == BNGcore::BOUND_STATE);
+                    const bool isBound = (&st == &BNGcore::BOUND_STATE) ||
+                        ((&st != &BNGcore::UNBOUND_STATE) &&
+                         ((&st.get_type() == &BNGcore::BOND_STATE_TYPE)
+                              ? static_cast<const BNGcore::LabelState&>(st).equals_same_type(BNGcore::BOUND_STATE)
+                              : (st == BNGcore::BOUND_STATE)));
                     if (isBound) {
                         if (++targetBoundBonds >= minBoundBondsNeeded) break;
                     }

@@ -600,13 +600,13 @@ TEST_CASE("Node SmallNodeVector spill and inline/shared State copy-on-write", "[
     REQUIRE(c1.get_state().get_BNG2_string() == "~P");
     REQUIRE(c2.get_state().get_BNG2_string() == "~0");
 
-    // Shared static BondState copy-on-write through mutable get_state().
+    // Shared static BondState isolation through set_state().
     BNGcore::Node b1(BNGcore::BOND_NODE_TYPE);
     REQUIRE(b1.get_state() == BNGcore::UNBOUND_STATE);
     REQUIRE(b1.set_state(BNGcore::BOUND_STATE));
     REQUIRE(b1.get_state() == BNGcore::BOUND_STATE);
     BNGcore::Node b2(b1);
-    REQUIRE(b2.get_state().set_state("-"));
+    REQUIRE(b2.set_state(BNGcore::UNBOUND_STATE));
     REQUIRE(b2.get_state() == BNGcore::UNBOUND_STATE);
     REQUIRE(b1.get_state() == BNGcore::BOUND_STATE);
     REQUIRE(BNGcore::BOUND_STATE.get_BNG2_string() == "!+");
@@ -628,4 +628,16 @@ TEST_CASE("Node SmallNodeVector spill and inline/shared State copy-on-write", "[
     REQUIRE(hub.in_degree() == 11);
     REQUIRE(hub.find_out_edge(children[9].get()) == hub.edges_out_end());
     REQUIRE(hub.find_in_edge(children[3].get()) == hub.edges_in_end());
+
+    // Process-wide singleton identity across TUs: Node constructed in Node.cpp
+    // shares the exact same BOUND_STATE / UNBOUND_STATE / BOND_NODE_TYPE /
+    // NULL_STATE_TYPE addresses visible to callers in other TUs.
+    BNGcore::Node bondCheck(BNGcore::BOND_NODE_TYPE);
+    REQUIRE(&bondCheck.get_type() == &BNGcore::BOND_NODE_TYPE);
+    REQUIRE(&bondCheck.get_state() == &BNGcore::UNBOUND_STATE);
+    REQUIRE(&bondCheck.get_state().get_type() == &BNGcore::BOND_STATE_TYPE);
+    REQUIRE(bondCheck.set_state(BNGcore::BOUND_STATE));
+    REQUIRE(&bondCheck.get_state() == &BNGcore::BOUND_STATE);
+    BNGcore::Node molCheck(molA);
+    REQUIRE(&molCheck.get_state().get_type() == &BNGcore::NULL_STATE_TYPE);
 }

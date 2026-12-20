@@ -136,7 +136,7 @@ PatternGraph::copy_from_source ( const PatternGraph & source )
     copy_map->set_target_graph ( this );
 
     node_const_iter_t  node_iter;
-    edge_const_iter_t  edge_iter, edges_end; 
+    edge_const_iter_t  edge_iter, edges_end;
     Node               *orig_node, *copy_node, *orig_edge;
 
     // copy nodes and build map from original nodes to copied nodes    
