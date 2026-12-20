@@ -166,11 +166,11 @@ UllmannBase::build_ga_metadata ( )
         const bool simple_node = node_a->get_compartment().empty() && !node_a->requires_any_bond();
         if ( simple_node )
         {
-            if ( sa.is_wildcard() || dynamic_cast<const NullState *>(&sa) != nullptr )
+            if ( sa.is_wildcard() || sa.isNullState() )
             {
                 row_match_kind[i] = 1;
             }
-            else if ( const auto * ls = dynamic_cast<const LabelState *>(&sa) )
+            else if ( const auto * ls = sa.asLabelState() )
             {
                 row_match_kind[i] = 2;
                 row_label_state[i] = ls;

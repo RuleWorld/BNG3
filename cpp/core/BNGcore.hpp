@@ -37,6 +37,7 @@ namespace BNGcore
 {
     // forward declarations for cyclic dependencies
     class State;
+    class LabelState;
     class NodeType;
     class Node;  
     class PatternGraph;
@@ -241,6 +242,8 @@ namespace BNGcore
             virtual ~State ( ) {};
             // get type
             const StateType &  get_type ( ) const { return *state_type; };
+            virtual const LabelState* asLabelState() const noexcept { return nullptr; }
+            virtual bool isNullState() const noexcept { return false; }
             // modify state
             virtual bool set_state ( const std::string & ) {  return false;  };
             virtual bool set_state ( int ) {  return false;  };
@@ -270,6 +273,7 @@ namespace BNGcore
             NullState ( const NullState & x );
             virtual NullState * clone ( ) const { return new NullState(*this); };
             virtual ~NullState ( ) {};
+            bool isNullState() const noexcept override { return true; }
     };
 
     class LabelState : public State
@@ -280,6 +284,7 @@ namespace BNGcore
             LabelState ( const LabelState & x );
             virtual LabelState * clone ( ) const { return new LabelState(*this); };
             virtual ~LabelState ( ) {};
+            const LabelState* asLabelState() const noexcept override { return this; }
             // set/modify state
             virtual bool  set_state ( const std::string & _state );   
             // get labels, BNG2 string

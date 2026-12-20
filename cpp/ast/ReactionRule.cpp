@@ -2396,7 +2396,7 @@ void ReactionRule::initialize() {
                             nt,
                             nt->type_hash(),
                             &st.get_type(),
-                            dynamic_cast<const BNGcore::LabelState*>(&st)
+                            st.asLabelState()
                         });
                     }
                     bool hasAnyWild = false;
