@@ -171,3 +171,68 @@ def test_sbml_mixed_time_and_state_event_priority_ordering(tmp_path: Path):
     row = dict(zip(header, rows[idx2]))
     assert math.isclose(row["S1"], 10.0 * math.exp(-1.0), rel_tol=1e-4)
     assert math.isclose(row["S2"], 10.0, abs_tol=1e-6)
+
+
+@pytest.mark.parametrize(
+    ("use_trigger_values", "expected_t1", "expected_t2"),
+    [
+        ("false", 13.0, 26.0),
+        ("true", 11.0, 22.0),
+    ],
+)
+def test_sbml_simultaneous_fixed_time_events_eval_at_exec_time(
+    tmp_path: Path,
+    use_trigger_values: str,
+    expected_t1: float,
+    expected_t2: float,
+):
+    """RT-2026-12-20-02: Lower-priority simultaneous event with useValuesFromTriggerTime=false
+    must read the post-assignment value produced by higher-priority events at the same instant,
+    and subsequent events must observe that updated value."""
+    sbml_xml = f"""<?xml version="1.0" encoding="UTF-8"?>
+<sbml xmlns="http://www.sbml.org/sbml/level3/version2/core" level="3" version="2">
+  <model id="sim_exec_{use_trigger_values}">
+    <listOfCompartments>
+      <compartment id="c" spatialDimensions="3" size="1" constant="true"/>
+    </listOfCompartments>
+    <listOfSpecies>
+      <species id="S1" compartment="c" initialAmount="1" hasOnlySubstanceUnits="true" boundaryCondition="false" constant="false"/>
+    </listOfSpecies>
+    <listOfEvents>
+      <event id="E_low" useValuesFromTriggerTime="{use_trigger_values}">
+        <trigger initialValue="true" persistent="true">
+          <math xmlns="http://www.w3.org/1998/Math/MathML"><apply><geq/><csymbol encoding="text" definitionURL="http://www.sbml.org/sbml/symbols/time">time</csymbol><cn>1.0</cn></apply></math>
+        </trigger>
+        <priority><math xmlns="http://www.w3.org/1998/Math/MathML"><cn>1</cn></math></priority>
+        <listOfEventAssignments>
+          <eventAssignment variable="S1"><math xmlns="http://www.w3.org/1998/Math/MathML"><apply><plus/><ci>S1</ci><cn>10</cn></apply></math></eventAssignment>
+        </listOfEventAssignments>
+      </event>
+      <event id="E_high" useValuesFromTriggerTime="{use_trigger_values}">
+        <trigger initialValue="true" persistent="true">
+          <math xmlns="http://www.w3.org/1998/Math/MathML"><apply><geq/><csymbol encoding="text" definitionURL="http://www.sbml.org/sbml/symbols/time">time</csymbol><cn>1.0</cn></apply></math>
+        </trigger>
+        <priority><math xmlns="http://www.w3.org/1998/Math/MathML"><cn>10</cn></math></priority>
+        <listOfEventAssignments>
+          <eventAssignment variable="S1"><math xmlns="http://www.w3.org/1998/Math/MathML"><apply><times/><ci>S1</ci><cn>3</cn></apply></math></eventAssignment>
+        </listOfEventAssignments>
+      </event>
+      <event id="E_later" useValuesFromTriggerTime="false">
+        <trigger initialValue="true" persistent="true">
+          <math xmlns="http://www.w3.org/1998/Math/MathML"><apply><geq/><csymbol encoding="text" definitionURL="http://www.sbml.org/sbml/symbols/time">time</csymbol><cn>2.0</cn></apply></math>
+        </trigger>
+        <listOfEventAssignments>
+          <eventAssignment variable="S1"><math xmlns="http://www.w3.org/1998/Math/MathML"><apply><times/><ci>S1</ci><cn>2</cn></apply></math></eventAssignment>
+        </listOfEventAssignments>
+      </event>
+    </listOfEvents>
+  </model>
+</sbml>
+"""
+    _bngl, header, rows = _run_atomized_sbml(tmp_path, sbml_xml, t_end=3.0, n_steps=30)
+    idx15 = min(range(len(rows)), key=lambda i: abs(rows[i][0] - 1.5))
+    idx30 = min(range(len(rows)), key=lambda i: abs(rows[i][0] - 3.0))
+    row15 = dict(zip(header, rows[idx15]))
+    row30 = dict(zip(header, rows[idx30]))
+    assert math.isclose(row15["S1"], expected_t1, abs_tol=1e-6)
+    assert math.isclose(row30["S1"], expected_t2, abs_tol=1e-6)
