@@ -7,7 +7,7 @@ namespace bng::ast {
 
 struct ComponentType {
     std::string name;
-    std::vector<std::string> allowedStates;
+    std::vector<std::string> allowedStates{};
 };
 
 class MoleculeType {
