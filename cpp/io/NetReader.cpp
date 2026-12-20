@@ -564,6 +564,10 @@ NetReader::ParseResult NetReader::parse(std::istream& infile) {
                 for (std::size_t i = 0; i < line.size(); ++i) {
                     const char ch = line[i];
                     if (quote != '\0') {
+                        if (ch == '\\' && i + 1 < line.size()) {
+                            ++i;
+                            continue;
+                        }
                         if (ch == quote) quote = '\0';
                     } else if (ch == '\'' || ch == '"') {
                         quote = ch;
@@ -689,14 +693,16 @@ NetReader::ParseResult NetReader::parse(std::istream& infile) {
                         ++pos;
                     }
                 }
-                if (pos > nameStart && pos < n) {
-                    auto name = line.substr(nameStart, pos - nameStart);
-                    validateNetFunctionSignature(name);
-                    auto expr = trim(line.substr(pos));
-                    if (!expr.empty()) {
-                        result.functions.emplace_back(std::move(name), std::move(expr));
-                    }
+                if (parenDepth != 0 || pos <= nameStart || pos >= n) {
+                    throw std::runtime_error("Invalid function format in .net file: " + line);
                 }
+                auto name = line.substr(nameStart, pos - nameStart);
+                validateNetFunctionSignature(name);
+                auto expr = trim(line.substr(pos));
+                if (expr.empty()) {
+                    throw std::runtime_error("Invalid function format in .net file: " + line);
+                }
+                result.functions.emplace_back(std::move(name), std::move(expr));
             } else if (currentSection == "molecule") {
                 result.rawMoleculeTypeLines.push_back(line);
             } else if (currentSection == "reaction") {
@@ -706,18 +712,64 @@ NetReader::ParseResult NetReader::parse(std::istream& infile) {
         }
 
         if (parsedParameters.size() > 0) {
-            parsedParameters.evaluateAll();
-            result.parameterAsts.reserve(parsedParameters.size());
-            for (const auto& param : parsedParameters.all()) {
-                const double val = parsedParameters.isTimeDependent(param.getName())
-                    ? parsedParameters.evaluate(param.getName(), 0.0)
-                    : param.getValue();
-                if (!std::isfinite(val)) {
-                    throw std::runtime_error(
-                        "Non-finite parameter value for '" + param.getName() + "'");
+            auto hasFileBackedTfun = [](auto& self, const ast::Expression& expr) -> bool {
+                if (expr.kind() == ast::ExpressionKind::TableFunction &&
+                    !expr.tableFilePath().empty()) {
+                    return true;
                 }
-                result.parameters[param.getName()] = val;
-                result.parameterAsts.push_back(param);
+                for (const auto& child : expr.args()) {
+                    if (self(self, child)) return true;
+                }
+                return false;
+            };
+            std::set<std::string> deferredParams;
+            for (const auto& param : parsedParameters.all()) {
+                if (hasFileBackedTfun(hasFileBackedTfun, param.getExpression())) {
+                    deferredParams.insert(param.getName());
+                }
+            }
+            // Propagate transitively to any parameter depending on a file-backed tfun parameter.
+            bool changed = !deferredParams.empty();
+            while (changed) {
+                changed = false;
+                for (const auto& param : parsedParameters.all()) {
+                    if (deferredParams.count(param.getName()) != 0) continue;
+                    for (const auto& dep : param.getExpression().getDependencies()) {
+                        if (deferredParams.count(dep) != 0) {
+                            deferredParams.insert(param.getName());
+                            changed = true;
+                            break;
+                        }
+                    }
+                }
+            }
+
+            result.parameterAsts.reserve(parsedParameters.size());
+            if (deferredParams.empty()) {
+                parsedParameters.evaluateAll();
+                for (const auto& param : parsedParameters.all()) {
+                    const double val = parsedParameters.isTimeDependent(param.getName())
+                        ? parsedParameters.evaluate(param.getName(), 0.0)
+                        : param.getValue();
+                    if (!std::isfinite(val)) {
+                        throw std::runtime_error(
+                            "Non-finite parameter value for '" + param.getName() + "'");
+                    }
+                    result.parameters[param.getName()] = val;
+                    result.parameterAsts.push_back(param);
+                }
+            } else {
+                for (const auto& param : parsedParameters.all()) {
+                    if (deferredParams.count(param.getName()) == 0) {
+                        const double val = parsedParameters.evaluate(param.getName(), 0.0);
+                        if (!std::isfinite(val)) {
+                            throw std::runtime_error(
+                                "Non-finite parameter value for '" + param.getName() + "'");
+                        }
+                        result.parameters[param.getName()] = val;
+                    }
+                    result.parameterAsts.push_back(param);
+                }
             }
         }
 
@@ -832,30 +884,6 @@ NetReader::ParseResult NetReader::parse(std::istream& infile) {
     }
 
     return result;
-}
-
-void NetReader::parseParameterLine(const std::string& line, ParseResult& result) {
-    // Format: <index> <name> <expression...>
-    // Example: "1 NA 6.02e+23" or "2 k2 2*k1"
-    auto [name, exprText] = extractParameterNameAndExpression(line);
-    const auto expr = parseNetParameterExpression(exprText);
-    const double value = expr.evaluate([&](const std::string& dep) {
-        const auto it = result.parameters.find(dep);
-        if (it != result.parameters.end()) {
-            return it->second;
-        }
-        if (dep == "_pi" || dep == "_PI") {
-            return 3.14159265358979323846;
-        }
-        if (dep == "_e") {
-            return 2.71828182845904523536;
-        }
-        throw std::runtime_error("Unknown parameter '" + dep + "' in .net file");
-    }, 0.0);
-    if (!std::isfinite(value)) {
-        throw std::runtime_error("Non-finite parameter value for '" + name + "'");
-    }
-    result.parameters[name] = value;
 }
 
 void NetReader::parseCompartmentLine(const std::string& line, ParseResult& result) {

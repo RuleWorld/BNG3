@@ -12,7 +12,7 @@
 #include "ast/ExpressionEval.hpp"
 #include "ast/Function.hpp"
 #include "ast/ParameterList.hpp"
-#include "parser/BNGAstVisitor.hpp"
+#include "parser/ParseBngl.hpp"
 
 using namespace bng::ast;
 using Catch::Matchers::WithinRel;

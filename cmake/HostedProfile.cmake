@@ -5,8 +5,8 @@
 
 include_guard(GLOBAL)
 
-set(BNG3_HOSTED_INITIAL_MEMORY "33554432" CACHE STRING
-    "Initial WebAssembly linear memory in bytes (default 32 MiB)")
+set(BNG3_HOSTED_INITIAL_MEMORY "8388608" CACHE STRING
+    "Initial WebAssembly linear memory in bytes (default 8 MiB; grows dynamically)")
 set(BNG3_HOSTED_MAXIMUM_MEMORY "268435456" CACHE STRING
     "Maximum WebAssembly linear memory in bytes (default 256 MiB)")
 set(BNG3_HOSTED_STACK_SIZE "2097152" CACHE STRING
@@ -16,8 +16,42 @@ option(BNG3_WASM_ENABLE_LTO "Enable LTO for hosted WASM targets" ON)
 option(BNG3_WASM_NATIVE_EXCEPTIONS
     "Use native WebAssembly exceptions (-fwasm-exceptions) for hosted Emscripten builds"
     ON)
+set(BNG3_WASM_ENABLE_CLOSURE "AUTO" CACHE STRING
+    "Run Closure Compiler (--closure=1) to minify Emscripten JS glue (AUTO/ON/OFF)")
+set_property(CACHE BNG3_WASM_ENABLE_CLOSURE PROPERTY STRINGS AUTO ON OFF)
 set(BNG3_WASM_OPT_LEVEL "-Oz" CACHE STRING
     "Optimization flag for hosted WASM targets (-Os or -Oz)")
+
+set(_BNG3_WASM_CLOSURE_AVAILABLE FALSE)
+if(EMSCRIPTEN AND NOT BNG3_WASM_ENABLE_CLOSURE STREQUAL "OFF")
+    set(_closure_probe_src "${CMAKE_BINARY_DIR}/bng3_closure_probe.c")
+    set(_closure_probe_out "${CMAKE_BINARY_DIR}/bng3_closure_probe.mjs")
+    file(WRITE "${_closure_probe_src}" "int bng3_probe(void) { return 0; }\n")
+    execute_process(
+        COMMAND "${CMAKE_C_COMPILER}" -Oz --closure=1 -sMODULARIZE=1 -sEXPORT_ES6=1
+            -sEXPORTED_FUNCTIONS=_bng3_probe "${_closure_probe_src}" -o "${_closure_probe_out}"
+        RESULT_VARIABLE _closure_probe_rc
+        OUTPUT_QUIET
+        ERROR_QUIET
+    )
+    file(REMOVE "${_closure_probe_src}" "${_closure_probe_out}" "${CMAKE_BINARY_DIR}/bng3_closure_probe.wasm")
+    if(_closure_probe_rc EQUAL 0)
+        set(_BNG3_WASM_CLOSURE_AVAILABLE TRUE)
+        message(STATUS "BNG3 WASM Closure Compiler (--closure=1): enabled")
+    elseif(BNG3_WASM_ENABLE_CLOSURE STREQUAL "ON")
+        message(FATAL_ERROR "BNG3_WASM_ENABLE_CLOSURE=ON but Emscripten Closure Compiler probe failed")
+    else()
+        message(STATUS "BNG3 WASM Closure Compiler (--closure=1): unavailable, using default JS minifier")
+    endif()
+endif()
+
+function(bng3_apply_hosted_wasm_no_rtti target_name)
+    if(EMSCRIPTEN)
+        target_compile_options(${target_name} PRIVATE
+            $<$<COMPILE_LANGUAGE:CXX>:-fno-rtti>
+        )
+    endif()
+endfunction()
 
 function(bng3_apply_hosted_compile_flags target_name)
     target_compile_definitions(${target_name} PUBLIC BNG3_HOSTED_PROFILE=1)
@@ -43,7 +77,11 @@ endfunction()
 
 function(bng3_apply_hosted_wasm_size_flags target_name)
     if(EMSCRIPTEN)
-        target_compile_options(${target_name} PRIVATE ${BNG3_WASM_OPT_LEVEL})
+        target_compile_options(${target_name} PRIVATE
+            ${BNG3_WASM_OPT_LEVEL}
+            -fvisibility=hidden
+            $<$<COMPILE_LANGUAGE:CXX>:-fvisibility-inlines-hidden>
+        )
         if(BNG3_WASM_NATIVE_EXCEPTIONS)
             target_compile_options(${target_name} PRIVATE
                 $<$<COMPILE_LANGUAGE:CXX>:-fwasm-exceptions>
@@ -120,6 +158,12 @@ function(bng3_configure_wasm_executable target_name)
         "-sEXPORTED_FUNCTIONS=${_exported_functions_csv}"
         "-sEXPORTED_RUNTIME_METHODS=HEAPU8,HEAPU32,HEAPF64"
     )
+    if(_BNG3_WASM_CLOSURE_AVAILABLE)
+        target_link_options(${target_name} PRIVATE "--closure=1")
+    endif()
+    if(BNG3_WASM_ENABLE_LTO)
+        target_link_options(${target_name} PRIVATE "-Wl,-mllvm,-enable-merge-functions")
+    endif()
     if(BNG3_WASM_NATIVE_EXCEPTIONS AND BNG3_WASM_ENABLE_LTO)
         # Ensure wasm-ld LTO codegen runs WasmEH preparation even on Emscripten
         # toolchains (e.g., 6.0.x) that omit -mllvm -wasm-enable-eh on link.

@@ -2,9 +2,12 @@
 
 #include <algorithm>
 #include <cmath>
+#include <limits>
 #include <sstream>
 #include <stdexcept>
+#include <utility>
 
+#include "engine/DelayedSemanticsGuard.hpp"
 #include "io/JsonUtils.hpp"
 
 namespace bng::analysis {
@@ -36,7 +39,6 @@ std::vector<double> computeReactionFluxes(
     const auto coeffs = integrator.evaluateRateCoefficients(t, state.data());
     std::vector<double> fluxes(compiledRxns.size(), 0.0);
     for (std::size_t r = 0; r < compiledRxns.size(); ++r) {
-        if (compiledRxns[r].delay > 0.0) continue;
         double f = coeffs[r];
         if (!compiledRxns[r].isAbsoluteFlux) {
             for (const std::size_t ri : compiledRxns[r].reactantIndices) {
@@ -107,7 +109,10 @@ DenseMatrix buildReducedDiffusion(
     const std::size_t r = sub.reducedDim;
     const std::size_t nR = fluxes.size();
     DenseMatrix D_I(r, r, 0.0);
-    const double invV = (volume > 0.0) ? (1.0 / volume) : 1.0;
+    if (!std::isfinite(volume) || volume <= 0.0) {
+        throw std::invalid_argument("LnaAnalyzer: volume must be finite and positive");
+    }
+    const double invV = 1.0 / volume;
     for (std::size_t rxn = 0; rxn < nR; ++rxn) {
         const double v = std::abs(fluxes[rxn]) * invV;
         if (v == 0.0) continue;
@@ -136,6 +141,7 @@ LnaResult LnaAnalyzer::analyzeAtState(
         throw std::runtime_error("LnaAnalyzer: state size does not match species count");
     }
 
+    engine::requireNoDelayedSemantics(model, network, "LnaAnalyzer");
     engine::OdeIntegrator integrator(model, network);
     const auto& compiledRxns = integrator.getCompiledReactions();
     const auto& fixedSpecies = integrator.getFixedSpecies();
@@ -177,7 +183,7 @@ LnaResult LnaAnalyzer::analyzeAtState(
     const auto eigs = DenseLinAlg::francisQrEigen(res.reducedJacobian);
     res.isStable = !eigs.empty();
     for (const auto& lam : eigs) {
-        if (!std::isfinite(lam.real()) || lam.real() >= -1e-12) {
+        if (!std::isfinite(lam.real()) || lam.real() >= 0.0) {
             res.isStable = false;
             break;
         }
@@ -247,6 +253,7 @@ LnaResult LnaAnalyzer::analyzeSteadyState(
     const ast::Model& model,
     const engine::GeneratedNetwork& network,
     const LnaOptions& options) {
+    engine::requireNoDelayedSemantics(model, network, "LnaAnalyzer");
     engine::GeneratedNetwork netCopy = network;
     netCopy.resetSimulationSession();
     engine::OdeIntegrator integrator(model, netCopy);
@@ -270,8 +277,19 @@ LnaTimeCourseResult LnaAnalyzer::analyzeTimeCourse(
     const engine::OdeResult& odeResult,
     const LnaOptions& options) {
     const std::size_t nS = network.species.size();
-    const std::size_t nT = std::min(odeResult.timePoints.size(), odeResult.concentrations.size());
+    const std::size_t nT = odeResult.timePoints.size();
+    if (nT != odeResult.concentrations.size()) {
+        throw std::runtime_error("LnaAnalyzer: time and concentration lengths differ");
+    }
+    for (std::size_t i = 0; i < nT; ++i) {
+        if (odeResult.concentrations[i].size() != nS ||
+            !std::isfinite(odeResult.timePoints[i]) ||
+            (i && odeResult.timePoints[i] < odeResult.timePoints[i - 1])) {
+            throw std::runtime_error("LnaAnalyzer: invalid trajectory dimensions or times");
+        }
+    }
 
+    engine::requireNoDelayedSemantics(model, network, "LnaAnalyzer");
     engine::OdeIntegrator integrator(model, network);
     const auto& compiledRxns = integrator.getCompiledReactions();
     const auto& fixedSpecies = integrator.getFixedSpecies();
@@ -324,31 +342,40 @@ LnaTimeCourseResult LnaAnalyzer::analyzeTimeCourse(
         }
         const auto& y0 = odeResult.concentrations[k - 1];
         const auto& y1 = odeResult.concentrations[k];
-        std::vector<double> yMid(nS, 0.0);
-        for (std::size_t i = 0; i < nS; ++i) yMid[i] = 0.5 * (y0[i] + y1[i]);
-
-        const DenseMatrix A0 = buildReducedJacobian(computeFullJacobian(integrator, nS, t0, y0, options.jacobianStep), sub);
-        const DenseMatrix D0 = buildReducedDiffusion(N, computeReactionFluxes(integrator, t0, y0), sub, options.volume);
-        const DenseMatrix Am = buildReducedJacobian(computeFullJacobian(integrator, nS, 0.5 * (t0 + t1), yMid, options.jacobianStep), sub);
-        const DenseMatrix Dm = buildReducedDiffusion(N, computeReactionFluxes(integrator, 0.5 * (t0 + t1), yMid), sub, options.volume);
-        const DenseMatrix A1 = buildReducedJacobian(computeFullJacobian(integrator, nS, t1, y1, options.jacobianStep), sub);
-        const DenseMatrix D1 = buildReducedDiffusion(N, computeReactionFluxes(integrator, t1, y1), sub, options.volume);
-
-        // Estimate spectral radius for sub-stepping stability
+        // Interpolate the supplied mean trajectory at each RK stage, including
+        // internal substeps. Replaying the whole interval per step changes D(t).
+        const auto coefficients = [&](double fraction) {
+            const double t = t0 + fraction * dtTotal;
+            std::vector<double> y(nS);
+            for (std::size_t i = 0; i < nS; ++i) {
+                y[i] = (1.0 - fraction) * y0[i] + fraction * y1[i];
+            }
+            return std::make_pair(
+                buildReducedJacobian(computeFullJacobian(integrator, nS, t, y, options.jacobianStep), sub),
+                buildReducedDiffusion(N, computeReactionFluxes(integrator, t, y), sub, options.volume));
+        };
+        const auto mid = coefficients(0.5);
         double maxNorm = 0.0;
-        for (const double v : Am.data) maxNorm += std::abs(v);
-        const std::size_t nSub = std::max<std::size_t>(1, static_cast<std::size_t>(std::ceil(dtTotal * maxNorm * 2.0)));
+        for (const double v : mid.first.data) maxNorm += std::abs(v);
+        const double steps = std::ceil(dtTotal * maxNorm * 2.0);
+        if (!std::isfinite(steps) || steps >= static_cast<double>(std::numeric_limits<std::size_t>::max())) {
+            throw std::runtime_error("LnaAnalyzer: invalid covariance integration step count");
+        }
+        const std::size_t nSub = std::max<std::size_t>(1, static_cast<std::size_t>(steps));
         const double dt = dtTotal / static_cast<double>(nSub);
-
+        auto start = coefficients(0.0);
         for (std::size_t step = 0; step < nSub; ++step) {
-            const DenseMatrix k1 = rhsLyap(A0, D0, SigmaI);
+            const auto middle = nSub == 1 ? mid : coefficients((step + 0.5) / nSub);
+            auto end = coefficients(static_cast<double>(step + 1) / nSub);
+            const DenseMatrix k1 = rhsLyap(start.first, start.second, SigmaI);
             DenseMatrix S2(r, r), S3(r, r), S4(r, r);
             for (std::size_t m = 0; m < r * r; ++m) S2.data[m] = SigmaI.data[m] + 0.5 * dt * k1.data[m];
-            const DenseMatrix k2 = rhsLyap(Am, Dm, S2);
+            const DenseMatrix k2 = rhsLyap(middle.first, middle.second, S2);
             for (std::size_t m = 0; m < r * r; ++m) S3.data[m] = SigmaI.data[m] + 0.5 * dt * k2.data[m];
-            const DenseMatrix k3 = rhsLyap(Am, Dm, S3);
+            const DenseMatrix k3 = rhsLyap(middle.first, middle.second, S3);
             for (std::size_t m = 0; m < r * r; ++m) S4.data[m] = SigmaI.data[m] + dt * k3.data[m];
-            const DenseMatrix k4 = rhsLyap(A1, D1, S4);
+            const DenseMatrix k4 = rhsLyap(end.first, end.second, S4);
+            start = std::move(end);
             for (std::size_t m = 0; m < r * r; ++m) {
                 SigmaI.data[m] += (dt / 6.0) * (k1.data[m] + 2.0 * k2.data[m] + 2.0 * k3.data[m] + k4.data[m]);
             }

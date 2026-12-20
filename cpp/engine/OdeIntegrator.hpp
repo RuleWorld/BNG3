@@ -130,6 +130,10 @@ public:
     // before ordinary mass-action species factors are applied. This supports
     // independent parity checks of the runtime expression evaluator.
     std::vector<double> evaluateRateCoefficients(double t, const double* y) const;
+    // Direct-method analyses need discrete rate laws and availability checks,
+    // including for absolute fluxes. The output buffer is reused between events.
+    void evaluateSsaPropensities(double time, const std::vector<double>& state,
+                                std::vector<double>& propensities) const;
     // CVODE integrates a scaled state to keep very small SBML amounts and
     // very large converted rate constants numerically well-conditioned.
     void cvodeDerivs(double t, const double* y, double* dydt) const;

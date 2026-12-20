@@ -307,6 +307,35 @@ ConservedSubspaceResult DenseLinAlg::conservedSubspace(
     return res;
 }
 
+namespace {
+
+double maxMagnitude(const DenseMatrix& a) {
+    double scale = 0.0;
+    for (double v : a.data) {
+        if (!std::isfinite(v)) throw std::invalid_argument("Expected finite matrix entries");
+        scale = std::max(scale, std::abs(v));
+    }
+    return scale;
+}
+
+// Equilibrate each equation together with its right-hand side. Testing a
+// pivot against a global matrix norm would conflate unrelated row units.
+bool scaleEquations(DenseMatrix& matrix, std::vector<double>* rhs = nullptr) {
+    for (std::size_t i = 0; i < matrix.rows; ++i) {
+        double scale = 0.0;
+        for (std::size_t j = 0; j < matrix.rows; ++j) {
+            if (!std::isfinite(matrix(i, j))) return false;
+            scale = std::max(scale, std::abs(matrix(i, j)));
+        }
+        if (scale == 0.0) return false;
+        for (std::size_t j = 0; j < matrix.cols; ++j) matrix(i, j) /= scale;
+        if (rhs) (*rhs)[i] /= scale;
+    }
+    return true;
+}
+
+} // namespace
+
 bool DenseLinAlg::trySolveLU(const DenseMatrix& A, const std::vector<double>& b, std::vector<double>& x) {
     if (A.rows != A.cols || A.rows != b.size()) {
         return false;
@@ -317,8 +346,10 @@ bool DenseLinAlg::trySolveLU(const DenseMatrix& A, const std::vector<double>& b,
         return true;
     }
 
+    constexpr double pivotTol = std::numeric_limits<double>::epsilon();
     DenseMatrix M = A;
     std::vector<double> rhs = b;
+    if (!scaleEquations(M, &rhs)) return false;
 
     for (std::size_t k = 0; k < n; ++k) {
         double maxVal = std::abs(M(k, k));
@@ -330,7 +361,7 @@ bool DenseLinAlg::trySolveLU(const DenseMatrix& A, const std::vector<double>& b,
                 maxRow = i;
             }
         }
-        if (maxVal < 1e-15) {
+        if (maxVal <= pivotTol) {
             return false;
         }
         if (maxRow != k) {
@@ -356,7 +387,7 @@ bool DenseLinAlg::trySolveLU(const DenseMatrix& A, const std::vector<double>& b,
         for (std::size_t j = idx + 1; j < n; ++j) {
             sum -= M(idx, j) * x[j];
         }
-        if (std::abs(M(idx, idx)) < 1e-15) {
+        if (std::abs(M(idx, idx)) <= pivotTol) {
             return false;
         }
         x[idx] = sum / M(idx, idx);
@@ -378,11 +409,13 @@ bool DenseLinAlg::invertMatrix(const DenseMatrix& A, DenseMatrix& invOut) {
     invOut = DenseMatrix(n, n, 0.0);
     if (n == 0) return true;
 
+    constexpr double pivotTol = std::numeric_limits<double>::epsilon();
     DenseMatrix aug(n, 2 * n, 0.0);
     for (std::size_t i = 0; i < n; ++i) {
         for (std::size_t j = 0; j < n; ++j) aug(i, j) = A(i, j);
         aug(i, n + i) = 1.0;
     }
+    if (!scaleEquations(aug)) return false;
 
     for (std::size_t k = 0; k < n; ++k) {
         double maxVal = std::abs(aug(k, k));
@@ -394,7 +427,7 @@ bool DenseLinAlg::invertMatrix(const DenseMatrix& A, DenseMatrix& invOut) {
                 maxRow = i;
             }
         }
-        if (maxVal < 1e-15) return false;
+        if (maxVal <= pivotTol) return false;
         if (maxRow != k) {
             for (std::size_t j = 0; j < 2 * n; ++j) {
                 std::swap(aug(k, j), aug(maxRow, j));
@@ -431,20 +464,18 @@ void DenseLinAlg::qrDecomposition(const DenseMatrix& A, DenseMatrix& Q, DenseMat
     for (std::size_t k = 0; k < limit; ++k) {
         double normX = 0.0;
         for (std::size_t i = k; i < m; ++i) {
-            normX += R(i, k) * R(i, k);
+            normX = std::hypot(normX, R(i, k));
         }
-        normX = std::sqrt(normX);
-        if (normX < 1e-15) continue;
+        if (normX == 0.0) continue;
 
         const double alpha = (R(k, k) >= 0.0) ? -normX : normX;
         std::vector<double> v(m - k, 0.0);
-        v[0] = R(k, k) - alpha;
+        v[0] = R(k, k) / normX - alpha / normX;
         for (std::size_t i = k + 1; i < m; ++i) {
-            v[i - k] = R(i, k);
+            v[i - k] = R(i, k) / normX;
         }
         double vNorm2 = 0.0;
         for (double val : v) vNorm2 += val * val;
-        if (vNorm2 < 1e-30) continue;
 
         for (std::size_t j = k; j < n; ++j) {
             double dot = 0.0;
@@ -478,6 +509,11 @@ SvdResult DenseLinAlg::svd(const DenseMatrix& A, double tol) {
     // If m < n, compute SVD of A^T and swap U/V.
     const bool transposed = (A.rows < A.cols);
     DenseMatrix W = transposed ? A.transpose() : A;
+    // Keep column dot products in range regardless of the input units.
+    const double scale = maxMagnitude(W);
+    if (scale > 0.0) {
+        for (double& v : W.data) v /= scale;
+    }
     const std::size_t m = W.rows;
     const std::size_t n = W.cols;
 
@@ -495,14 +531,14 @@ SvdResult DenseLinAlg::svd(const DenseMatrix& A, double tol) {
                     aqq += wq * wq;
                     apq += wp * wq;
                 }
-                if (std::abs(apq) <= 1e-14 * std::sqrt(std::max(app * aqq, 1e-30))) {
+                if (std::abs(apq) <= 1e-14 * std::sqrt(app) * std::sqrt(aqq)) {
                     continue;
                 }
                 converged = false;
                 const double tau = (aqq - app) / (2.0 * apq);
                 const double t = (tau >= 0.0)
-                    ? (1.0 / (tau + std::sqrt(1.0 + tau * tau)))
-                    : (-1.0 / (-tau + std::sqrt(1.0 + tau * tau)));
+                    ? (1.0 / (tau + std::hypot(1.0, tau)))
+                    : (-1.0 / (-tau + std::hypot(1.0, tau)));
                 const double c = 1.0 / std::sqrt(1.0 + t * t);
                 const double s = t * c;
 
@@ -542,9 +578,9 @@ SvdResult DenseLinAlg::svd(const DenseMatrix& A, double tol) {
     std::vector<double> Ssorted(n, 0.0);
     for (std::size_t j = 0; j < n; ++j) {
         const std::size_t src = order[j];
-        Ssorted[j] = sigma[src];
+        Ssorted[j] = sigma[src] * scale;
         for (std::size_t i = 0; i < n; ++i) Vsorted(i, j) = V(i, src);
-        if (sigma[src] > 1e-14) {
+        if (sigma[src] > 0.0) {
             for (std::size_t i = 0; i < m; ++i) {
                 U(i, j) = W(i, src) / sigma[src];
             }
@@ -587,7 +623,7 @@ SvdResult DenseLinAlg::svd(const DenseMatrix& A, double tol) {
     }
     res.singularValues = std::move(Ssorted);
     const double sMax = res.singularValues.empty() ? 0.0 : res.singularValues.front();
-    const double cutoff = tol * std::max(1.0, sMax);
+    const double cutoff = tol * sMax;
     res.rank = 0;
     for (double s : res.singularValues) {
         if (s > cutoff) ++res.rank;
@@ -612,26 +648,28 @@ EigenSymmetricResult DenseLinAlg::jacobiEigen(const DenseMatrix& A, int maxSweep
     }
     DenseMatrix V = DenseMatrix::identity(n);
 
-    for (int sweep = 0; sweep < maxSweeps; ++sweep) {
+    const double tolerance = std::numeric_limits<double>::epsilon() * maxMagnitude(M);
+    for (int sweep = 0; ; ++sweep) {
         double offMax = 0.0;
         for (std::size_t p = 0; p < n; ++p) {
             for (std::size_t q = p + 1; q < n; ++q) {
                 offMax = std::max(offMax, std::abs(M(p, q)));
             }
         }
-        if (offMax < 1e-14) break;
+        if (offMax <= tolerance) break;
+        if (sweep >= maxSweeps) throw std::runtime_error("Jacobi eigensolver did not converge");
 
         for (std::size_t p = 0; p < n; ++p) {
             for (std::size_t q = p + 1; q < n; ++q) {
                 const double apq = M(p, q);
-                if (std::abs(apq) < 1e-16) continue;
+                if (std::abs(apq) <= tolerance) continue;
 
                 const double app = M(p, p);
                 const double aqq = M(q, q);
                 const double tau = (aqq - app) / (2.0 * apq);
                 const double t = (tau >= 0.0)
-                    ? (1.0 / (tau + std::sqrt(1.0 + tau * tau)))
-                    : (-1.0 / (-tau + std::sqrt(1.0 + tau * tau)));
+                    ? (1.0 / (tau + std::hypot(1.0, tau)))
+                    : (-1.0 / (-tau + std::hypot(1.0, tau)));
                 const double c = 1.0 / std::sqrt(1.0 + t * t);
                 const double s = t * c;
 
@@ -718,25 +756,16 @@ void hessenbergReduction(DenseMatrix& H, DenseMatrix& U) {
             f /= h;
             for (std::size_t j = m; j < n; ++j) H(i, j) -= f * ort[j];
         }
-        ort[m] = scale * ort[m];
+        // Accumulate U <- U (I - ort ort^T / h) before clearing the
+        // subdiagonal. The discarded entries cannot recover the reflector.
+        for (std::size_t i = 0; i < n; ++i) {
+            double f = 0.0;
+            for (std::size_t j = m; j < n; ++j) f += U(i, j) * ort[j];
+            f /= h;
+            for (std::size_t j = m; j < n; ++j) U(i, j) -= f * ort[j];
+        }
         H(m, m - 1) = scale * g;
         for (std::size_t i = m + 1; i < n; ++i) H(i, m - 1) = 0.0;
-    }
-
-    // Accumulate similarity transformations into U
-    for (std::size_t m = n - 1; m-- > 1;) {
-        if (H(m, m - 1) != 0.0) {
-            for (std::size_t i = m + 1; i < n; ++i) ort[i] = H(i, m - 1);
-            for (std::size_t j = m; j < n; ++j) {
-                double g = 0.0;
-                for (std::size_t i = m; i < n; ++i) g += ort[i] * U(i, j);
-                g = (g / ort[m]) / H(m, m - 1);
-                for (std::size_t i = m; i < n; ++i) U(i, j) += g * ort[i];
-            }
-        }
-    }
-    for (std::size_t i = 0; i < n; ++i) {
-        for (std::size_t j = 0; j + 1 < i; ++j) H(i, j) = 0.0;
     }
 }
 
@@ -881,7 +910,7 @@ RealSchurResult DenseLinAlg::francisQrSchur(const DenseMatrix& A, int maxIter) {
                 }
             }
             ++iter;
-            if (iter > maxIter) break;
+            if (iter > maxIter) throw std::runtime_error("Francis QR did not converge");
 
             // Look for two consecutive small sub-diagonal elements
             int m = n - 2;
@@ -1027,7 +1056,7 @@ DenseMatrix DenseLinAlg::solveLyapunov(const DenseMatrix& A, const DenseMatrix& 
     if (n == 0) return DenseMatrix(0, 0);
     if (n == 1) {
         const double denom = 2.0 * A(0, 0);
-        if (std::abs(denom) < 1e-15) {
+        if (denom == 0.0) {
             throw std::runtime_error("solveLyapunov singular 1x1 system");
         }
         return DenseMatrix(1, 1, -Q(0, 0) / denom);

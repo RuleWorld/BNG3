@@ -98,7 +98,6 @@ public:
     static ParseResult parseString(const std::string& text);
 
 private:
-    static void parseParameterLine(const std::string& line, ParseResult& result);
     static void parseCompartmentLine(const std::string& line, ParseResult& result);
     static void parseSpeciesLine(const std::string& line, std::vector<std::pair<std::string, std::string>>& species);
     static void parseReactionLine(const std::string& line, std::vector<std::string>& reactions);

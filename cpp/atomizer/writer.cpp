@@ -727,20 +727,23 @@ std::optional<std::string> reaction_rate_expression(
             return missing_kinetic_rate_fallback();
         }
     }
+    std::set<std::string> local_param_amt;
+    const auto& param_amt = cached_parameter_amt_names(model, local_param_amt);
+    std::set<std::string> local_reserved_amt;
+    const auto& reserved_amt = cached_reserved_model_amt_names(model, local_reserved_amt);
+
     BnglFunctionContext ctx;
     ctx.function_title = std::string(reaction_id);
     for (const auto& [cid, _] : model.compartments) {
         ctx.compartments.push_back(cid);
     }
-    for (const auto& [pid, _] : model.parameters) {
-        ctx.parameter_names.push_back(pid);
-    }
+    ctx.parameter_names.assign(param_amt.begin(), param_amt.end());
     ctx.assignment_rule_variables = assignment_rule_variables;
     ctx.observable_converted_rules = observable_converted_rules;
     ctx.species_with_conc_functions = species_with_conc_functions;
     ctx.sbml_to_bngl_id = sbml_to_bngl_id;
     ctx.rate_rule_variables = rate_rule_variables;
-    ctx.reserved_amt_names = _reserved_model_names(model);
+    ctx.reserved_amt_names = reserved_amt;
     ctx.protected_names = _protected_math_names(model);
     return bngl_function(prepared_math, ctx);
 }
@@ -3482,11 +3485,15 @@ std::vector<std::string> write_functions(
             }
         }
     }
-    std::set<std::string> reserved_names = _reserved_model_names(model);
+    std::set<std::string> local_reserved_names;
+    const auto& reserved_names = cached_reserved_model_names(model, local_reserved_names);
+    std::set<std::string> local_reserved_amt;
+    const auto& reserved_amt = cached_reserved_model_amt_names(model, local_reserved_amt);
+    std::set<std::string> local_param_amt;
+    const auto& param_amt = cached_parameter_amt_names(model, local_param_amt);
     std::vector<std::string> all_compartment_ids;
     for (const auto& [cid, _] : model.compartments) all_compartment_ids.push_back(cid);
-    std::vector<std::string> all_parameter_names;
-    for (const auto& [pid, _] : model.parameters) all_parameter_names.push_back(pid);
+    std::vector<std::string> all_parameter_amt_names(param_amt.begin(), param_amt.end());
 
     std::set<std::string> species_map_keys;
     for (const auto& [k, _] : species_map) species_map_keys.insert(k);
@@ -3559,13 +3566,13 @@ std::vector<std::string> write_functions(
         BnglFunctionContext ctx;
         ctx.function_title = std::string(title);
         ctx.compartments = all_compartment_ids;
-        ctx.parameter_names = all_parameter_names;
+        ctx.parameter_names = all_parameter_amt_names;
         ctx.assignment_rule_variables = assignment_rule_variables;
         ctx.observable_converted_rules = obs_converted;
         ctx.species_with_conc_functions = concentration_names;
         ctx.sbml_to_bngl_id = species_map;
         ctx.rate_rule_variables = rate_rule_variables;
-        ctx.reserved_amt_names = reserved_names;
+        ctx.reserved_amt_names = reserved_amt;
         ctx.protected_names = protected_names;
         return ctx;
     };
@@ -6178,6 +6185,21 @@ int lower_bounded_event_state_delays(SBMLModel& model, double t_end) {
         return std::nullopt;
     };
 
+    auto has_constant_compartment = [&](const SBMLSpecies& sp) -> bool {
+        if (sp.has_only_substance_units) return true;
+        auto cit = model.compartments.find(sp.compartment);
+        if (cit == model.compartments.end() || !cit->second.constant ||
+            cit->second.size == 0.0 ||
+            initial_assignment_targets.count(sp.compartment) > 0 ||
+            event_targets.count(sp.compartment) > 0) {
+            return false;
+        }
+        for (const auto& r : model.rules) {
+            if (r.variable.has_value() && *r.variable == sp.compartment) return false;
+        }
+        return true;
+    };
+
     initial_expression = [&](std::string_view expression,
                              bool require_immutable_symbols) -> std::optional<double> {
         std::string expanded = inline_sbml_functions(expression, model.function_definitions);
@@ -6200,7 +6222,8 @@ int lower_bounded_event_state_delays(SBMLModel& model, double t_end) {
                     return cit->second.constant ? std::optional<double>(cit->second.size) : std::nullopt;
                 }
                 if (auto sit = model.species.find(id); sit != model.species.end()) {
-                    return sit->second.constant ? initial_value(id) : std::nullopt;
+                    return (sit->second.constant && has_constant_compartment(sit->second))
+                        ? initial_value(id) : std::nullopt;
                 }
                 return std::nullopt;
             }
@@ -6410,6 +6433,10 @@ int lower_bounded_event_state_delays(SBMLModel& model, double t_end) {
         auto sit = model.species.find(target);
         if (sit == model.species.end()) return std::nullopt;
         const auto& sp = sit->second;
+        // A concentration species (hasOnlySubstanceUnits=false) in a non-constant
+        // compartment changes concentration as amount / C(t) even when no reactions
+        // modify its amount or boundaryCondition=true.
+        if (!has_constant_compartment(sp)) return std::nullopt;
         if (sp.constant || sp.boundary_condition) return std::make_pair(*initial, 0.0);
         if ((sp.conversion_factor.has_value() && !sp.conversion_factor->empty()) ||
             (model.conversion_factor.has_value() && !model.conversion_factor->empty())) {
@@ -6453,15 +6480,6 @@ int lower_bounded_event_state_delays(SBMLModel& model, double t_end) {
         if (!found) return std::make_pair(*initial, 0.0);
         if (!sp.has_only_substance_units) {
             auto cit = model.compartments.find(sp.compartment);
-            if (cit == model.compartments.end() || !cit->second.constant ||
-                cit->second.size == 0.0 ||
-                initial_assignment_targets.count(sp.compartment) > 0 ||
-                event_targets.count(sp.compartment) > 0) {
-                return std::nullopt;
-            }
-            for (const auto& r : model.rules) {
-                if (r.variable.has_value() && *r.variable == sp.compartment) return std::nullopt;
-            }
             net_amount_rate /= cit->second.size;
         }
         if (!std::isfinite(net_amount_rate)) return std::nullopt;

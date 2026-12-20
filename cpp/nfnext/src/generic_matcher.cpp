@@ -383,6 +383,50 @@ void enumerateNodeSiteMapsWithSpec(const PatternIR::Node& node,
         return;
     }
 
+    // Fast path for 2 mentioned sites (common in bivalent molecules like R(l,l), Lig(l,l)).
+    if (spec.mentioned.size() == 2) {
+        const std::uint16_t p0 = spec.mentioned[0];
+        const std::uint16_t p1 = spec.mentioned[1];
+        const bool pin0 = pinned_site.has_value() && pinned_site->first == p0;
+        const bool pin1 = pinned_site.has_value() && pinned_site->first == p1;
+        if (pin0 && pin1) {
+            on_map(site_map, total_sites);
+            return;
+        }
+        if (pin0) {
+            for (const std::uint16_t c1 : spec.same_name_sites[p1]) {
+                if (used[c1]) continue;
+                if (!concreteSiteSatisfiesAtOffset(node, spec, p1, c1, base_offset, state)) continue;
+                site_map[p1] = c1;
+                on_map(site_map, total_sites);
+            }
+            return;
+        }
+        if (pin1) {
+            for (const std::uint16_t c0 : spec.same_name_sites[p0]) {
+                if (used[c0]) continue;
+                if (!concreteSiteSatisfiesAtOffset(node, spec, p0, c0, base_offset, state)) continue;
+                site_map[p0] = c0;
+                on_map(site_map, total_sites);
+            }
+            return;
+        }
+        for (const std::uint16_t c0 : spec.same_name_sites[p0]) {
+            if (used[c0]) continue;
+            if (!concreteSiteSatisfiesAtOffset(node, spec, p0, c0, base_offset, state)) continue;
+            site_map[p0] = c0;
+            used[c0] = 1;
+            for (const std::uint16_t c1 : spec.same_name_sites[p1]) {
+                if (used[c1]) continue;
+                if (!concreteSiteSatisfiesAtOffset(node, spec, p1, c1, base_offset, state)) continue;
+                site_map[p1] = c1;
+                on_map(site_map, total_sites);
+            }
+            used[c0] = 0;
+        }
+        return;
+    }
+
     struct Rec {
         const PatternIR::Node& node;
         const NodeSiteSpec& spec;
@@ -418,29 +462,27 @@ void enumerateNodeSiteMapsWithSpec(const PatternIR::Node& node,
 }
 
 inline bool exactBondMapped(const PatternIR::Bond& bond,
-                            const std::vector<ParticleId>& assignment,
-                            const std::vector<std::vector<std::uint16_t>>& site_maps,
+                            const ParticleId* assignment,
+                            const std::uint16_t* flat_site_maps,
+                            const std::uint16_t* site_map_offsets,
                             bool use_site_maps,
                             const GenericGraphState& state) noexcept {
-    const std::uint16_t s1 = use_site_maps && bond.first < site_maps.size() &&
-                                     bond.first_site < site_maps[bond.first].size()
-                                 ? site_maps[bond.first][bond.first_site]
-                                 : static_cast<std::uint16_t>(bond.first_site);
-    const std::uint16_t s2 = use_site_maps && bond.second < site_maps.size() &&
-                                     bond.second_site < site_maps[bond.second].size()
-                                 ? site_maps[bond.second][bond.second_site]
-                                 : static_cast<std::uint16_t>(bond.second_site);
+    const std::uint16_t s1 = use_site_maps
+        ? flat_site_maps[site_map_offsets[bond.first] + bond.first_site]
+        : static_cast<std::uint16_t>(bond.first_site);
+    const std::uint16_t s2 = use_site_maps
+        ? flat_site_maps[site_map_offsets[bond.second] + bond.second_site]
+        : static_cast<std::uint16_t>(bond.second_site);
     const auto first = state.bondAtSlot(assignment[bond.first].index, s1);
-    if (first.particle != assignment[bond.second] || first.site != s2) return false;
-    const auto second = state.bondAtSlot(assignment[bond.second].index, s2);
-    return second.particle == assignment[bond.first] && second.site == s1;
+    return first.particle == assignment[bond.second] && first.site == s2;
 }
 
 bool partialTopologyMatchesForNode(const PatternIR& pattern,
                                    std::size_t current_node,
-                                   const std::vector<std::uint8_t>& assigned,
-                                   const std::vector<ParticleId>& assignment,
-                                   const std::vector<std::vector<std::uint16_t>>& site_maps,
+                                   const std::uint8_t* assigned,
+                                   const ParticleId* assignment,
+                                   const std::uint16_t* flat_site_maps,
+                                   const std::uint16_t* site_map_offsets,
                                    bool use_site_maps,
                                    const GenericGraphState& state,
                                    const ModelIR& model,
@@ -448,24 +490,30 @@ bool partialTopologyMatchesForNode(const PatternIR& pattern,
     for (const auto& bond : pattern.bonds) {
         if (bond.first != current_node && bond.second != current_node) continue;
         if (!assigned[bond.first] || !assigned[bond.second]) continue;
-        if (!exactBondMapped(bond, assignment, site_maps, use_site_maps, state)) return false;
+        if (!exactBondMapped(bond, assignment, flat_site_maps, site_map_offsets, use_site_maps, state)) return false;
     }
-    for (const auto& constraint : pattern.molecularity) {
-        if (constraint.left != current_node && constraint.right != current_node) continue;
-        if (!assigned[constraint.left] || !assigned[constraint.right]) continue;
-        const bool same = state.sameComplex(assignment[constraint.left], assignment[constraint.right]);
-        if ((constraint.kind == MolecularityKind::SameComplex && !same) ||
-            (constraint.kind == MolecularityKind::DifferentComplex && same)) return false;
+    if (!pattern.molecularity.empty()) {
+        for (const auto& constraint : pattern.molecularity) {
+            if (constraint.left != current_node && constraint.right != current_node) continue;
+            if (!assigned[constraint.left] || !assigned[constraint.right]) continue;
+            const bool same = state.sameComplex(assignment[constraint.left], assignment[constraint.right]);
+            if ((constraint.kind == MolecularityKind::SameComplex && !same) ||
+                (constraint.kind == MolecularityKind::DifferentComplex && same)) return false;
+        }
     }
-    for (const auto& pair : pattern.connected_to) {
-        if (pair.first != current_node && pair.second != current_node) continue;
-        if (!assigned[pair.first] || !assigned[pair.second]) continue;
-        if (!state.sameComplex(assignment[pair.first], assignment[pair.second])) return false;
+    if (!pattern.connected_to.empty()) {
+        for (const auto& pair : pattern.connected_to) {
+            if (pair.first != current_node && pair.second != current_node) continue;
+            if (!assigned[pair.first] || !assigned[pair.second]) continue;
+            if (!state.sameComplex(assignment[pair.first], assignment[pair.second])) return false;
+        }
     }
-    for (const auto& sc : pattern.species_compartments) {
-        if (sc.first != current_node) continue;
-        const auto comp = complexSpeciesCompartment(state, model, assignment[current_node], scratch);
-        if (!comp.has_value() || *comp != sc.second) return false;
+    if (!pattern.species_compartments.empty()) {
+        for (const auto& sc : pattern.species_compartments) {
+            if (sc.first != current_node) continue;
+            const auto comp = complexSpeciesCompartment(state, model, assignment[current_node], scratch);
+            if (!comp.has_value() || *comp != sc.second) return false;
+        }
     }
     return true;
 }
@@ -1088,7 +1136,9 @@ std::vector<Embedding> enumerateCore(const PatternIR& pattern,
                                      const GenericGraphState& state,
                                      const std::vector<ParticleId>* allowed_particles,
                                      bool stop_on_first,
-                                     std::size_t* count_only = nullptr) {
+                                     std::size_t* count_only = nullptr,
+                                     const std::vector<const MoleculeTypeIR*>* types_by_id = nullptr,
+                                     const std::vector<std::uint8_t>* type_has_dup = nullptr) {
     validatePatternOnly(pattern, model);
     const std::size_t n = pattern.nodes.size();
     std::vector<Embedding> matches;
@@ -1099,20 +1149,6 @@ std::vector<Embedding> enumerateCore(const PatternIR& pattern,
             matches.emplace_back();
         }
         return matches;
-    }
-
-    // Check if any node's molecule type has duplicate site names.
-    bool use_site_maps = false;
-    std::vector<const MoleculeTypeIR*> node_types(n, nullptr);
-    std::vector<bool> node_dup_sites(n, false);
-    std::vector<NodeSiteSpec> node_specs(n);
-    for (std::size_t u = 0; u < n; ++u) {
-        node_types[u] = findType(model, pattern.nodes[u].molecule_type);
-        if (node_types[u] && typeHasDuplicateSiteNames(*node_types[u])) {
-            node_dup_sites[u] = true;
-            use_site_maps = true;
-            node_specs[u] = buildNodeSiteSpec(pattern, u, *node_types[u]);
-        }
     }
 
     // Build optional per-type filtered allowed particle lists.
@@ -1129,35 +1165,6 @@ std::vector<Embedding> enumerateCore(const PatternIR& pattern,
         }
     }
 
-    // Build bond and same-complex adjacency for spanning-tree traversal order.
-    struct BondEdge {
-        std::size_t neighbor;
-        std::uint16_t my_site;
-        std::uint16_t neighbor_site;
-    };
-    std::vector<std::vector<BondEdge>> bond_adj(n);
-    std::vector<std::vector<std::size_t>> complex_adj(n);
-    for (const auto& b : pattern.bonds) {
-        if (b.first != b.second) {
-            bond_adj[b.first].push_back({b.second, static_cast<std::uint16_t>(b.first_site),
-                                         static_cast<std::uint16_t>(b.second_site)});
-            bond_adj[b.second].push_back({b.first, static_cast<std::uint16_t>(b.second_site),
-                                          static_cast<std::uint16_t>(b.first_site)});
-        }
-    }
-    for (const auto& c : pattern.molecularity) {
-        if (c.kind == MolecularityKind::SameComplex && c.left != c.right) {
-            complex_adj[c.left].push_back(c.right);
-            complex_adj[c.right].push_back(c.left);
-        }
-    }
-    for (const auto& p : pattern.connected_to) {
-        if (p.first != p.second) {
-            complex_adj[p.first].push_back(p.second);
-            complex_adj[p.second].push_back(p.first);
-        }
-    }
-
     auto candidatePoolSize = [&](std::size_t u) -> std::size_t {
         const TypeId t = pattern.nodes[u].molecule_type;
         if (allowed_particles != nullptr) {
@@ -1167,9 +1174,100 @@ std::vector<Embedding> enumerateCore(const PatternIR& pattern,
         return state.liveSlotsOfType(t).size();
     };
 
-    // Quick empty check: if any required type has 0 live particles, return empty immediately.
+    // Quick empty check BEFORE allocating specs or adjacency!
     for (std::size_t u = 0; u < n; ++u) {
         if (candidatePoolSize(u) == 0) return matches;
+    }
+
+    // Check if any node's molecule type has duplicate site names using cached metadata.
+    constexpr std::size_t kStackN = 16;
+    std::array<const MoleculeTypeIR*, kStackN> node_types_stack{};
+    std::vector<const MoleculeTypeIR*> node_types_heap;
+    const MoleculeTypeIR** node_types = node_types_stack.data();
+    std::array<std::uint8_t, kStackN> node_dup_stack{};
+    std::vector<std::uint8_t> node_dup_heap;
+    std::uint8_t* node_dup_sites = node_dup_stack.data();
+    std::array<std::uint16_t, kStackN> smap_off_stack{};
+    std::vector<std::uint16_t> smap_off_heap;
+    std::uint16_t* site_map_offsets = smap_off_stack.data();
+    if (n > kStackN) {
+        node_types_heap.assign(n, nullptr);
+        node_dup_heap.assign(n, 0);
+        smap_off_heap.assign(n, 0);
+        node_types = node_types_heap.data();
+        node_dup_sites = node_dup_heap.data();
+        site_map_offsets = smap_off_heap.data();
+    }
+
+    bool use_site_maps = false;
+    std::uint16_t total_smap_len = 0;
+    for (std::size_t u = 0; u < n; ++u) {
+        const TypeId tid = pattern.nodes[u].molecule_type;
+        const MoleculeTypeIR* mt = (types_by_id && tid < types_by_id->size())
+            ? (*types_by_id)[tid] : findType(model, tid);
+        node_types[u] = mt;
+        const bool dup = (type_has_dup && tid < type_has_dup->size())
+            ? ((*type_has_dup)[tid] != 0)
+            : (mt && typeHasDuplicateSiteNames(*mt));
+        if (dup) {
+            node_dup_sites[u] = 1;
+            use_site_maps = true;
+        }
+        site_map_offsets[u] = total_smap_len;
+        if (mt) total_smap_len += static_cast<std::uint16_t>(mt->sites.size());
+    }
+    std::vector<NodeSiteSpec> node_specs;
+    if (use_site_maps) {
+        node_specs.resize(n);
+        for (std::size_t u = 0; u < n; ++u) {
+            if (node_dup_sites[u] && node_types[u]) {
+                node_specs[u] = buildNodeSiteSpec(pattern, u, *node_types[u]);
+            }
+        }
+    }
+
+    // Build bond and same-complex adjacency for spanning-tree traversal order.
+    struct BondEdge {
+        std::size_t neighbor;
+        std::uint16_t my_site;
+        std::uint16_t neighbor_site;
+    };
+    std::vector<std::vector<BondEdge>> bond_adj(n);
+    std::vector<std::vector<std::size_t>> complex_adj;
+    std::array<std::uint8_t, kStackN> node_needs_bond_stack{};
+    std::vector<std::uint8_t> node_needs_bond_heap;
+    std::uint8_t* node_needs_bond_arr = node_needs_bond_stack.data();
+    if (n > kStackN) {
+        node_needs_bond_heap.assign(n, 0);
+        node_needs_bond_arr = node_needs_bond_heap.data();
+    }
+    for (const auto& b : pattern.bonds) {
+        if (b.first != b.second) {
+            bond_adj[b.first].push_back({b.second, static_cast<std::uint16_t>(b.first_site),
+                                         static_cast<std::uint16_t>(b.second_site)});
+            bond_adj[b.second].push_back({b.first, static_cast<std::uint16_t>(b.second_site),
+                                          static_cast<std::uint16_t>(b.first_site)});
+            node_needs_bond_arr[b.first] = 1;
+            node_needs_bond_arr[b.second] = 1;
+        }
+    }
+    const bool has_complex_edges = !pattern.connected_to.empty() ||
+        std::any_of(pattern.molecularity.begin(), pattern.molecularity.end(),
+                    [](const auto& c) { return c.kind == MolecularityKind::SameComplex && c.left != c.right; });
+    if (has_complex_edges) {
+        complex_adj.resize(n);
+        for (const auto& c : pattern.molecularity) {
+            if (c.kind == MolecularityKind::SameComplex && c.left != c.right) {
+                complex_adj[c.left].push_back(c.right);
+                complex_adj[c.right].push_back(c.left);
+            }
+        }
+        for (const auto& p : pattern.connected_to) {
+            if (p.first != p.second) {
+                complex_adj[p.first].push_back(p.second);
+                complex_adj[p.second].push_back(p.first);
+            }
+        }
     }
 
     struct TraversalStep {
@@ -1181,12 +1279,26 @@ std::vector<Embedding> enumerateCore(const PatternIR& pattern,
         bool via_complex{false};
         std::size_t complex_anchor{0};
     };
-    std::vector<TraversalStep> plan;
-    plan.reserve(n);
-    std::vector<bool> in_plan(n, false);
+    std::array<TraversalStep, kStackN> plan_stack{};
+    std::vector<TraversalStep> plan_heap;
+    TraversalStep* plan = plan_stack.data();
+    std::array<std::uint8_t, kStackN> in_plan_stack{};
+    std::vector<std::uint8_t> in_plan_heap;
+    std::uint8_t* in_plan = in_plan_stack.data();
+    std::array<std::size_t, kStackN> queue_stack{};
+    std::vector<std::size_t> queue_heap;
+    std::size_t* queue = queue_stack.data();
+    if (n > kStackN) {
+        plan_heap.resize(n);
+        in_plan_heap.assign(n, 0);
+        queue_heap.resize(n);
+        plan = plan_heap.data();
+        in_plan = in_plan_heap.data();
+        queue = queue_heap.data();
+    }
+    std::size_t plan_len = 0;
 
-    while (plan.size() < n) {
-        // Pick unplaced node with smallest candidate pool (tie-break by most constraints/bonds).
+    while (plan_len < n) {
         std::size_t best = n;
         std::size_t best_size = std::numeric_limits<std::size_t>::max();
         for (std::size_t u = 0; u < n; ++u) {
@@ -1198,62 +1310,79 @@ std::vector<Embedding> enumerateCore(const PatternIR& pattern,
                 best_size = sz;
             }
         }
-        std::vector<std::size_t> queue{best};
-        in_plan[best] = true;
-        plan.push_back(TraversalStep{best});
-        for (std::size_t head = 0; head < queue.size(); ++head) {
+        std::size_t q_len = 0;
+        queue[q_len++] = best;
+        in_plan[best] = 1;
+        plan[plan_len++] = TraversalStep{best};
+        for (std::size_t head = 0; head < q_len; ++head) {
             const std::size_t cur = queue[head];
             for (const auto& edge : bond_adj[cur]) {
                 if (in_plan[edge.neighbor]) continue;
-                in_plan[edge.neighbor] = true;
+                in_plan[edge.neighbor] = 1;
                 TraversalStep step;
                 step.node = edge.neighbor;
                 step.via_bond = true;
                 step.parent = cur;
                 step.parent_site = edge.my_site;
                 step.my_site = edge.neighbor_site;
-                plan.push_back(step);
-                queue.push_back(edge.neighbor);
+                plan[plan_len++] = step;
+                queue[q_len++] = edge.neighbor;
             }
-            for (const auto nb : complex_adj[cur]) {
-                if (in_plan[nb]) continue;
-                in_plan[nb] = true;
-                TraversalStep step;
-                step.node = nb;
-                step.via_complex = true;
-                step.complex_anchor = cur;
-                plan.push_back(step);
-                queue.push_back(nb);
+            if (has_complex_edges) {
+                for (const auto nb : complex_adj[cur]) {
+                    if (in_plan[nb]) continue;
+                    in_plan[nb] = 1;
+                    TraversalStep step;
+                    step.node = nb;
+                    step.via_complex = true;
+                    step.complex_anchor = cur;
+                    plan[plan_len++] = step;
+                    queue[q_len++] = nb;
+                }
             }
         }
     }
 
-    std::vector<ParticleId> assignment(n);
-    std::vector<TypeId> types(n, 0);
-    std::vector<std::uint8_t> assigned(n, 0);
-    std::vector<std::vector<std::uint16_t>> site_maps(use_site_maps ? n : 0);
+    std::array<ParticleId, kStackN> assign_stack{};
+    std::vector<ParticleId> assign_heap;
+    ParticleId* assignment = assign_stack.data();
+    std::array<TypeId, kStackN> types_stack{};
+    std::vector<TypeId> types_heap;
+    TypeId* types = types_stack.data();
+    std::array<std::uint8_t, kStackN> assigned_stack{};
+    std::vector<std::uint8_t> assigned_heap;
+    std::uint8_t* assigned = assigned_stack.data();
+    if (n > kStackN) {
+        assign_heap.resize(n);
+        types_heap.assign(n, 0);
+        assigned_heap.assign(n, 0);
+        assignment = assign_heap.data();
+        types = types_heap.data();
+        assigned = assigned_heap.data();
+    }
+
+    std::array<std::uint16_t, 64> flat_smap_stack{};
+    std::vector<std::uint16_t> flat_smap_heap;
+    std::uint16_t* flat_site_maps = flat_smap_stack.data();
     if (use_site_maps) {
+        if (total_smap_len > flat_smap_stack.size()) {
+            flat_smap_heap.resize(total_smap_len);
+            flat_site_maps = flat_smap_heap.data();
+        }
         for (std::size_t u = 0; u < n; ++u) {
             if (node_types[u]) {
-                site_maps[u].resize(node_types[u]->sites.size());
-                std::iota(site_maps[u].begin(), site_maps[u].end(), static_cast<std::uint16_t>(0));
+                const std::size_t sc = node_types[u]->sites.size();
+                std::uint16_t* dst = flat_site_maps + site_map_offsets[u];
+                for (std::size_t s = 0; s < sc; ++s) dst[s] = static_cast<std::uint16_t>(s);
             }
         }
     }
-    std::vector<ParticleId> scratch;
-    std::vector<std::vector<ParticleId>> complex_members_by_depth(n);
-    bool found_any = false;
 
-    auto particleAvailableForNode = [&](std::size_t node, ParticleId particle) -> bool {
-        if (!state.alive(particle)) return false;
-        if (allowed_particles != nullptr && !allowed_set.count(particleKey(particle))) return false;
-        for (std::size_t prev = 0; prev < n; ++prev) {
-            if (assigned[prev] && assignment[prev] == particle && !aliases(pattern, prev, node)) {
-                return false;
-            }
-        }
-        return true;
-    };
+    std::vector<ParticleId> scratch;
+    std::vector<std::vector<ParticleId>> complex_members_by_depth;
+    if (has_complex_edges) complex_members_by_depth.resize(n);
+    bool found_any = false;
+    const bool has_aliases = !pattern.aliases.empty();
 
     auto visit = [&](auto& self, std::size_t depth) -> void {
         if (stop_on_first && found_any) return;
@@ -1261,9 +1390,20 @@ std::vector<Embedding> enumerateCore(const PatternIR& pattern,
             if (count_only != nullptr) {
                 ++(*count_only);
             } else if (use_site_maps) {
-                matches.emplace_back(assignment, types, site_maps);
+                std::vector<std::vector<std::uint16_t>> smaps(n);
+                for (std::size_t u = 0; u < n; ++u) {
+                    const std::size_t sc = node_types[u] ? node_types[u]->sites.size() : 0;
+                    const std::uint16_t* src = flat_site_maps + site_map_offsets[u];
+                    smaps[u].assign(src, src + sc);
+                }
+                matches.emplace_back(
+                    std::vector<ParticleId>(assignment, assignment + n),
+                    std::vector<TypeId>(types, types + n),
+                    std::move(smaps));
             } else {
-                matches.emplace_back(assignment, types);
+                matches.emplace_back(
+                    std::vector<ParticleId>(assignment, assignment + n),
+                    std::vector<TypeId>(types, types + n));
             }
             found_any = true;
             return;
@@ -1271,7 +1411,7 @@ std::vector<Embedding> enumerateCore(const PatternIR& pattern,
 
         const auto& step = plan[depth];
         const std::size_t node = step.node;
-        const bool node_needs_bond = !bond_adj[node].empty();
+        const bool node_needs_bond = node_needs_bond_arr[node] != 0;
 
         auto tryParticle = [&](ParticleId particle,
                                std::optional<std::pair<std::uint16_t, std::uint16_t>> pinned_site,
@@ -1282,15 +1422,12 @@ std::vector<Embedding> enumerateCore(const PatternIR& pattern,
                 if (!state.alive(particle)) return;
             }
             if (node_needs_bond && !state.anySiteBoundAtSlot(slot)) return;
-            if (known_alive_and_typed) {
-                if (allowed_particles != nullptr && !allowed_set.count(particleKey(particle))) return;
-                for (std::size_t prev = 0; prev < n; ++prev) {
-                    if (assigned[prev] && assignment[prev] == particle && !aliases(pattern, prev, node)) {
-                        return;
-                    }
+            if (allowed_particles != nullptr && !allowed_set.count(particleKey(particle))) return;
+            for (std::size_t prev = 0; prev < depth; ++prev) {
+                const std::size_t pu = plan[prev].node;
+                if (assignment[pu] == particle && (!has_aliases || !aliases(pattern, pu, node))) {
+                    return;
                 }
-            } else if (!particleAvailableForNode(node, particle)) {
-                return;
             }
 
             if (!node_dup_sites[node]) {
@@ -1304,13 +1441,15 @@ std::vector<Embedding> enumerateCore(const PatternIR& pattern,
                 types[node] = pattern.nodes[node].molecule_type;
                 assigned[node] = 1;
                 if (partialTopologyMatchesForNode(pattern, node, assigned, assignment,
-                                                  site_maps, use_site_maps, state, model, scratch)) {
+                                                  flat_site_maps, site_map_offsets,
+                                                  use_site_maps, state, model, scratch)) {
                     self(self, depth + 1);
                 }
                 assigned[node] = 0;
                 return;
             }
 
+            std::uint16_t* node_smap = flat_site_maps + site_map_offsets[node];
             enumerateNodeSiteMapsWithSpec(
                 pattern.nodes[node], node_specs[node],
                 particle, state, pinned_site,
@@ -1318,10 +1457,11 @@ std::vector<Embedding> enumerateCore(const PatternIR& pattern,
                     if (stop_on_first && found_any) return;
                     assignment[node] = particle;
                     types[node] = pattern.nodes[node].molecule_type;
-                    for (std::size_t si = 0; si < smap_len; ++si) site_maps[node][si] = smap[si];
+                    for (std::size_t si = 0; si < smap_len; ++si) node_smap[si] = smap[si];
                     assigned[node] = 1;
                     if (partialTopologyMatchesForNode(pattern, node, assigned, assignment,
-                                                      site_maps, use_site_maps, state, model, scratch)) {
+                                                      flat_site_maps, site_map_offsets,
+                                                      use_site_maps, state, model, scratch)) {
                         self(self, depth + 1);
                     }
                     assigned[node] = 0;
@@ -1330,7 +1470,8 @@ std::vector<Embedding> enumerateCore(const PatternIR& pattern,
 
         if (step.via_bond) {
             const std::uint16_t p_conc_site =
-                use_site_maps ? site_maps[step.parent][step.parent_site] : step.parent_site;
+                use_site_maps ? flat_site_maps[site_map_offsets[step.parent] + step.parent_site]
+                              : step.parent_site;
             const auto bond_info = state.bondAtSlot(assignment[step.parent].index, p_conc_site);
             if (!bond_info.particle.valid()) return;
             tryParticle(bond_info.particle,
@@ -1872,10 +2013,10 @@ std::size_t GenericMatcher::countMatches(const PatternIR& pattern,
     }
     if (pattern.interchangeable.empty()) {
         std::size_t count = 0;
-        enumerateCore(pattern, *model_, state, nullptr, false, &count);
+        enumerateCore(pattern, *model_, state, nullptr, false, &count, &types_by_id_, &type_has_dup_sites_);
         return count;
     }
-    return enumerateCore(pattern, *model_, state, nullptr, false).size();
+    return enumerateCore(pattern, *model_, state, nullptr, false, nullptr, &types_by_id_, &type_has_dup_sites_).size();
 }
 
 std::optional<std::pair<std::size_t, Embedding>> GenericMatcher::countAndSampleSimpleBond(
@@ -2005,21 +2146,21 @@ std::vector<Embedding> GenericMatcher::enumerate(const PatternIR& pattern,
                                                  const GenericGraphState& state,
                                                  MatchMode mode) const {
     (void)mode;
-    return enumerateCore(pattern, *model_, state, nullptr, false);
+    return enumerateCore(pattern, *model_, state, nullptr, false, nullptr, &types_by_id_, &type_has_dup_sites_);
 }
 
 std::vector<Embedding> GenericMatcher::enumerateInParticles(
     const PatternIR& pattern,
     const GenericGraphState& state,
     const std::vector<ParticleId>& allowed_particles) const {
-    return enumerateCore(pattern, *model_, state, &allowed_particles, false);
+    return enumerateCore(pattern, *model_, state, &allowed_particles, false, nullptr, &types_by_id_, &type_has_dup_sites_);
 }
 
 bool GenericMatcher::hasMatchInParticles(
     const PatternIR& pattern,
     const GenericGraphState& state,
     const std::vector<ParticleId>& allowed_particles) const {
-    return !enumerateCore(pattern, *model_, state, &allowed_particles, true).empty();
+    return !enumerateCore(pattern, *model_, state, &allowed_particles, true, nullptr, &types_by_id_, &type_has_dup_sites_).empty();
 }
 
 std::vector<Embedding> GenericMatcher::canonicalEmbeddings(const PatternIR& pattern,

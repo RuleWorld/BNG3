@@ -19,6 +19,7 @@
 #include <vector>
 
 #include "host_abi.h"
+#include "host_json.hpp"
 
 #include "atomizer/atomizer.hpp"
 #include "actions/InMemoryActionExecutor.hpp"
@@ -34,7 +35,10 @@
 #include "analysis/NetworkMetrics.hpp"
 #include "analysis/QssaReducer.hpp"
 #include "analysis/ParameterEstimation.hpp"
+#include "analysis/ParameterPerturbation.hpp"
+#include "analysis/ResidualAnalyzer.hpp"
 #include "ast/Model.hpp"
+#include "compile/StaticValidator.hpp"
 #include "engine/NetworkGenerator.hpp"
 #include "engine/OdeIntegrator.hpp"
 #include "analysis/RuleBlocker.hpp"
@@ -46,7 +50,7 @@
 #include "io/SbmlWriter.hpp"
 #include "io/SedmlWriter.hpp"
 #include "io/XppOdeWriter.hpp"
-#include "parser/BNGAstVisitor.hpp"
+#include "parser/ParseBngl.hpp"
 
 #ifndef BNG3_VERSION_STRING
 #define BNG3_VERSION_STRING "3.0.0a1"
@@ -60,333 +64,16 @@ namespace {
 
 static constexpr const char* kModuleName = "bng3_interchange";
 
-// ---------------------------------------------------------------------------
-// Recursive-descent UTF-8 JSON parser & emitter
-// ---------------------------------------------------------------------------
-
-std::string jsonEscape(std::string_view input) {
-    std::string out;
-    out.reserve(input.size() + 8);
-    for (unsigned char c : input) {
-        switch (c) {
-            case '"': out += "\\\""; break;
-            case '\\': out += "\\\\"; break;
-            case '\b': out += "\\b"; break;
-            case '\f': out += "\\f"; break;
-            case '\n': out += "\\n"; break;
-            case '\r': out += "\\r"; break;
-            case '\t': out += "\\t"; break;
-            default:
-                if (c < 0x20) {
-                    char buf[8];
-                    std::snprintf(buf, sizeof(buf), "\\u%04x", c);
-                    out += buf;
-                } else {
-                    out.push_back(static_cast<char>(c));
-                }
-        }
-    }
-    return out;
-}
-
-std::string jsonString(std::string_view s) {
-    return "\"" + jsonEscape(s) + "\"";
-}
-
-struct JsonValue {
-    enum class Kind { Null, Bool, Number, String, Array, Object };
-    Kind kind = Kind::Null;
-    bool boolVal = false;
-    double numVal = 0.0;
-    std::string strVal;
-    std::vector<JsonValue> arrVal;
-    std::map<std::string, JsonValue> objVal;
-
-    bool isNull() const { return kind == Kind::Null; }
-    bool isBool() const { return kind == Kind::Bool; }
-    bool isNumber() const { return kind == Kind::Number; }
-    bool isString() const { return kind == Kind::String; }
-    bool isArray() const { return kind == Kind::Array; }
-    bool isObject() const { return kind == Kind::Object; }
-};
-
-class JsonParser {
-public:
-    explicit JsonParser(std::string_view s) : s_(s) {}
-
-    bool parseRootObject(JsonValue& out, std::string& err) {
-        skipWs();
-        if (!parseObject(out, err, 0)) return false;
-        skipWs();
-        if (pos_ != s_.size()) {
-            err = "Trailing bytes after JSON object";
-            return false;
-        }
-        return true;
-    }
-
-private:
-    static constexpr int kMaxDepth = 64;
-
-    char peek() const { return pos_ < s_.size() ? s_[pos_] : '\0'; }
-
-    bool consume(char c) {
-        if (pos_ < s_.size() && s_[pos_] == c) {
-            ++pos_;
-            return true;
-        }
-        return false;
-    }
-
-    void skipWs() {
-        while (pos_ < s_.size() &&
-               (s_[pos_] == ' ' || s_[pos_] == '\t' || s_[pos_] == '\n' ||
-                s_[pos_] == '\r')) {
-            ++pos_;
-        }
-    }
-
-    bool parseString(std::string& out, std::string& err) {
-        if (!consume('"')) {
-            err = "Expected '\"' for JSON string";
-            return false;
-        }
-        out.clear();
-        while (pos_ < s_.size()) {
-            char c = s_[pos_++];
-            if (c == '"') return true;
-            if (c == '\\') {
-                if (pos_ >= s_.size()) {
-                    err = "Unterminated JSON string escape";
-                    return false;
-                }
-                char e = s_[pos_++];
-                switch (e) {
-                    case '"': out.push_back('"'); break;
-                    case '\\': out.push_back('\\'); break;
-                    case '/': out.push_back('/'); break;
-                    case 'b': out.push_back('\b'); break;
-                    case 'f': out.push_back('\f'); break;
-                    case 'n': out.push_back('\n'); break;
-                    case 'r': out.push_back('\r'); break;
-                    case 't': out.push_back('\t'); break;
-                    case 'u': {
-                        if (pos_ + 4 > s_.size()) {
-                            err = "Incomplete \\u escape in JSON string";
-                            return false;
-                        }
-                        unsigned int code = 0;
-                        for (int i = 0; i < 4; ++i) {
-                            char h = s_[pos_++];
-                            code <<= 4;
-                            if (h >= '0' && h <= '9') code |= static_cast<unsigned int>(h - '0');
-                            else if (h >= 'a' && h <= 'f') code |= static_cast<unsigned int>(h - 'a' + 10);
-                            else if (h >= 'A' && h <= 'F') code |= static_cast<unsigned int>(h - 'A' + 10);
-                            else {
-                                err = "Invalid hex digit in \\u escape";
-                                return false;
-                            }
-                        }
-                        if (code < 0x80) {
-                            out.push_back(static_cast<char>(code));
-                        } else if (code < 0x800) {
-                            out.push_back(static_cast<char>(0xC0 | (code >> 6)));
-                            out.push_back(static_cast<char>(0x80 | (code & 0x3F)));
-                        } else {
-                            out.push_back(static_cast<char>(0xE0 | (code >> 12)));
-                            out.push_back(static_cast<char>(0x80 | ((code >> 6) & 0x3F)));
-                            out.push_back(static_cast<char>(0x80 | (code & 0x3F)));
-                        }
-                        break;
-                    }
-                    default:
-                        err = "Unknown JSON escape sequence";
-                        return false;
-                }
-            } else {
-                out.push_back(c);
-            }
-        }
-        err = "Unterminated JSON string";
-        return false;
-    }
-
-    bool parseObject(JsonValue& out, std::string& err, int depth) {
-        if (depth > kMaxDepth) {
-            err = "JSON nesting depth exceeded";
-            return false;
-        }
-        if (!consume('{')) {
-            err = "Expected '{' in JSON object";
-            return false;
-        }
-        out = JsonValue{};
-        out.kind = JsonValue::Kind::Object;
-        skipWs();
-        if (consume('}')) return true;
-        while (true) {
-            skipWs();
-            std::string key;
-            if (!parseString(key, err)) return false;
-            skipWs();
-            if (!consume(':')) {
-                err = "Expected ':' after JSON key '" + key + "'";
-                return false;
-            }
-            skipWs();
-            JsonValue val;
-            if (!parseValue(val, err, depth + 1)) return false;
-            out.objVal[std::move(key)] = std::move(val);
-            skipWs();
-            if (consume(',')) continue;
-            if (consume('}')) break;
-            err = "Expected ',' or '}' in JSON object";
-            return false;
-        }
-        return true;
-    }
-
-    bool parseArray(JsonValue& out, std::string& err, int depth) {
-        if (depth > kMaxDepth) {
-            err = "JSON nesting depth exceeded";
-            return false;
-        }
-        if (!consume('[')) {
-            err = "Expected '[' in JSON array";
-            return false;
-        }
-        out = JsonValue{};
-        out.kind = JsonValue::Kind::Array;
-        skipWs();
-        if (consume(']')) return true;
-        while (true) {
-            skipWs();
-            JsonValue elem;
-            if (!parseValue(elem, err, depth + 1)) return false;
-            out.arrVal.push_back(std::move(elem));
-            skipWs();
-            if (consume(',')) continue;
-            if (consume(']')) break;
-            err = "Expected ',' or ']' in JSON array";
-            return false;
-        }
-        return true;
-    }
-
-    bool parseValue(JsonValue& out, std::string& err, int depth) {
-        skipWs();
-        char c = peek();
-        if (c == '{') return parseObject(out, err, depth);
-        if (c == '[') return parseArray(out, err, depth);
-        if (c == '"') {
-            out = JsonValue{};
-            out.kind = JsonValue::Kind::String;
-            return parseString(out.strVal, err);
-        }
-        if (s_.substr(pos_, 4) == "true") {
-            pos_ += 4;
-            out = JsonValue{};
-            out.kind = JsonValue::Kind::Bool;
-            out.boolVal = true;
-            return true;
-        }
-        if (s_.substr(pos_, 5) == "false") {
-            pos_ += 5;
-            out = JsonValue{};
-            out.kind = JsonValue::Kind::Bool;
-            out.boolVal = false;
-            return true;
-        }
-        if (s_.substr(pos_, 4) == "null") {
-            pos_ += 4;
-            out = JsonValue{};
-            out.kind = JsonValue::Kind::Null;
-            return true;
-        }
-        if (c == '-' || (c >= '0' && c <= '9')) {
-            const std::size_t start = pos_;
-            if (s_[pos_] == '-') ++pos_;
-            while (pos_ < s_.size() && std::isdigit(static_cast<unsigned char>(s_[pos_]))) ++pos_;
-            if (pos_ < s_.size() && s_[pos_] == '.') {
-                ++pos_;
-                while (pos_ < s_.size() && std::isdigit(static_cast<unsigned char>(s_[pos_]))) ++pos_;
-            }
-            if (pos_ < s_.size() && (s_[pos_] == 'e' || s_[pos_] == 'E')) {
-                ++pos_;
-                if (pos_ < s_.size() && (s_[pos_] == '+' || s_[pos_] == '-')) ++pos_;
-                while (pos_ < s_.size() && std::isdigit(static_cast<unsigned char>(s_[pos_]))) ++pos_;
-            }
-            std::string token(s_.substr(start, pos_ - start));
-            char* endPtr = nullptr;
-            double v = std::strtod(token.c_str(), &endPtr);
-            if (!endPtr || static_cast<std::size_t>(endPtr - token.c_str()) != token.size()) {
-                err = "Invalid JSON number: " + token;
-                return false;
-            }
-            out = JsonValue{};
-            out.kind = JsonValue::Kind::Number;
-            out.numVal = v;
-            return true;
-        }
-        err = "Unsupported or invalid JSON value";
-        return false;
-    }
-
-    std::string_view s_;
-    std::size_t pos_ = 0;
-};
-
-const JsonValue* getField(const JsonValue& obj, const std::string& key) {
-    if (!obj.isObject()) return nullptr;
-    auto it = obj.objVal.find(key);
-    return it == obj.objVal.end() ? nullptr : &it->second;
-}
-
-bool getOptionalString(const JsonValue& obj, const std::string& key, std::string& out) {
-    const JsonValue* v = getField(obj, key);
-    if (!v || !v->isString()) return false;
-    out = v->strVal;
-    return true;
-}
-
-bool getOptionalNumber(const JsonValue& obj, const std::string& key, double& out) {
-    const JsonValue* v = getField(obj, key);
-    if (!v || !v->isNumber() || !std::isfinite(v->numVal)) return false;
-    out = v->numVal;
-    return true;
-}
-
-bool getOptionalBool(const JsonValue& obj, const std::string& key, bool& out) {
-    const JsonValue* v = getField(obj, key);
-    if (!v || !v->isBool()) return false;
-    out = v->boolVal;
-    return true;
-}
-
-std::vector<std::string> getOptionalStringArray(const JsonValue& obj, const std::string& key) {
-    std::vector<std::string> out;
-    const JsonValue* v = getField(obj, key);
-    if (!v || !v->isArray()) return out;
-    out.reserve(v->arrVal.size());
-    for (const auto& elem : v->arrVal) {
-        if (elem.isString()) out.push_back(elem.strVal);
-    }
-    return out;
-}
-
-std::vector<double> getOptionalNumberArray(const JsonValue& obj, const std::string& key) {
-    std::vector<double> out;
-    const JsonValue* v = getField(obj, key);
-    if (!v || !v->isArray()) return out;
-    out.reserve(v->arrVal.size());
-    for (const auto& elem : v->arrVal) {
-        if (!elem.isNumber() || !std::isfinite(elem.numVal)) {
-            throw std::runtime_error("Expected array of finite numbers for '" + key + "'");
-        }
-        out.push_back(elem.numVal);
-    }
-    return out;
-}
+using bng::host::JsonParser;
+using bng::host::JsonValue;
+using bng::host::JsonWriter;
+using bng::host::getField;
+using bng::host::getOptionalBool;
+using bng::host::getOptionalFiniteNumber;
+using bng::host::getOptionalNumberArray;
+using bng::host::getOptionalString;
+using bng::host::getOptionalStringArray;
+using bng::host::jsonString;
 
 std::map<std::string, double> parseNumericMap(const JsonValue* val) {
     std::map<std::string, double> out;
@@ -455,7 +142,7 @@ struct Provenance {
     bool fallbackUsed = false;
 };
 
-void appendProvenanceJson(std::ostringstream& oss, const Provenance& p) {
+void appendProvenanceJson(JsonWriter& oss, const Provenance& p) {
     oss << "{"
         << "\"network_free\":" << (p.networkFree ? "true" : "false") << ","
         << "\"engine_core\":" << jsonString(p.engineCore) << ","
@@ -481,7 +168,7 @@ std::string buildErrorJson(const std::string& op,
                            const Provenance& prov,
                            const std::vector<std::string>& unsupportedPackages = {},
                            const std::string& nativeRouteHint = {}) {
-    std::ostringstream oss;
+    JsonWriter oss;
     oss << "{"
         << "\"ok\":false,"
         << "\"status\":" << jsonString(status) << ","
@@ -581,13 +268,13 @@ bng::engine::OdeOptions parseOdeOptions(const JsonValue* optsObj) {
         opts.tEnd = tp.back();
         if (tp.size() > 1) opts.nSteps = tp.size() - 1;
     }
-    if (getOptionalNumber(*optsObj, "t_start", d)) opts.tStart = d;
-    if (getOptionalNumber(*optsObj, "t_end", d)) opts.tEnd = d;
-    if (getOptionalNumber(*optsObj, "n_steps", d) && d >= 1.0) {
+    if (getOptionalFiniteNumber(*optsObj, "t_start", d)) opts.tStart = d;
+    if (getOptionalFiniteNumber(*optsObj, "t_end", d)) opts.tEnd = d;
+    if (getOptionalFiniteNumber(*optsObj, "n_steps", d) && d >= 1.0) {
         opts.nSteps = static_cast<std::size_t>(d);
     }
-    if (getOptionalNumber(*optsObj, "atol", d)) opts.atol = d;
-    if (getOptionalNumber(*optsObj, "rtol", d)) opts.rtol = d;
+    if (getOptionalFiniteNumber(*optsObj, "atol", d)) opts.atol = d;
+    if (getOptionalFiniteNumber(*optsObj, "rtol", d)) opts.rtol = d;
     bool b = false;
     if (getOptionalBool(*optsObj, "sparse", b)) opts.sparse = b;
     return opts;
@@ -641,7 +328,7 @@ std::string mapImportSeverity(std::string_view sev) {
     return "info";
 }
 
-void appendImportWarningsArray(std::ostringstream& oss,
+void appendImportWarningsArray(JsonWriter& oss,
                                const std::vector<bng::atomizer::SBMLImportWarning>& warnings) {
     oss << "[";
     for (std::size_t i = 0; i < warnings.size(); ++i) {
@@ -651,7 +338,7 @@ void appendImportWarningsArray(std::ostringstream& oss,
     oss << "]";
 }
 
-void appendImportDiagnosticsArray(std::ostringstream& oss,
+void appendImportDiagnosticsArray(JsonWriter& oss,
                                   const std::vector<bng::atomizer::SBMLImportWarning>& warnings) {
     oss << "[";
     for (std::size_t i = 0; i < warnings.size(); ++i) {
@@ -684,37 +371,40 @@ std::string findFirstWarningMessage(const std::vector<bng::atomizer::SBMLImportW
 // ---------------------------------------------------------------------------
 
 std::unique_ptr<ResponseObject> handleHello() {
-    Provenance prov;
-    std::ostringstream oss;
-    oss << "{"
-        << "\"ok\":true,"
-        << "\"status\":\"complete\","
-        << "\"op\":\"hello\","
-        << "\"abi_version\":" << BNG_HOST_ABI_VERSION << ","
-        << "\"bng3_version\":" << jsonString(BNG3_VERSION_STRING) << ","
-        << "\"bng3_commit\":" << jsonString(BNG3_GIT_COMMIT) << ","
-        << "\"module_kind\":" << jsonString(kModuleName) << ","
+    static const std::string cachedHello = []() {
+        Provenance prov;
+        JsonWriter oss(512);
+        oss << "{"
+            << "\"ok\":true,"
+            << "\"status\":\"complete\","
+            << "\"op\":\"hello\","
+            << "\"abi_version\":" << BNG_HOST_ABI_VERSION << ","
+            << "\"bng3_version\":" << jsonString(BNG3_VERSION_STRING) << ","
+            << "\"bng3_commit\":" << jsonString(BNG3_GIT_COMMIT) << ","
+            << "\"module_kind\":" << jsonString(kModuleName) << ","
 #ifdef __EMSCRIPTEN__
-        << "\"target\":\"wasm32-emscripten\","
+            << "\"target\":\"wasm32-emscripten\","
 #else
-        << "\"target\":\"native\","
+            << "\"target\":\"native\","
 #endif
-        << "\"capabilities\":["
-        << "\"hello\",\"sbml_to_bngl\",\"bngl_to_export\",\"analyze\""
-        << "],"
-        << "\"limits\":{"
-        << "\"max_buffer_bytes\":268435456,"
-        << "\"default_max_species\":100000,"
-        << "\"default_max_reactions\":500000,"
-        << "\"default_max_iterations\":1000"
-        << "},"
-        << "\"buffers\":[],"
-        << "\"warnings\":[],"
-        << "\"diagnostics\":[],"
-        << "\"provenance\":";
-    appendProvenanceJson(oss, prov);
-    oss << "}";
-    return makeJsonResponse(oss.str());
+            << "\"capabilities\":["
+            << "\"hello\",\"sbml_to_bngl\",\"bngl_to_export\",\"analyze\""
+            << "],"
+            << "\"limits\":{"
+            << "\"max_buffer_bytes\":268435456,"
+            << "\"default_max_species\":100000,"
+            << "\"default_max_reactions\":500000,"
+            << "\"default_max_iterations\":1000"
+            << "},"
+            << "\"buffers\":[],"
+            << "\"warnings\":[],"
+            << "\"diagnostics\":[],"
+            << "\"provenance\":";
+        appendProvenanceJson(oss, prov);
+        oss << "}";
+        return oss.takeString();
+    }();
+    return makeJsonResponse(cachedHello);
 }
 
 std::unique_ptr<ResponseObject> handleSbmlToBngl(const JsonValue& req) {
@@ -738,11 +428,11 @@ std::unique_ptr<ResponseObject> handleSbmlToBngl(const JsonValue& req) {
         getOptionalBool(*opts, "use_id", atomOpts.use_id);
         getOptionalBool(*opts, "annotation", atomOpts.annotation);
         double tEnd = atomOpts.t_end;
-        if (getOptionalNumber(*opts, "t_end", tEnd)) {
+        if (getOptionalFiniteNumber(*opts, "t_end", tEnd)) {
             atomOpts.t_end = tEnd;
         }
         double nStepsD = 0.0;
-        if (getOptionalNumber(*opts, "n_steps", nStepsD) && nStepsD >= 1.0) {
+        if (getOptionalFiniteNumber(*opts, "n_steps", nStepsD) && nStepsD >= 1.0) {
             atomOpts.n_steps = static_cast<std::size_t>(nStepsD);
         }
         getOptionalString(*opts, "actions", atomOpts.actions);
@@ -811,7 +501,7 @@ std::unique_ptr<ResponseObject> handleSbmlToBngl(const JsonValue& req) {
     resp->buffers.emplace_back();
     resp->buffers.emplace_back(bnglOut.begin(), bnglOut.end());
 
-    std::ostringstream oss;
+    JsonWriter oss(bnglOut.size() + 512);
     oss << "{"
         << "\"ok\":true,"
         << "\"status\":\"complete\","
@@ -871,7 +561,7 @@ std::unique_ptr<ResponseObject> handleBnglToExport(const JsonValue& req) {
             bng::io::BnglWriter::FormatOptions fmtOpts;
             if (optsObj && optsObj->isObject()) {
                 double num = 0.0;
-                if (getOptionalNumber(*optsObj, "indent_size", num) && num >= 0.0) {
+                if (getOptionalFiniteNumber(*optsObj, "indent_size", num) && num >= 0.0) {
                     fmtOpts.indentSize = static_cast<std::size_t>(num);
                 }
                 getOptionalBool(*optsObj, "align_columns", fmtOpts.alignColumns);
@@ -892,7 +582,7 @@ std::unique_ptr<ResponseObject> handleBnglToExport(const JsonValue& req) {
                 bng::io::BnglWriter::FormatOptions fmtOpts;
                 if (optsObj && optsObj->isObject()) {
                     double num = 0.0;
-                    if (getOptionalNumber(*optsObj, "indent_size", num) && num >= 0.0) {
+                    if (getOptionalFiniteNumber(*optsObj, "indent_size", num) && num >= 0.0) {
                         fmtOpts.indentSize = static_cast<std::size_t>(num);
                     }
                     getOptionalBool(*optsObj, "align_columns", fmtOpts.alignColumns);
@@ -928,10 +618,10 @@ std::unique_ptr<ResponseObject> handleBnglToExport(const JsonValue& req) {
             double num = 0.0;
             bool b = true;
             if (optsObj && optsObj->isObject()) {
-                if (getOptionalNumber(*optsObj, "level", num)) sbmlOpts.level = static_cast<int>(num);
-                if (getOptionalNumber(*optsObj, "version", num)) sbmlOpts.version = static_cast<int>(num);
+                if (getOptionalFiniteNumber(*optsObj, "level", num)) sbmlOpts.level = static_cast<int>(num);
+                if (getOptionalFiniteNumber(*optsObj, "version", num)) sbmlOpts.version = static_cast<int>(num);
                 if (getOptionalBool(*optsObj, "networks_export", b)) sbmlOpts.networksExport = b;
-                if (getOptionalNumber(*optsObj, "start_time", num)) sbmlOpts.startTime = num;
+                if (getOptionalFiniteNumber(*optsObj, "start_time", num)) sbmlOpts.startTime = num;
             }
             const bng::engine::GeneratedNetwork* netPtr = nullptr;
             if (sbmlOpts.networksExport) {
@@ -943,9 +633,9 @@ std::unique_ptr<ResponseObject> handleBnglToExport(const JsonValue& req) {
             bng::io::SbmlMultiWriter::Options multiOpts;
             double num = 0.0;
             if (optsObj && optsObj->isObject()) {
-                if (getOptionalNumber(*optsObj, "level", num)) multiOpts.level = static_cast<int>(num);
-                if (getOptionalNumber(*optsObj, "version", num)) multiOpts.version = static_cast<int>(num);
-                if (getOptionalNumber(*optsObj, "multi_version", num)) multiOpts.multiVersion = static_cast<int>(num);
+                if (getOptionalFiniteNumber(*optsObj, "level", num)) multiOpts.level = static_cast<int>(num);
+                if (getOptionalFiniteNumber(*optsObj, "version", num)) multiOpts.version = static_cast<int>(num);
+                if (getOptionalFiniteNumber(*optsObj, "multi_version", num)) multiOpts.multiVersion = static_cast<int>(num);
             }
             text = bng::io::SbmlMultiWriter::write(*pm.model, multiOpts);
         } else if (format == "sedml") {
@@ -955,17 +645,17 @@ std::unique_ptr<ResponseObject> handleBnglToExport(const JsonValue& req) {
                 getOptionalString(*optsObj, "model_source", sedOpts.modelSource);
                 getOptionalString(*optsObj, "model_language", sedOpts.modelLanguage);
                 getOptionalString(*optsObj, "method", sedOpts.method);
-                getOptionalNumber(*optsObj, "t_start", sedOpts.tStart);
-                getOptionalNumber(*optsObj, "t_end", sedOpts.tEnd);
+                getOptionalFiniteNumber(*optsObj, "t_start", sedOpts.tStart);
+                getOptionalFiniteNumber(*optsObj, "t_end", sedOpts.tEnd);
                 double steps = 100.0;
-                if (getOptionalNumber(*optsObj, "n_steps", steps) && steps >= 1.0) {
+                if (getOptionalFiniteNumber(*optsObj, "n_steps", steps) && steps >= 1.0) {
                     sedOpts.nSteps = static_cast<int>(steps);
                 }
                 const auto obs = getOptionalStringArray(*optsObj, "observables");
                 if (!obs.empty()) sedOpts.observables = obs;
                 double d = 0.0;
-                if (getOptionalNumber(*optsObj, "atol", d)) sedOpts.atol = d;
-                if (getOptionalNumber(*optsObj, "rtol", d)) sedOpts.rtol = d;
+                if (getOptionalFiniteNumber(*optsObj, "atol", d)) sedOpts.atol = d;
+                if (getOptionalFiniteNumber(*optsObj, "rtol", d)) sedOpts.rtol = d;
             }
             text = bng::io::SedmlWriter::write(*pm.model, sedOpts);
         } else if (format == "omex") {
@@ -990,10 +680,10 @@ std::unique_ptr<ResponseObject> handleBnglToExport(const JsonValue& req) {
                 if (const JsonValue* simObj = getField(*optsObj, "simulation_options");
                     simObj && simObj->isObject()) {
                     getOptionalString(*simObj, "method", omexOpts.simulationOptions.method);
-                    getOptionalNumber(*simObj, "t_start", omexOpts.simulationOptions.tStart);
-                    getOptionalNumber(*simObj, "t_end", omexOpts.simulationOptions.tEnd);
+                    getOptionalFiniteNumber(*simObj, "t_start", omexOpts.simulationOptions.tStart);
+                    getOptionalFiniteNumber(*simObj, "t_end", omexOpts.simulationOptions.tEnd);
                     double steps = 100.0;
-                    if (getOptionalNumber(*simObj, "n_steps", steps) && steps >= 1.0) {
+                    if (getOptionalFiniteNumber(*simObj, "n_steps", steps) && steps >= 1.0) {
                         omexOpts.simulationOptions.nSteps = static_cast<int>(steps);
                     }
                 }
@@ -1017,7 +707,7 @@ std::unique_ptr<ResponseObject> handleBnglToExport(const JsonValue& req) {
         resp->buffers.emplace_back();
         resp->buffers.emplace_back(text.begin(), text.end());
 
-        std::ostringstream oss;
+        JsonWriter oss(text.size() + 512);
         oss << "{"
             << "\"ok\":true,"
             << "\"status\":\"complete\","
@@ -1094,8 +784,8 @@ std::unique_ptr<ResponseObject> handleAnalyze(const JsonValue& req) {
             bng::analysis::CrntOptions opts;
             if (optsObj && optsObj->isObject()) {
                 getOptionalBool(*optsObj, "include_constant_species", opts.includeConstantSpecies);
-                getOptionalNumber(*optsObj, "zero_rate_tol", opts.zeroRateTol);
-                getOptionalNumber(*optsObj, "rank_tol", opts.rankTol);
+                getOptionalFiniteNumber(*optsObj, "zero_rate_tol", opts.zeroRateTol);
+                getOptionalFiniteNumber(*optsObj, "rank_tol", opts.rankTol);
             }
             resultJson = bng::analysis::CrntAnalyzer::analyze(
                              *pm.model, *pm.exec->state().network, opts)
@@ -1105,7 +795,7 @@ std::unique_ptr<ResponseObject> handleAnalyze(const JsonValue& req) {
             bng::analysis::CrntOptions opts;
             if (optsObj && optsObj->isObject()) {
                 getOptionalBool(*optsObj, "include_constant_species", opts.includeConstantSpecies);
-                getOptionalNumber(*optsObj, "rank_tol", opts.rankTol);
+                getOptionalFiniteNumber(*optsObj, "rank_tol", opts.rankTol);
             }
             resultJson = bng::analysis::CrntAnalyzer::analyzeConservationLaws(
                              *pm.model, *pm.exec->state().network, opts)
@@ -1115,10 +805,10 @@ std::unique_ptr<ResponseObject> handleAnalyze(const JsonValue& req) {
             bng::analysis::StiffnessOptions opts;
             if (optsObj && optsObj->isObject()) {
                 getOptionalBool(*optsObj, "evaluate_at_steady_state", opts.evaluateAtSteadyState);
-                getOptionalNumber(*optsObj, "steady_state_end", opts.steadyStateEnd);
-                getOptionalNumber(*optsObj, "jacobian_step", opts.jacobianStep);
-                getOptionalNumber(*optsObj, "conservation_tol", opts.conservationTol);
-                getOptionalNumber(*optsObj, "nonzero_eigen_tol", opts.nonzeroEigenTol);
+                getOptionalFiniteNumber(*optsObj, "steady_state_end", opts.steadyStateEnd);
+                getOptionalFiniteNumber(*optsObj, "jacobian_step", opts.jacobianStep);
+                getOptionalFiniteNumber(*optsObj, "conservation_tol", opts.conservationTol);
+                getOptionalFiniteNumber(*optsObj, "nonzero_eigen_tol", opts.nonzeroEigenTol);
                 if (getField(*optsObj, "state")) {
                     opts.state = getOptionalNumberArray(*optsObj, "state");
                 }
@@ -1134,11 +824,11 @@ std::unique_ptr<ResponseObject> handleAnalyze(const JsonValue& req) {
             if (optsObj && optsObj->isObject()) {
                 opts.parameterNames = getOptionalStringArray(*optsObj, "parameter_names");
                 opts.observableNames = getOptionalStringArray(*optsObj, "observable_names");
-                getOptionalNumber(*optsObj, "rel_step", opts.relStep);
-                getOptionalNumber(*optsObj, "abs_step", opts.absStep);
-                getOptionalNumber(*optsObj, "rank_tol", opts.rankTol);
-                getOptionalNumber(*optsObj, "regularization", opts.regularization);
-                getOptionalNumber(*optsObj, "nullspace_tol", opts.nullspaceTol);
+                getOptionalFiniteNumber(*optsObj, "rel_step", opts.relStep);
+                getOptionalFiniteNumber(*optsObj, "abs_step", opts.absStep);
+                getOptionalFiniteNumber(*optsObj, "rank_tol", opts.rankTol);
+                getOptionalFiniteNumber(*optsObj, "regularization", opts.regularization);
+                getOptionalFiniteNumber(*optsObj, "nullspace_tol", opts.nullspaceTol);
                 getOptionalBool(*optsObj, "log_parameters", opts.logParameters);
                 getOptionalBool(*optsObj, "scale_by_observable_values", opts.scaleByObservableValues);
             }
@@ -1151,7 +841,7 @@ std::unique_ptr<ResponseObject> handleAnalyze(const JsonValue& req) {
             if (optsObj && optsObj->isObject() && getField(*optsObj, "state")) {
                 const auto state = getOptionalNumberArray(*optsObj, "state");
                 double t = 0.0;
-                getOptionalNumber(*optsObj, "time", t);
+                getOptionalFiniteNumber(*optsObj, "time", t);
                 resultJson = bng::analysis::FluxAnalyzer::analyzeAtState(
                                  *pm.model, net, t, state)
                                  .toJSON();
@@ -1172,23 +862,23 @@ std::unique_ptr<ResponseObject> handleAnalyze(const JsonValue& req) {
                 throw std::runtime_error(
                     "MISSING_OPTION: bifurcation_stability requires 'options.parameter_name'");
             }
-            getOptionalNumber(*optsObj, "param_min", opts.paramMin);
-            getOptionalNumber(*optsObj, "param_max", opts.paramMax);
+            getOptionalFiniteNumber(*optsObj, "param_min", opts.paramMin);
+            getOptionalFiniteNumber(*optsObj, "param_max", opts.paramMax);
             double d = 0.0;
-            if (getOptionalNumber(*optsObj, "num_steps", d) && d >= 1.0) {
+            if (getOptionalFiniteNumber(*optsObj, "num_steps", d) && d >= 1.0) {
                 opts.numSteps = static_cast<std::size_t>(d);
             }
             getOptionalBool(*optsObj, "bidirectional", opts.bidirectional);
-            getOptionalNumber(*optsObj, "steady_state_end", opts.steadyStateEnd);
-            getOptionalNumber(*optsObj, "newton_tol", opts.newtonTol);
-            if (getOptionalNumber(*optsObj, "max_newton_iter", d) && d >= 1.0) {
+            getOptionalFiniteNumber(*optsObj, "steady_state_end", opts.steadyStateEnd);
+            getOptionalFiniteNumber(*optsObj, "newton_tol", opts.newtonTol);
+            if (getOptionalFiniteNumber(*optsObj, "max_newton_iter", d) && d >= 1.0) {
                 opts.maxNewtonIter = static_cast<int>(d);
             }
-            getOptionalNumber(*optsObj, "jacobian_step", opts.jacobianStep);
-            getOptionalNumber(*optsObj, "conservation_tol", opts.conservationTol);
-            getOptionalNumber(*optsObj, "stability_tol", opts.stabilityTol);
-            getOptionalNumber(*optsObj, "hopf_imag_tol", opts.hopfImagTol);
-            getOptionalNumber(*optsObj, "hysteresis_jump_tol", opts.hysteresisJumpTol);
+            getOptionalFiniteNumber(*optsObj, "jacobian_step", opts.jacobianStep);
+            getOptionalFiniteNumber(*optsObj, "conservation_tol", opts.conservationTol);
+            getOptionalFiniteNumber(*optsObj, "stability_tol", opts.stabilityTol);
+            getOptionalFiniteNumber(*optsObj, "hopf_imag_tol", opts.hopfImagTol);
+            getOptionalFiniteNumber(*optsObj, "hysteresis_jump_tol", opts.hysteresisJumpTol);
 
             resultJson = bng::analysis::BifurcationAnalyzer::analyze(
                              *pm.model, *pm.exec->state().network, opts)
@@ -1203,7 +893,7 @@ std::unique_ptr<ResponseObject> handleAnalyze(const JsonValue& req) {
             std::size_t targetIdx = 0;
             if (optsObj && optsObj->isObject()) {
                 double d = 0.0;
-                if (getOptionalNumber(*optsObj, "species_index", d) && d >= 0.0) {
+                if (getOptionalFiniteNumber(*optsObj, "species_index", d) && d >= 0.0) {
                     targetIdx = static_cast<std::size_t>(d);
                 }
             }
@@ -1240,15 +930,15 @@ std::unique_ptr<ResponseObject> handleAnalyze(const JsonValue& req) {
                 getOptionalBool(*optsObj, "directed", opts.directed);
                 getOptionalBool(*optsObj, "compute_centrality", opts.computeCentrality);
                 double d = 0.0;
-                if (getOptionalNumber(*optsObj, "max_centrality_nodes", d) && d >= 1.0) {
+                if (getOptionalFiniteNumber(*optsObj, "max_centrality_nodes", d) && d >= 1.0) {
                     opts.maxCentralityNodes = static_cast<std::size_t>(d);
                 }
-                getOptionalNumber(*optsObj, "pagerank_damping", opts.pagerankDamping);
-                if (getOptionalNumber(*optsObj, "pagerank_max_iter", d) && d >= 1.0) {
+                getOptionalFiniteNumber(*optsObj, "pagerank_damping", opts.pagerankDamping);
+                if (getOptionalFiniteNumber(*optsObj, "pagerank_max_iter", d) && d >= 1.0) {
                     opts.pagerankMaxIter = static_cast<int>(d);
                 }
-                getOptionalNumber(*optsObj, "pagerank_tol", opts.pagerankTol);
-                if (getOptionalNumber(*optsObj, "top_hubs", d) && d >= 1.0) {
+                getOptionalFiniteNumber(*optsObj, "pagerank_tol", opts.pagerankTol);
+                if (getOptionalFiniteNumber(*optsObj, "top_hubs", d) && d >= 1.0) {
                     opts.topHubs = static_cast<std::size_t>(d);
                 }
             }
@@ -1283,13 +973,13 @@ std::unique_ptr<ResponseObject> handleAnalyze(const JsonValue& req) {
             auto pm = requireBngl(true);
             bng::analysis::QssaOptions opts;
             if (optsObj && optsObj->isObject()) {
-                getOptionalNumber(*optsObj, "t_end", opts.tEnd);
+                getOptionalFiniteNumber(*optsObj, "t_end", opts.tEnd);
                 double d = 0.0;
-                if (getOptionalNumber(*optsObj, "n_steps", d) && d >= 2.0) {
+                if (getOptionalFiniteNumber(*optsObj, "n_steps", d) && d >= 2.0) {
                     opts.nSteps = static_cast<std::size_t>(d);
                 }
-                getOptionalNumber(*optsObj, "min_timescale_gap", opts.minTimescaleGap);
-                getOptionalNumber(*optsObj, "max_allowed_relative_error", opts.maxAllowedRelativeError);
+                getOptionalFiniteNumber(*optsObj, "min_timescale_gap", opts.minTimescaleGap);
+                getOptionalFiniteNumber(*optsObj, "max_allowed_relative_error", opts.maxAllowedRelativeError);
             }
             resultJson = bng::analysis::QssaReducer::reduce(
                              *pm.model, *pm.exec->state().network, opts)
@@ -1299,12 +989,12 @@ std::unique_ptr<ResponseObject> handleAnalyze(const JsonValue& req) {
             bng::analysis::LnaOptions opts;
             bool wantTimeCourse = false;
             if (optsObj && optsObj->isObject()) {
-                getOptionalNumber(*optsObj, "volume", opts.volume);
-                getOptionalNumber(*optsObj, "jacobian_step", opts.jacobianStep);
-                getOptionalNumber(*optsObj, "conservation_tol", opts.conservationTol);
-                getOptionalNumber(*optsObj, "steady_state_end", opts.steadyStateEnd);
+                getOptionalFiniteNumber(*optsObj, "volume", opts.volume);
+                getOptionalFiniteNumber(*optsObj, "jacobian_step", opts.jacobianStep);
+                getOptionalFiniteNumber(*optsObj, "conservation_tol", opts.conservationTol);
+                getOptionalFiniteNumber(*optsObj, "steady_state_end", opts.steadyStateEnd);
                 double d = 0.0;
-                if (getOptionalNumber(*optsObj, "steady_state_steps", d) && d >= 1.0) {
+                if (getOptionalFiniteNumber(*optsObj, "steady_state_steps", d) && d >= 1.0) {
                     opts.steadyStateSteps = static_cast<std::size_t>(d);
                 }
                 if (!getOptionalBool(*optsObj, "time_course", wantTimeCourse)) {
@@ -1316,7 +1006,7 @@ std::unique_ptr<ResponseObject> handleAnalyze(const JsonValue& req) {
             if (optsObj && optsObj->isObject() && getField(*optsObj, "state")) {
                 const auto state = getOptionalNumberArray(*optsObj, "state");
                 double t = 0.0;
-                getOptionalNumber(*optsObj, "time", t);
+                getOptionalFiniteNumber(*optsObj, "time", t);
                 resultJson = bng::analysis::LnaAnalyzer::analyzeAtState(
                                  *pm.model, *pm.exec->state().network, state, t, opts)
                                  .toJSON();
@@ -1328,7 +1018,7 @@ std::unique_ptr<ResponseObject> handleAnalyze(const JsonValue& req) {
                 const auto tc = bng::analysis::LnaAnalyzer::analyzeTimeCourse(
                     *pm.model, net, odeRes, opts);
 
-                std::ostringstream lnaOss;
+                JsonWriter lnaOss(1024);
                 lnaOss << "{\"fullDim\": " << tc.fullDim
                        << ", \"reducedDim\": " << tc.reducedDim
                        << ", \"speciesNames\": [";
@@ -1369,14 +1059,14 @@ std::unique_ptr<ResponseObject> handleAnalyze(const JsonValue& req) {
             bng::analysis::FirstPassageTimeOptions opts;
             if (optsObj && optsObj->isObject()) {
                 getOptionalString(*optsObj, "observable_name", opts.observableName);
-                getOptionalNumber(*optsObj, "threshold", opts.threshold);
+                getOptionalFiniteNumber(*optsObj, "threshold", opts.threshold);
                 getOptionalString(*optsObj, "comparison", opts.comparison);
-                getOptionalNumber(*optsObj, "t_max", opts.tMax);
+                getOptionalFiniteNumber(*optsObj, "t_max", opts.tMax);
                 double d = 0.0;
-                if (getOptionalNumber(*optsObj, "num_trajectories", d) && d >= 1.0) {
+                if (getOptionalFiniteNumber(*optsObj, "num_trajectories", d) && d >= 1.0) {
                     opts.numTrajectories = static_cast<std::size_t>(d);
                 }
-                if (getOptionalNumber(*optsObj, "seed", d) && d >= 0.0) {
+                if (getOptionalFiniteNumber(*optsObj, "seed", d) && d >= 0.0) {
                     opts.seed = static_cast<std::uint64_t>(d);
                 }
             }
@@ -1387,12 +1077,12 @@ std::unique_ptr<ResponseObject> handleAnalyze(const JsonValue& req) {
             auto pm = requireBngl(true);
             bng::analysis::ReactionInfoOptions opts;
             if (optsObj && optsObj->isObject()) {
-                getOptionalNumber(*optsObj, "t_end", opts.tEnd);
+                getOptionalFiniteNumber(*optsObj, "t_end", opts.tEnd);
                 double d = 0.0;
-                if (getOptionalNumber(*optsObj, "num_time_bins", d) && d >= 2.0) {
+                if (getOptionalFiniteNumber(*optsObj, "num_time_bins", d) && d >= 2.0) {
                     opts.numTimeBins = static_cast<std::size_t>(d);
                 }
-                if (getOptionalNumber(*optsObj, "seed", d) && d >= 0.0) {
+                if (getOptionalFiniteNumber(*optsObj, "seed", d) && d >= 0.0) {
                     opts.seed = static_cast<std::uint64_t>(d);
                 }
             }
@@ -1402,11 +1092,11 @@ std::unique_ptr<ResponseObject> handleAnalyze(const JsonValue& req) {
         } else if (analysis == "nca") {
             bng::analysis::NcaOptions opts;
             if (optsObj && optsObj->isObject()) {
-                getOptionalNumber(*optsObj, "dose", opts.dose);
-                getOptionalNumber(*optsObj, "interval_tau", opts.intervalTau);
-                getOptionalNumber(*optsObj, "mic", opts.mic);
+                getOptionalFiniteNumber(*optsObj, "dose", opts.dose);
+                getOptionalFiniteNumber(*optsObj, "interval_tau", opts.intervalTau);
+                getOptionalFiniteNumber(*optsObj, "mic", opts.mic);
                 double d = 0.0;
-                if (getOptionalNumber(*optsObj, "min_terminal_points", d) && d >= 2.0) {
+                if (getOptionalFiniteNumber(*optsObj, "min_terminal_points", d) && d >= 2.0) {
                     opts.minTerminalPoints = static_cast<std::size_t>(d);
                 }
                 getOptionalBool(*optsObj, "linear_up_log_down", opts.linearUpLogDown);
@@ -1480,16 +1170,16 @@ std::unique_ptr<ResponseObject> handleAnalyze(const JsonValue& req) {
             if (method == "differential_evolution" || method == "de") {
                 bng::analysis::DifferentialEvolutionOptions deOpts;
                 double d = 0.0;
-                if (getOptionalNumber(*optsObj, "population_size", d) && d >= 4.0) {
+                if (getOptionalFiniteNumber(*optsObj, "population_size", d) && d >= 4.0) {
                     deOpts.populationSize = static_cast<std::size_t>(d);
                 }
-                if (getOptionalNumber(*optsObj, "max_generations", d) && d >= 1.0) {
+                if (getOptionalFiniteNumber(*optsObj, "max_generations", d) && d >= 1.0) {
                     deOpts.maxGenerations = static_cast<std::size_t>(d);
                 }
-                getOptionalNumber(*optsObj, "mutation_factor", deOpts.mutationFactor);
-                getOptionalNumber(*optsObj, "crossover_prob", deOpts.crossoverProb);
-                getOptionalNumber(*optsObj, "cost_tol", deOpts.costTol);
-                if (getOptionalNumber(*optsObj, "seed", d) && d >= 0.0) {
+                getOptionalFiniteNumber(*optsObj, "mutation_factor", deOpts.mutationFactor);
+                getOptionalFiniteNumber(*optsObj, "crossover_prob", deOpts.crossoverProb);
+                getOptionalFiniteNumber(*optsObj, "cost_tol", deOpts.costTol);
+                if (getOptionalFiniteNumber(*optsObj, "seed", d) && d >= 0.0) {
                     deOpts.seed = static_cast<std::uint64_t>(d);
                 }
                 resultJson = bng::analysis::ParameterEstimation::differentialEvolution(
@@ -1505,12 +1195,12 @@ std::unique_ptr<ResponseObject> handleAnalyze(const JsonValue& req) {
                 }
                 bng::analysis::NelderMeadOptions nmOpts;
                 double d = 0.0;
-                if (getOptionalNumber(*optsObj, "max_evaluations", d) && d >= 1.0) {
+                if (getOptionalFiniteNumber(*optsObj, "max_evaluations", d) && d >= 1.0) {
                     nmOpts.maxEvaluations = static_cast<std::size_t>(d);
                 }
-                getOptionalNumber(*optsObj, "param_tol", nmOpts.paramTol);
-                getOptionalNumber(*optsObj, "cost_tol", nmOpts.costTol);
-                getOptionalNumber(*optsObj, "initial_step_fraction", nmOpts.initialStepFraction);
+                getOptionalFiniteNumber(*optsObj, "param_tol", nmOpts.paramTol);
+                getOptionalFiniteNumber(*optsObj, "cost_tol", nmOpts.costTol);
+                getOptionalFiniteNumber(*optsObj, "initial_step_fraction", nmOpts.initialStepFraction);
                 resultJson = bng::analysis::ParameterEstimation::nelderMead(
                                  objFn, x0, lb, ub, nmOpts)
                                  .toJSON();
@@ -1542,11 +1232,11 @@ std::unique_ptr<ResponseObject> handleAnalyze(const JsonValue& req) {
 
             bng::analysis::ProfileLikelihoodOptions plOpts;
             double d = 0.0;
-            if (getOptionalNumber(*optsObj, "num_grid_points", d) && d >= 2.0) {
+            if (getOptionalFiniteNumber(*optsObj, "num_grid_points", d) && d >= 2.0) {
                 plOpts.numGridPoints = static_cast<std::size_t>(d);
             }
-            getOptionalNumber(*optsObj, "confidence_level", plOpts.confidenceLevel);
-            if (getOptionalNumber(*optsObj, "max_evaluations", d) && d >= 1.0) {
+            getOptionalFiniteNumber(*optsObj, "confidence_level", plOpts.confidenceLevel);
+            if (getOptionalFiniteNumber(*optsObj, "max_evaluations", d) && d >= 1.0) {
                 plOpts.innerOptimizer.maxEvaluations = static_cast<std::size_t>(d);
             }
             resultJson = bng::analysis::ParameterEstimation::profileLikelihood(
@@ -1583,18 +1273,18 @@ std::unique_ptr<ResponseObject> handleAnalyze(const JsonValue& req) {
 
             bng::analysis::AbcSmcOptions abcOpts;
             double d = 0.0;
-            if (getOptionalNumber(*optsObj, "num_particles", d) && d >= 10.0) {
+            if (getOptionalFiniteNumber(*optsObj, "num_particles", d) && d >= 10.0) {
                 abcOpts.numParticles = static_cast<std::size_t>(d);
             }
-            if (getOptionalNumber(*optsObj, "max_populations", d) && d >= 1.0) {
+            if (getOptionalFiniteNumber(*optsObj, "max_populations", d) && d >= 1.0) {
                 abcOpts.maxPopulations = static_cast<std::size_t>(d);
             }
-            if (getOptionalNumber(*optsObj, "max_evaluations_per_pop", d) && d >= 10.0) {
+            if (getOptionalFiniteNumber(*optsObj, "max_evaluations_per_pop", d) && d >= 10.0) {
                 abcOpts.maxEvaluationsPerPop = static_cast<std::size_t>(d);
             }
-            getOptionalNumber(*optsObj, "target_epsilon", abcOpts.targetEpsilon);
-            getOptionalNumber(*optsObj, "quantile_decay", abcOpts.quantileDecay);
-            if (getOptionalNumber(*optsObj, "seed", d) && d >= 0.0) {
+            getOptionalFiniteNumber(*optsObj, "target_epsilon", abcOpts.targetEpsilon);
+            getOptionalFiniteNumber(*optsObj, "quantile_decay", abcOpts.quantileDecay);
+            if (getOptionalFiniteNumber(*optsObj, "seed", d) && d >= 0.0) {
                 abcOpts.seed = static_cast<std::uint64_t>(d);
             }
             resultJson = bng::analysis::ParameterEstimation::abcSmc(
@@ -1611,13 +1301,13 @@ std::unique_ptr<ResponseObject> handleAnalyze(const JsonValue& req) {
             std::string obsName;
             getOptionalString(*optsObj, "observable_name", obsName);
             double evalTime = 1.0;
-            getOptionalNumber(*optsObj, "eval_time", evalTime);
+            getOptionalFiniteNumber(*optsObj, "eval_time", evalTime);
             bng::analysis::SobolOptions sOpts;
             double d = 0.0;
-            if (getOptionalNumber(*optsObj, "base_samples", d) && d >= 4.0) {
+            if (getOptionalFiniteNumber(*optsObj, "base_samples", d) && d >= 4.0) {
                 sOpts.baseSamples = static_cast<std::size_t>(d);
             }
-            if (getOptionalNumber(*optsObj, "seed", d) && d >= 0.0) {
+            if (getOptionalFiniteNumber(*optsObj, "seed", d) && d >= 0.0) {
                 sOpts.seed = static_cast<std::uint64_t>(d);
             }
             resultJson = bng::analysis::ParameterEstimation::sobolAnalyzeBngl(
@@ -1663,14 +1353,14 @@ std::unique_ptr<ResponseObject> handleAnalyze(const JsonValue& req) {
             bng::analysis::SobolOptions sobOpts;
             sobOpts.baseSamples = 64;
             double d = 0.0;
-            if (getOptionalNumber(*optsObj, "base_samples", d) && d >= 4.0) {
+            if (getOptionalFiniteNumber(*optsObj, "base_samples", d) && d >= 4.0) {
                 sobOpts.baseSamples = static_cast<std::size_t>(d);
             }
-            if (getOptionalNumber(*optsObj, "num_bootstrap", d) && d >= 10.0) {
+            if (getOptionalFiniteNumber(*optsObj, "num_bootstrap", d) && d >= 10.0) {
                 sobOpts.numBootstrap = static_cast<std::size_t>(d);
             }
-            getOptionalNumber(*optsObj, "confidence_level", sobOpts.confidenceLevel);
-            if (getOptionalNumber(*optsObj, "seed", d) && d >= 0.0) {
+            getOptionalFiniteNumber(*optsObj, "confidence_level", sobOpts.confidenceLevel);
+            if (getOptionalFiniteNumber(*optsObj, "seed", d) && d >= 0.0) {
                 sobOpts.seed = static_cast<std::uint64_t>(d);
             }
 
@@ -1684,21 +1374,12 @@ std::unique_ptr<ResponseObject> handleAnalyze(const JsonValue& req) {
 
             const auto scalarFn = [&](const std::vector<double>& theta) -> double {
                 for (std::size_t i = 0; i < paramNames.size(); ++i) {
-                    modelRef.getParameters().add(
-                        bng::ast::Parameter(paramNames[i], bng::ast::Expression::number(theta[i])));
+                    bng::analysis::setTrialParameter(modelRef, paramNames[i], theta[i]);
                 }
                 modelRef.getParameters().evaluateAll();
                 modelRef.refreshParameterDependentCompartments();
 
-                bng::engine::GeneratedNetwork netCopy = netRef;
-                netCopy.resetSimulationSession();
-                const auto& seeds = modelRef.getSeedSpecies();
-                for (std::size_t k = 0; k < seeds.size() && k < netCopy.seedSpeciesIndices.size(); ++k) {
-                    const double amt = seeds[k].getAmount().evaluate([&](const std::string& nm) {
-                        return modelRef.getParameters().evaluate(nm);
-                    }, 0.0);
-                    netCopy.species.get(netCopy.seedSpeciesIndices[k]).setAmount(amt);
-                }
+                const auto netCopy = bng::analysis::cloneNetworkWithRefreshedSeeds(modelRef, netRef);
                 bng::engine::OdeIntegrator integ(modelRef, netCopy);
                 const auto odeRes = integ.integrate(odeOpts);
                 if (odeRes.observables.empty()) return 0.0;
@@ -1735,13 +1416,13 @@ std::unique_ptr<ResponseObject> handleAnalyze(const JsonValue& req) {
             bng::analysis::TemporalInfoOptions tiOpts;
             if (optsObj && optsObj->isObject()) {
                 double d = 0.0;
-                if (getOptionalNumber(*optsObj, "num_time_bins", d) && d >= 2.0) {
+                if (getOptionalFiniteNumber(*optsObj, "num_time_bins", d) && d >= 2.0) {
                     tiOpts.numTimeBins = static_cast<std::size_t>(d);
                 }
-                if (getOptionalNumber(*optsObj, "state_quantization_levels", d) && d >= 2.0) {
+                if (getOptionalFiniteNumber(*optsObj, "state_quantization_levels", d) && d >= 2.0) {
                     tiOpts.stateQuantizationLevels = static_cast<std::size_t>(d);
                 }
-                if (getOptionalNumber(*optsObj, "lag_steps", d) && d >= 1.0) {
+                if (getOptionalFiniteNumber(*optsObj, "lag_steps", d) && d >= 1.0) {
                     tiOpts.lagSteps = static_cast<std::size_t>(d);
                 }
             }
@@ -1754,8 +1435,8 @@ std::unique_ptr<ResponseObject> handleAnalyze(const JsonValue& req) {
                         if (!item.isObject()) continue;
                         double t = 0.0;
                         double ruleIdx = 0.0;
-                        if (getOptionalNumber(item, "time", t)) {
-                            getOptionalNumber(item, "rule_index", ruleIdx);
+                        if (getOptionalFiniteNumber(item, "time", t)) {
+                            getOptionalFiniteNumber(item, "rule_index", ruleIdx);
                             events.push_back({t, static_cast<std::size_t>(std::max(0.0, ruleIdx))});
                         }
                     }
@@ -1763,8 +1444,8 @@ std::unique_ptr<ResponseObject> handleAnalyze(const JsonValue& req) {
                 const auto chNames = getOptionalStringArray(*optsObj, "channel_names");
                 double tStart = 0.0;
                 double tEnd = 100.0;
-                getOptionalNumber(*optsObj, "t_start", tStart);
-                getOptionalNumber(*optsObj, "t_end", tEnd);
+                getOptionalFiniteNumber(*optsObj, "t_start", tStart);
+                getOptionalFiniteNumber(*optsObj, "t_end", tEnd);
                 resultJson = bng::analysis::ParameterEstimation::analyzeFiringLog(
                                  events, chNames, tStart, tEnd, tiOpts)
                                  .toJSON();
@@ -1816,6 +1497,152 @@ std::unique_ptr<ResponseObject> handleAnalyze(const JsonValue& req) {
                 throw std::runtime_error(
                     "MISSING_INPUT: temporal_it requires 'options.events', 'options.series', or 'bngl_source'");
             }
+        } else if (analysis == "residuals") {
+            if (!optsObj || !optsObj->isObject()) {
+                throw std::runtime_error("MISSING_OPTION: residuals requires 'options'");
+            }
+            const auto simTimes = getOptionalNumberArray(*optsObj, "sim_times");
+            const JsonValue* simObsVal = getField(*optsObj, "sim_observables");
+            const JsonValue* expVal = getField(*optsObj, "experimental_data");
+            if (simTimes.empty() || !simObsVal || !simObsVal->isObject() || !expVal || !expVal->isArray()) {
+                throw std::runtime_error(
+                    "INVALID_OPTION: residuals requires options.sim_times, options.sim_observables, and options.experimental_data");
+            }
+            std::map<std::string, std::vector<double>> simObservables;
+            for (const auto& [obsName, arrVal] : simObsVal->objVal) {
+                if (!arrVal.isArray()) {
+                    throw std::runtime_error(
+                        "INVALID_OPTION: sim_observables['" + obsName + "'] must be a number array");
+                }
+                std::vector<double> series;
+                series.reserve(arrVal.arrVal.size());
+                for (const auto& num : arrVal.arrVal) {
+                    if (!num.isNumber() || !std::isfinite(num.numVal)) {
+                        throw std::runtime_error(
+                            "INVALID_OPTION: sim_observables entries must be finite numbers");
+                    }
+                    series.push_back(num.numVal);
+                }
+                simObservables.emplace(obsName, std::move(series));
+            }
+            std::vector<bng::analysis::ExperimentalTimePoint> expPoints;
+            expPoints.reserve(expVal->arrVal.size());
+            for (const auto& ptVal : expVal->arrVal) {
+                if (!ptVal.isObject()) {
+                    throw std::runtime_error("INVALID_OPTION: experimental_data entries must be objects");
+                }
+                bng::analysis::ExperimentalTimePoint pt;
+                if (!getOptionalNumber(ptVal, "time", pt.time)) {
+                    throw std::runtime_error("INVALID_OPTION: experimental_data entry missing numeric 'time'");
+                }
+                const JsonValue* ptObs = getField(ptVal, "observables");
+                if (!ptObs || !ptObs->isObject()) {
+                    throw std::runtime_error(
+                        "INVALID_OPTION: experimental_data entry missing object 'observables'");
+                }
+                for (const auto& [k, v] : ptObs->objVal) {
+                    if (!v.isNumber() || !std::isfinite(v.numVal)) {
+                        throw std::runtime_error(
+                            "INVALID_OPTION: experimental_data observable values must be finite numbers");
+                    }
+                    pt.observables[k] = v.numVal;
+                }
+                expPoints.push_back(std::move(pt));
+            }
+            resultJson = bng::analysis::ResidualAnalyzer::analyze(
+                             simTimes, simObservables, expPoints)
+                             .toJSON();
+        } else if (analysis == "posterior_predictive") {
+            auto pm = requireBngl(true);
+            if (!optsObj || !optsObj->isObject()) {
+                throw std::runtime_error("MISSING_OPTION: posterior_predictive requires 'options'");
+            }
+            const auto paramNames = getOptionalStringArray(*optsObj, "parameter_names");
+            const JsonValue* partVal = getField(*optsObj, "particles");
+            if (paramNames.empty() || !partVal || !partVal->isArray() || partVal->arrVal.empty()) {
+                throw std::runtime_error(
+                    "INVALID_OPTION: posterior_predictive requires non-empty parameter_names and particles");
+            }
+            std::vector<std::vector<double>> particles;
+            particles.reserve(partVal->arrVal.size());
+            for (const auto& row : partVal->arrVal) {
+                if (!row.isArray() || row.arrVal.size() != paramNames.size()) {
+                    throw std::runtime_error(
+                        "INVALID_OPTION: each particle row must match parameter_names length");
+                }
+                std::vector<double> vec;
+                vec.reserve(paramNames.size());
+                for (const auto& num : row.arrVal) {
+                    if (!num.isNumber() || !std::isfinite(num.numVal)) {
+                        throw std::runtime_error(
+                            "INVALID_OPTION: particle entries must be finite numbers");
+                    }
+                    vec.push_back(num.numVal);
+                }
+                particles.push_back(std::move(vec));
+            }
+            const auto weights = getOptionalNumberArray(*optsObj, "weights");
+            bng::analysis::PosteriorPredictiveOptions ppcOpts;
+            double d = 0.0;
+            if (getOptionalNumber(*optsObj, "n_samples", d) && d >= 1.0) {
+                ppcOpts.nSamples = static_cast<std::size_t>(d);
+            }
+            if (getOptionalNumber(*optsObj, "t_end", d) && d > 0.0) {
+                ppcOpts.tEnd = d;
+            }
+            if (getOptionalNumber(*optsObj, "n_steps", d) && d >= 1.0) {
+                ppcOpts.nSteps = static_cast<std::size_t>(d);
+            }
+            const auto levels = getOptionalNumberArray(*optsObj, "credible_levels");
+            if (!levels.empty()) {
+                ppcOpts.credibleLevels = levels;
+            }
+            getOptionalString(*optsObj, "method", ppcOpts.method);
+            if (getOptionalNumber(*optsObj, "ssa_replicates", d) && d >= 1.0) {
+                ppcOpts.ssaReplicates = static_cast<std::size_t>(d);
+            }
+            ppcOpts.observables = getOptionalStringArray(*optsObj, "observables");
+            if (getOptionalNumber(*optsObj, "seed", d) && d >= 0.0) {
+                ppcOpts.seed = static_cast<std::uint64_t>(d);
+            }
+            getOptionalBool(*optsObj, "keep_trajectories", ppcOpts.keepTrajectories);
+            resultJson = bng::analysis::ParameterEstimation::posteriorPredictive(
+                             *pm.model, *pm.exec->state().network, paramNames, particles, weights, ppcOpts)
+                             .toJSON();
+        } else if (analysis == "mass_balance") {
+            bool checkExpanded = false;
+            if (optsObj && optsObj->isObject()) {
+                getOptionalBool(*optsObj, "check_expanded_reactions", checkExpanded);
+            }
+            auto pm = requireBngl(checkExpanded);
+            const auto* net = (checkExpanded && pm.exec && pm.exec->state().network.has_value())
+                ? &(*pm.exec->state().network)
+                : nullptr;
+            const auto issues = bng::compile::StaticValidator::checkMassBalance(
+                *pm.model,
+                net ? &net->species : nullptr,
+                net ? &net->reactions : nullptr);
+            JsonWriter mbOss;
+            mbOss << "{\"balanced\":" << (issues.empty() ? "true" : "false")
+                  << ",\"issue_count\":" << issues.size()
+                  << ",\"issues\":[";
+            for (std::size_t i = 0; i < issues.size(); ++i) {
+                if (i > 0) mbOss << ",";
+                mbOss << "{\"ruleName\":" << jsonString(issues[i].ruleName)
+                      << ",\"issue\":" << jsonString(issues[i].issue)
+                      << ",\"severity\":" << jsonString(issues[i].severity)
+                      << ",\"source\":" << jsonString(issues[i].source)
+                      << ",\"deltas\":{";
+                bool firstDelta = true;
+                for (const auto& [mol, delta] : issues[i].deltas) {
+                    if (!firstDelta) mbOss << ",";
+                    firstDelta = false;
+                    mbOss << jsonString(mol) << ":" << delta;
+                }
+                mbOss << "}}";
+            }
+            mbOss << "]}";
+            resultJson = mbOss.str();
         } else {
             return makeJsonResponse(buildErrorJson(
                 "analyze", "unsupported", "capability", "UNSUPPORTED_ANALYSIS",
@@ -1826,7 +1653,7 @@ std::unique_ptr<ResponseObject> handleAnalyze(const JsonValue& req) {
         resp->buffers.emplace_back();
         resp->buffers.emplace_back(resultJson.begin(), resultJson.end());
 
-        std::ostringstream oss;
+        JsonWriter oss(resultJson.size() + 512);
         oss << "{"
             << "\"ok\":true,"
             << "\"status\":\"complete\","

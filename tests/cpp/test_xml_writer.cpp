@@ -859,6 +859,293 @@ TEST_CASE("ResolvedExpressionMathML handles non-finite literals, boolean coercio
     CHECK_THROWS_AS(io::resolvedExpressionToMathML(max0, emptyModel), std::invalid_argument);
 }
 
+TEST_CASE("ResolvedExpressionMathML covers symbols, operators, builtins, and SBML 0-arg FunctionRef") {
+    const std::string src = R"bngl(
+begin model
+begin parameters
+  k1 2.0
+end parameters
+begin compartments
+  EC 3 10.0
+end compartments
+begin molecule types
+  A(s~u~p)
+end molecule types
+begin seed species
+  @EC:A(s~u) 5.0
+end seed species
+begin observables
+  Molecules Atot A()
+end observables
+begin functions
+  zeroFn() = 42.0
+  scaleFn(x) = k1 * x
+end functions
+begin reaction rules
+  @EC:A(s~u) -> @EC:A(s~p) k1
+end reaction rules
+end model
+)bngl";
+    auto rawModel = parser::parseModel(src);
+    REQUIRE(rawModel != nullptr);
+    compile::CompiledModel compiled(*rawModel);
+
+    auto num = [](double v) {
+        compile::ResolvedExpression e;
+        e.kind = compile::ResolvedExpressionKind::Number;
+        e.numberValue = v;
+        return e;
+    };
+    auto local = [](const std::string& name) {
+        compile::ResolvedExpression e;
+        e.kind = compile::ResolvedExpressionKind::LocalRef;
+        e.localName = name;
+        return e;
+    };
+
+    // XML escaping for all 5 special chars
+    const auto escXml = io::resolvedExpressionToMathML(local("a&b<c>d\"e'f"), compiled);
+    CHECK_THAT(escXml, Catch::Matchers::ContainsSubstring("&amp;"));
+    CHECK_THAT(escXml, Catch::Matchers::ContainsSubstring("&lt;"));
+    CHECK_THAT(escXml, Catch::Matchers::ContainsSubstring("&gt;"));
+    CHECK_THAT(escXml, Catch::Matchers::ContainsSubstring("&quot;"));
+    CHECK_THAT(escXml, Catch::Matchers::ContainsSubstring("&apos;"));
+
+    // Symbol references: Parameter, Observable, Compartment, MoleculeType, 0-arg FunctionRef, 1-arg FunctionRef
+    {
+        compile::ResolvedExpression pRef;
+        pRef.kind = compile::ResolvedExpressionKind::ParameterRef;
+        pRef.symbol = compile::SymbolRef{compile::SymbolKind::Parameter, 0};
+        CHECK_THAT(io::resolvedExpressionToMathML(pRef, compiled),
+                   Catch::Matchers::ContainsSubstring("<ci>k1</ci>"));
+
+        compile::ResolvedExpression oRef;
+        oRef.kind = compile::ResolvedExpressionKind::ObservableRef;
+        oRef.symbol = compile::SymbolRef{compile::SymbolKind::Observable, 0};
+        CHECK_THAT(io::resolvedExpressionToMathML(oRef, compiled),
+                   Catch::Matchers::ContainsSubstring("<ci>Atot</ci>"));
+
+        compile::ResolvedExpression cRef;
+        cRef.kind = compile::ResolvedExpressionKind::ParameterRef;
+        cRef.symbol = compile::SymbolRef{compile::SymbolKind::Compartment, 0};
+        CHECK_THAT(io::resolvedExpressionToMathML(cRef, compiled),
+                   Catch::Matchers::ContainsSubstring("<ci>EC</ci>"));
+
+        compile::ResolvedExpression mtRef;
+        mtRef.kind = compile::ResolvedExpressionKind::ParameterRef;
+        mtRef.symbol = compile::SymbolRef{compile::SymbolKind::MoleculeType, 0};
+        CHECK_THAT(io::resolvedExpressionToMathML(mtRef, compiled),
+                   Catch::Matchers::ContainsSubstring("<ci>A</ci>"));
+
+        // 0-arg FunctionRef MUST emit <apply><ci>zeroFn</ci></apply> per SBML L3V2 rule 10219
+        compile::ResolvedExpression f0Ref;
+        f0Ref.kind = compile::ResolvedExpressionKind::FunctionRef;
+        f0Ref.symbol = compile::SymbolRef{compile::SymbolKind::Function, 0};
+        const auto f0Xml = io::resolvedExpressionToMathML(f0Ref, compiled);
+        CHECK_THAT(f0Xml, Catch::Matchers::ContainsSubstring("<apply>"));
+        CHECK_THAT(f0Xml, Catch::Matchers::ContainsSubstring("<ci>zeroFn</ci>"));
+        CHECK_THAT(f0Xml, Catch::Matchers::ContainsSubstring("</apply>"));
+
+        // 1-arg FunctionRef
+        compile::ResolvedExpression f1Ref;
+        f1Ref.kind = compile::ResolvedExpressionKind::FunctionRef;
+        f1Ref.symbol = compile::SymbolRef{compile::SymbolKind::Function, 1};
+        f1Ref.arguments = {local("x")};
+        const auto f1Xml = io::resolvedExpressionToMathML(f1Ref, compiled);
+        CHECK_THAT(f1Xml, Catch::Matchers::ContainsSubstring("<ci>scaleFn</ci>"));
+        CHECK_THAT(f1Xml, Catch::Matchers::ContainsSubstring("<ci>x</ci>"));
+
+        // Error guards on invalid symbol refs
+        compile::ResolvedExpression missingSym;
+        missingSym.kind = compile::ResolvedExpressionKind::ParameterRef;
+        CHECK_THROWS_AS(io::resolvedExpressionToMathML(missingSym, compiled), std::invalid_argument);
+
+        compile::ResolvedExpression outOfRangePop;
+        outOfRangePop.kind = compile::ResolvedExpressionKind::ParameterRef;
+        outOfRangePop.symbol = compile::SymbolRef{compile::SymbolKind::PopulationType, 99};
+        CHECK_THROWS_AS(io::resolvedExpressionToMathML(outOfRangePop, compiled), std::invalid_argument);
+    }
+
+    // TimeRef, empty LocalRef, ReactantCountRef, TableFunction, Unresolved
+    {
+        compile::ResolvedExpression tRef;
+        tRef.kind = compile::ResolvedExpressionKind::TimeRef;
+        CHECK_THAT(io::resolvedExpressionToMathML(tRef, compiled),
+                   Catch::Matchers::ContainsSubstring("symbols/time"));
+
+        compile::ResolvedExpression emptyLocal;
+        emptyLocal.kind = compile::ResolvedExpressionKind::LocalRef;
+        CHECK_THROWS_AS(io::resolvedExpressionToMathML(emptyLocal, compiled), std::invalid_argument);
+
+        compile::ResolvedExpression rcRef;
+        rcRef.kind = compile::ResolvedExpressionKind::ReactantCountRef;
+        CHECK_THROWS_AS(io::resolvedExpressionToMathML(rcRef, compiled), std::invalid_argument);
+
+        compile::ResolvedExpression tfRef;
+        tfRef.kind = compile::ResolvedExpressionKind::TableFunction;
+        CHECK_THROWS_AS(io::resolvedExpressionToMathML(tfRef, compiled), std::invalid_argument);
+
+        compile::ResolvedExpression unres;
+        unres.kind = compile::ResolvedExpressionKind::Unresolved;
+        CHECK_THROWS_AS(io::resolvedExpressionToMathML(unres, compiled), std::invalid_argument);
+    }
+
+    // Unary ops: Plus, Negate, LogicalNot, malformed, unknown
+    {
+        compile::ResolvedExpression uPlus;
+        uPlus.kind = compile::ResolvedExpressionKind::Unary;
+        uPlus.unaryOp = compile::UnaryOp::Plus;
+        uPlus.arguments = {local("x")};
+        CHECK_THAT(io::resolvedExpressionToMathML(uPlus, compiled),
+                   Catch::Matchers::ContainsSubstring("<ci>x</ci>"));
+
+        compile::ResolvedExpression uNeg;
+        uNeg.kind = compile::ResolvedExpressionKind::Unary;
+        uNeg.unaryOp = compile::UnaryOp::Negate;
+        uNeg.arguments = {local("x")};
+        CHECK_THAT(io::resolvedExpressionToMathML(uNeg, compiled),
+                   Catch::Matchers::ContainsSubstring("<minus/>"));
+
+        compile::ResolvedExpression uNot;
+        uNot.kind = compile::ResolvedExpressionKind::Unary;
+        uNot.unaryOp = compile::UnaryOp::LogicalNot;
+        uNot.arguments = {local("x")};
+        const auto notXml = io::resolvedExpressionToMathML(uNot, compiled);
+        CHECK_THAT(notXml, Catch::Matchers::ContainsSubstring("<not/>"));
+        CHECK_THAT(notXml, Catch::Matchers::ContainsSubstring("<piecewise>"));
+
+        compile::ResolvedExpression uUnk;
+        uUnk.kind = compile::ResolvedExpressionKind::Unary;
+        uUnk.unaryOp = compile::UnaryOp::Unknown;
+        uUnk.arguments = {local("x")};
+        CHECK_THROWS_AS(io::resolvedExpressionToMathML(uUnk, compiled), std::invalid_argument);
+
+        compile::ResolvedExpression uBad;
+        uBad.kind = compile::ResolvedExpressionKind::Unary;
+        uBad.unaryOp = compile::UnaryOp::Negate;
+        CHECK_THROWS_AS(io::resolvedExpressionToMathML(uBad, compiled), std::invalid_argument);
+    }
+
+    // All 15 supported Binary ops including Modulo -> <rem/>
+    const std::vector<std::pair<compile::BinaryOp, std::string>> binCases = {
+        {compile::BinaryOp::Add, "<plus/>"},
+        {compile::BinaryOp::Subtract, "<minus/>"},
+        {compile::BinaryOp::Multiply, "<times/>"},
+        {compile::BinaryOp::Divide, "<divide/>"},
+        {compile::BinaryOp::Modulo, "<rem/>"},
+        {compile::BinaryOp::Power, "<power/>"},
+        {compile::BinaryOp::Less, "<lt/>"},
+        {compile::BinaryOp::LessEqual, "<leq/>"},
+        {compile::BinaryOp::Greater, "<gt/>"},
+        {compile::BinaryOp::GreaterEqual, "<geq/>"},
+        {compile::BinaryOp::Equal, "<eq/>"},
+        {compile::BinaryOp::NotEqual, "<neq/>"},
+        {compile::BinaryOp::LogicalAnd, "<and/>"},
+        {compile::BinaryOp::LogicalOr, "<or/>"},
+        {compile::BinaryOp::LogicalXor, "<xor/>"},
+    };
+    for (const auto& [op, expectedTag] : binCases) {
+        compile::ResolvedExpression b;
+        b.kind = compile::ResolvedExpressionKind::Binary;
+        b.binaryOp = op;
+        b.arguments = {local("x"), num(2.0)};
+        CHECK_THAT(io::resolvedExpressionToMathML(b, compiled),
+                   Catch::Matchers::ContainsSubstring(expectedTag));
+    }
+    {
+        compile::ResolvedExpression badBin;
+        badBin.kind = compile::ResolvedExpressionKind::Binary;
+        badBin.binaryOp = compile::BinaryOp::Unknown;
+        badBin.arguments = {local("x"), num(1.0)};
+        CHECK_THROWS_AS(io::resolvedExpressionToMathML(badBin, compiled), std::invalid_argument);
+    }
+
+    // Constants and special builtins: Pi, E, Time, Log10, Log2, Sum(2+), Avg(0/1/2+)
+    {
+        auto call = [](compile::BuiltinFunction f, std::vector<compile::ResolvedExpression> args = {}) {
+            compile::ResolvedExpression e;
+            e.kind = compile::ResolvedExpressionKind::BuiltinCall;
+            e.builtin = f;
+            e.arguments = std::move(args);
+            return e;
+        };
+        CHECK_THAT(io::resolvedExpressionToMathML(call(compile::BuiltinFunction::Pi), compiled),
+                   Catch::Matchers::ContainsSubstring("<pi/>"));
+        CHECK_THAT(io::resolvedExpressionToMathML(call(compile::BuiltinFunction::E), compiled),
+                   Catch::Matchers::ContainsSubstring("<exponentiale/>"));
+        CHECK_THAT(io::resolvedExpressionToMathML(call(compile::BuiltinFunction::Time), compiled),
+                   Catch::Matchers::ContainsSubstring("symbols/time"));
+
+        const auto log10Xml = io::resolvedExpressionToMathML(
+            call(compile::BuiltinFunction::Log10, {local("x")}), compiled);
+        CHECK_THAT(log10Xml, Catch::Matchers::ContainsSubstring("<logbase><cn>10</cn></logbase>"));
+        const auto log2Xml = io::resolvedExpressionToMathML(
+            call(compile::BuiltinFunction::Log2, {local("x")}), compiled);
+        CHECK_THAT(log2Xml, Catch::Matchers::ContainsSubstring("<logbase><cn>2</cn></logbase>"));
+        CHECK_THROWS_AS(io::resolvedExpressionToMathML(call(compile::BuiltinFunction::Log10), compiled),
+                        std::invalid_argument);
+        CHECK_THROWS_AS(io::resolvedExpressionToMathML(call(compile::BuiltinFunction::If, {local("x")}), compiled),
+                        std::invalid_argument);
+
+        const auto sum2Xml = io::resolvedExpressionToMathML(
+            call(compile::BuiltinFunction::Sum, {local("x"), num(3.0)}), compiled);
+        CHECK_THAT(sum2Xml, Catch::Matchers::ContainsSubstring("<plus/>"));
+
+        CHECK_THROWS_AS(io::resolvedExpressionToMathML(call(compile::BuiltinFunction::Avg), compiled),
+                        std::invalid_argument);
+        const auto avg1Xml = io::resolvedExpressionToMathML(
+            call(compile::BuiltinFunction::Avg, {local("x")}), compiled);
+        CHECK(avg1Xml.find("<divide/>") == std::string::npos);
+        const auto avg2Xml = io::resolvedExpressionToMathML(
+            call(compile::BuiltinFunction::Avg, {local("x"), num(4.0)}), compiled);
+        CHECK_THAT(avg2Xml, Catch::Matchers::ContainsSubstring("<divide/>"));
+        CHECK_THAT(avg2Xml, Catch::Matchers::ContainsSubstring("<plus/>"));
+        CHECK_THAT(avg2Xml, Catch::Matchers::ContainsSubstring("<cn>2</cn>"));
+
+        // All builtTag mappings including Factorial
+        const std::vector<std::pair<compile::BuiltinFunction, std::string>> builtinCases = {
+            {compile::BuiltinFunction::Abs, "<abs/>"},
+            {compile::BuiltinFunction::Acos, "<arccos/>"},
+            {compile::BuiltinFunction::Acosh, "<arccosh/>"},
+            {compile::BuiltinFunction::Asin, "<arcsin/>"},
+            {compile::BuiltinFunction::Asinh, "<arcsinh/>"},
+            {compile::BuiltinFunction::Atan, "<arctan/>"},
+            {compile::BuiltinFunction::Atanh, "<arctanh/>"},
+            {compile::BuiltinFunction::Ceil, "<ceiling/>"},
+            {compile::BuiltinFunction::Cos, "<cos/>"},
+            {compile::BuiltinFunction::Cosh, "<cosh/>"},
+            {compile::BuiltinFunction::Exp, "<exp/>"},
+            {compile::BuiltinFunction::Factorial, "<factorial/>"},
+            {compile::BuiltinFunction::Floor, "<floor/>"},
+            {compile::BuiltinFunction::Ln, "<ln/>"},
+            {compile::BuiltinFunction::Max, "<max/>"},
+            {compile::BuiltinFunction::Min, "<min/>"},
+            {compile::BuiltinFunction::Quotient, "<quotient/>"},
+            {compile::BuiltinFunction::Rem, "<rem/>"},
+            {compile::BuiltinFunction::Sin, "<sin/>"},
+            {compile::BuiltinFunction::Sinh, "<sinh/>"},
+            {compile::BuiltinFunction::Sqrt, "<root/>"},
+            {compile::BuiltinFunction::Tan, "<tan/>"},
+            {compile::BuiltinFunction::Tanh, "<tanh/>"},
+        };
+        for (const auto& [fn, expectedTag] : builtinCases) {
+            const auto args = (fn == compile::BuiltinFunction::Quotient || fn == compile::BuiltinFunction::Rem)
+                ? std::vector<compile::ResolvedExpression>{local("x"), num(2.0)}
+                : std::vector<compile::ResolvedExpression>{local("x")};
+            CHECK_THAT(io::resolvedExpressionToMathML(call(fn, args), compiled),
+                       Catch::Matchers::ContainsSubstring(expectedTag));
+        }
+
+        // Unsupported builtin & missing-arg guards
+        CHECK_THROWS_AS(io::resolvedExpressionToMathML(
+                            call(compile::BuiltinFunction::MRatio, {num(1.0), num(2.0), num(3.0)}), compiled),
+                        std::invalid_argument);
+        CHECK_THROWS_AS(io::resolvedExpressionToMathML(
+                            call(compile::BuiltinFunction::Sin), compiled),
+                        std::invalid_argument);
+    }
+}
+
 TEST_CASE("EnergyDeltaPlan::tryArrheniusFactor avoids spurious overflow and underflow") {
     const auto planOverflowDelta = compile::energy::EnergyDeltaPlan::constant(1e308);
     const auto factor1 = planOverflowDelta.tryArrheniusFactor(0, 2.0, 1e308, /*isForward=*/true);
