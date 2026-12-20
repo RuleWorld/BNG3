@@ -134,10 +134,24 @@ bool indexCorrespondenceIsWitness(const BNGcore::PatternGraph& lhs,
         return false;
     }
 
-    std::vector<const BNGcore::Node*> lhsNodes(n, nullptr);
-    std::vector<const BNGcore::Node*> rhsNodes(n, nullptr);
+    constexpr std::size_t kStackMax = 128;
+    const BNGcore::Node* lhsStack[kStackMax];
+    const BNGcore::Node* rhsStack[kStackMax];
+    std::vector<const BNGcore::Node*> lhsHeap;
+    std::vector<const BNGcore::Node*> rhsHeap;
+    const BNGcore::Node** lhsNodes = lhsStack;
+    const BNGcore::Node** rhsNodes = rhsStack;
+    if (n > kStackMax) {
+        lhsHeap.assign(n, nullptr);
+        rhsHeap.assign(n, nullptr);
+        lhsNodes = lhsHeap.data();
+        rhsNodes = rhsHeap.data();
+    } else {
+        std::fill_n(lhsNodes, n, nullptr);
+        std::fill_n(rhsNodes, n, nullptr);
+    }
     const auto indexNodes = [n](const BNGcore::PatternGraph& graph,
-                                std::vector<const BNGcore::Node*>& slots) {
+                                const BNGcore::Node** slots) {
         for (auto it = graph.begin(); it != graph.end(); ++it) {
             const int index = (*it)->get_index();
             if (index < 0 || static_cast<std::size_t>(index) >= n ||
@@ -152,6 +166,8 @@ bool indexCorrespondenceIsWitness(const BNGcore::PatternGraph& lhs,
         return false;
     }
 
+    int leftStack[16];
+    int rightStack[16];
     std::vector<int> leftTargets;
     std::vector<int> rightTargets;
     for (std::size_t i = 0; i < n; ++i) {
@@ -177,6 +193,32 @@ bool indexCorrespondenceIsWitness(const BNGcore::PatternGraph& lhs,
                 lTarget < 0 || static_cast<std::size_t>(lTarget) >= n ||
                 lhsNodes[static_cast<std::size_t>(lTarget)] != lEdge ||
                 rhsNodes[static_cast<std::size_t>(rTarget)] != rEdge) {
+                return false;
+            }
+            continue;
+        }
+        if (deg <= 16) {
+            std::size_t k = 0;
+            for (auto edge = left->edges_out_begin(); edge != left->edges_out_end(); ++edge) {
+                const int target = (*edge)->get_index();
+                if (target < 0 || static_cast<std::size_t>(target) >= n ||
+                    lhsNodes[static_cast<std::size_t>(target)] != *edge) {
+                    return false;
+                }
+                leftStack[k++] = target;
+            }
+            k = 0;
+            for (auto edge = right->edges_out_begin(); edge != right->edges_out_end(); ++edge) {
+                const int target = (*edge)->get_index();
+                if (target < 0 || static_cast<std::size_t>(target) >= n ||
+                    rhsNodes[static_cast<std::size_t>(target)] != *edge) {
+                    return false;
+                }
+                rightStack[k++] = target;
+            }
+            std::sort(leftStack, leftStack + deg);
+            std::sort(rightStack, rightStack + deg);
+            if (!std::equal(leftStack, leftStack + deg, rightStack)) {
                 return false;
             }
             continue;
@@ -283,9 +325,30 @@ bool sameMoleculeGraph(const BNGcore::PatternGraph& lhs,
     }
 
     BNGcore::UllmannSGIso matcher(lhs, rhs);
-    return matcher.find_first_map([&](const BNGcore::Map& map) {
-        return mapIsExactLabeledIsomorphism(lhs, rhs, map);
+    const auto& lhsNodes = lhs.node_vector();
+    const std::size_t n = lhsNodes.size();
+    bool found = false;
+    matcher.for_each_match([&](BNGcore::Node* const* cur, std::size_t pa) -> bool {
+        if (pa != n) return true;
+        // Quick node-level exact check before materializing edge checks.
+        for (std::size_t i = 0; i < n; ++i) {
+            const auto* left = lhsNodes[i];
+            const auto* mapped = cur[i];
+            if (mapped == nullptr ||
+                !(left->get_type() == mapped->get_type()) ||
+                !statesExactlyEqual(left->get_state(), mapped->get_state()) ||
+                left->get_compartment() != mapped->get_compartment() ||
+                left->out_degree() != mapped->out_degree()) {
+                return true;
+            }
+        }
+        if (mapIsExactLabeledIsomorphism(lhs, rhs, matcher.materialize_map())) {
+            found = true;
+            return false;
+        }
+        return true;
     });
+    return found;
 }
 
 } // namespace bng::identity

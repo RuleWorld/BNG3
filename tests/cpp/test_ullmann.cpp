@@ -416,3 +416,73 @@ TEST_CASE("Ullmann: reusable reset_target, constrain_node, for_each_match, and M
     REQUIRE(movedMap.get_source_graph() == &pattern);
     REQUIRE(movedMap.get_target_graph() == &dimerGraph);
 }
+
+TEST_CASE("PatternMatching: anchored countPatternMatchesForScopedMolecule and wildcard bond dedup", "[Ullmann][PatternMatching]") {
+    auto model = parseModel(R"(
+begin parameters
+    k 1.0
+end parameters
+begin molecule types
+    S(n,s,x~U~D)
+end molecule types
+begin seed species
+    S(n!1,s!2,x~U).S(n!3,s!1,x~D).S(n!2,s!3,x~U) 1
+end seed species
+begin reaction rules
+    S(n!1,x~U).S(s!1,x~D) -> S(n!1,x~D).S(s!1,x~D) k
+    S(n!+,x~U) -> S(n!+,x~D) k
+    S(n!?,x~U) -> S(n!?,x~D) k
+end reaction rules
+begin actions
+    generate_network({overwrite=>1,max_iter=>1})
+end actions
+)");
+    engine::NetworkGenerator gen(*model);
+    auto network = gen.generate(std::filesystem::path("test_pattern_matching_scoped.bngl"));
+    const auto& species = network.species.get(0).getSpeciesGraph();
+    const auto& rules = model->getReactionRules();
+    const auto& exactBondPat = rules[0].getReactantPatterns()[0];
+    const auto& boundWildPat = rules[1].getReactantPatterns()[0];
+    const auto& anyWildPat = rules[2].getReactantPatterns()[0];
+
+    // Collect the 3 S molecule nodes in the 3-ring (2 in state U, 1 in state D).
+    std::vector<const BNGcore::Node*> uMols;
+    std::vector<const BNGcore::Node*> dMols;
+    for (const BNGcore::Node* node : species.getGraph().node_vector()) {
+        if (node->in_degree() != 0 || node->get_type().is_bond_type()) continue;
+        bool isU = false;
+        for (auto it = node->edges_out_begin(); it != node->edges_out_end(); ++it) {
+            if ((*it)->get_type().get_type_name() == "x" &&
+                (*it)->get_state().get_BNG2_string() == "~U") {
+                isU = true;
+            }
+        }
+        if (isU) uMols.push_back(node);
+        else dMols.push_back(node);
+    }
+    REQUIRE(uMols.size() == 2);
+    REQUIRE(dMols.size() == 1);
+
+    // Unscoped counts across the 3-ring:
+    REQUIRE(core::patternMatchesSpecies(exactBondPat, species));
+    REQUIRE(core::countPatternMatches(exactBondPat, species) == 1);
+    REQUIRE(core::countPatternMatches(boundWildPat, species) == 2);
+    REQUIRE(core::countPatternMatches(anyWildPat, species) == 2);
+
+    // Scoped counts summed across all molecules must equal unscoped counts,
+    // and D-state anchor must yield 0 for U-anchored patterns.
+    std::size_t sumExact = 0;
+    std::size_t sumBoundWild = 0;
+    std::size_t sumAnyWild = 0;
+    for (const BNGcore::Node* m : uMols) {
+        sumExact += core::countPatternMatchesForScopedMolecule(exactBondPat, species, m);
+        sumBoundWild += core::countPatternMatchesForScopedMolecule(boundWildPat, species, m);
+        sumAnyWild += core::countPatternMatchesForScopedMolecule(anyWildPat, species, m);
+    }
+    REQUIRE(sumExact == 1);
+    REQUIRE(sumBoundWild == 2);
+    REQUIRE(sumAnyWild == 2);
+    REQUIRE(core::countPatternMatchesForScopedMolecule(exactBondPat, species, dMols[0]) == 0);
+    REQUIRE(core::countPatternMatchesForScopedMolecule(boundWildPat, species, dMols[0]) == 0);
+    REQUIRE(core::countPatternMatchesForScopedMolecule(anyWildPat, species, dMols[0]) == 0);
+}
