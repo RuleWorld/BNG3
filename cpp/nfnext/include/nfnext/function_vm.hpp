@@ -103,7 +103,7 @@ struct Instruction {
     double value{0.0};
     std::uint8_t function{0};
     std::uint8_t argc{0};
-    std::string symbol;
+    std::string symbol{};
     std::size_t jump_target{0};
 };
 
