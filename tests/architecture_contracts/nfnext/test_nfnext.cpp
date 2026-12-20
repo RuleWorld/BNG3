@@ -15,6 +15,7 @@
 #include "nfnext/soa_arena.hpp"
 #include "nfnext/scheduler.hpp"
 #include "nfnext/trajectory.hpp"
+#include "nfnext/transformation.hpp"
 
 #include <cassert>
 #include <chrono>
@@ -839,6 +840,65 @@ int main() {
                 }
             }
         }
+    }
+    // Focused regression test for applyTransformationDirect (single-op, multi-op,
+    // created-molecule capture, error semantics, and transactional fallback).
+    {
+        ModelIR m;
+        m.molecule_types.push_back(MoleculeTypeIR{
+            0, "A", {{"s", {"u", "p"}}, {"b", {}}}, false});
+        m.molecule_types.push_back(MoleculeTypeIR{
+            1, "B", {{"b", {}}}, false});
+        GenericGraphState st(m);
+        const auto a = st.create(0);
+        const auto b = st.create(1);
+
+        // Single-op SetState
+        TransformationIR irSet;
+        irSet.setState(0, 0, 1);
+        const auto cSet = compileTransformation(irSet, m);
+        std::array<ParticleId, 1> p1{a};
+        applyTransformationDirect(cSet, p1.data(), 1, nullptr, st);
+        assert(st.siteState(a, 0) == 1);
+
+        // Single-op AddBond + error on double bind
+        TransformationIR irBind;
+        irBind.addBond(0, 1, 1, 0);
+        const auto cBind = compileTransformation(irBind, m);
+        std::array<ParticleId, 2> p2{a, b};
+        applyTransformationDirect(cBind, p2.data(), 2, nullptr, st);
+        assert(st.bound(a, 1) && st.bond(a, 1).particle == b);
+        bool threwBind = false;
+        try {
+            applyTransformationDirect(cBind, p2.data(), 2, nullptr, st);
+        } catch (const TransformationError&) {
+            threwBind = true;
+        }
+        assert(threwBind);
+
+        // Multi-op DeleteBond + SetState + CreateMolecule + AddBondExistingToCreated
+        TransformationIR irMulti;
+        irMulti.deleteBond(0, 1, 1, 0);
+        irMulti.setState(0, 0, 0);
+        const auto cid = irMulti.createMolecule(1, {}, 0);
+        irMulti.addBondExistingToCreated(0, 1, cid, 0);
+        const auto cMulti = compileTransformation(irMulti, m);
+        std::vector<std::pair<CreatedMoleculeId, ParticleId>> created;
+        applyTransformationDirect(cMulti, p2.data(), 2, nullptr, st, &created);
+        assert(created.size() == 1 && created[0].first == cid);
+        assert(!st.bound(b, 0));
+        assert(st.siteState(a, 0) == 0);
+        assert(st.bond(a, 1).particle == created[0].second);
+
+        // Stale particle rejection without mutating state
+        st.destroy(b);
+        bool threwStale = false;
+        try {
+            applyTransformationDirect(cBind, p2.data(), 2, nullptr, st);
+        } catch (const StaleEmbeddingError&) {
+            threwStale = true;
+        }
+        assert(threwStale);
     }
     std::cout << "nfnext tests: PASS\n";
     return 0;
