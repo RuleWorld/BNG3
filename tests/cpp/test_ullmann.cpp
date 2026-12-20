@@ -507,23 +507,29 @@ TEST_CASE("Core: NodeType hash equality and LabelState fast comparison semantics
     REQUIRE(BNGcore::BOND_NODE_TYPE == BNGcore::BOND_NODE_TYPE);
 
     // LabelState wildcard transitions via set_state and 1-char/multi-char equality.
+    // Compare through const BNGcore::State& to match virtual State::operator==
+    // and avoid C++20 reversed-operator ambiguity on Clang 15.
     BNGcore::LabelState s0(stType1, "0");
     BNGcore::LabelState sP(stType1, "P");
     BNGcore::LabelState sPP(stType1, "PP");
     BNGcore::LabelState sWild(stType2, "?");
+    const BNGcore::State& bs0 = s0;
+    const BNGcore::State& bsP = sP;
+    const BNGcore::State& bsPP = sPP;
+    const BNGcore::State& bsWild = sWild;
     REQUIRE_FALSE(s0.is_wildcard());
     REQUIRE(sWild.is_wildcard());
-    REQUIRE(s0 == sWild);
-    REQUIRE(sWild == sPP);
-    REQUIRE(s0 != sP);
-    REQUIRE(sP != sPP);
+    REQUIRE(bs0 == bsWild);
+    REQUIRE(bsWild == bsPP);
+    REQUIRE(bs0 != bsP);
+    REQUIRE(bsP != bsPP);
     REQUIRE(s0.less(sP));
     REQUIRE(sP.less(sPP));
     REQUIRE(s0.set_state("?"));
     REQUIRE(s0.is_wildcard());
-    REQUIRE(s0 == sP);
+    REQUIRE(bs0 == bsP);
     REQUIRE(s0.set_state("PP"));
     REQUIRE_FALSE(s0.is_wildcard());
-    REQUIRE(s0 == sPP);
-    REQUIRE(s0 != sP);
+    REQUIRE(bs0 == bsPP);
+    REQUIRE(bs0 != bsP);
 }
