@@ -485,4 +485,29 @@ TEST_CASE("PatternGraph::release_nodes and RxnList::add fast-path dedup semantic
     std::string exactKey2;
     REQUIRE(spList.findExact(sp2, exactKey2).has_value());
     REQUIRE(*spList.findExact(sp2, exactKey2) == 0);
+
+    // Nauty-complete label check and lazy fingerprint backfill on non-nauty-complete species.
+    REQUIRE(pg1.has_nauty_complete_label());
+    BNGcore::PatternGraph pgRaw;
+    pgRaw.set_raw_string("A().B()");
+    REQUIRE_FALSE(pgRaw.has_nauty_complete_label());
+
+    // Graph with a directed edge between two nodes of the same NodeType is not Nauty-complete
+    // (because BNGCORE_NAUTY_DIGRAPH == 0 treats Nauty edges as undirected), triggering lazy
+    // fingerprint backfill cleanly.
+    BNGcore::PatternGraph pgSameTypeEdge;
+    auto* s1 = new BNGcore::Node(typeA);
+    auto* s2 = new BNGcore::Node(typeA);
+    pgSameTypeEdge.add_node(s1);
+    pgSameTypeEdge.add_node(s2);
+    pgSameTypeEdge.add_edge(s1, s2);
+    REQUIRE_FALSE(pgSameTypeEdge.has_nauty_complete_label());
+
+    bng::ast::Species spSame1(bng::ast::SpeciesGraph(BNGcore::PatternGraph(pgSameTypeEdge), ""), 0.0, false, "");
+    bng::ast::Species spSame2(bng::ast::SpeciesGraph(std::move(pgSameTypeEdge), ""), 0.0, false, "");
+    auto [sIdx1, sIns1] = spList.add(std::move(spSame1));
+    auto [sIdx2, sIns2] = spList.add(std::move(spSame2));
+    REQUIRE(sIns1);
+    REQUIRE_FALSE(sIns2);
+    REQUIRE(sIdx1 == sIdx2);
 }

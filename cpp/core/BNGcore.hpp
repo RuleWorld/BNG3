@@ -776,6 +776,10 @@ namespace BNGcore
             void   print ( ) const;
             // compute a structural fingerprint invariant to node ordering
             std::string computeFingerprint ( ) const;
+            // True when Nauty canonical labeling is a complete structural isomorphism
+            // invariant (no rawString_ override and no edges between nodes sharing
+            // the same strict NodeType color class, as in all BioNetGen species graphs).
+            bool has_nauty_complete_label ( ) const noexcept;
             
             // direct access to nodes (careful!!)
             node_iter_t        begin ( ) {  return nodes.begin();  };

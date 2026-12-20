@@ -39,11 +39,13 @@ public:
 private:
     std::pair<std::size_t, bool> addChecked(
         Species species, std::string exact, bool hasExact, bool skipInitialExactLookup = false);
+    void ensureFingerprintIndexPopulated();
     std::vector<Species> species_;
     std::unordered_map<std::string, std::vector<std::size_t>> indicesByLabel_;
     std::unordered_map<std::string, std::vector<std::size_t>> indicesByExactString_;
     std::unordered_map<std::string, std::vector<std::size_t>> indicesByFingerprint_;
     bool checkIso_ = true;
+    bool hasNonNautyCompleteSpecies_ = false;
 };
 
 } // namespace bng::ast

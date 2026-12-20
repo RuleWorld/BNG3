@@ -5066,7 +5066,9 @@ bool ReactionRule::buildReaction(
                 if (exactIndex) {
                     index = *exactIndex;
                 } else {
-                    prodSp.getSpeciesGraph().canonicalLabel();
+                    if (!speciesList.getCheckIso()) {
+                        prodSp.getSpeciesGraph().canonicalLabelRef();
+                    }
                     index = speciesList.addAfterExactMiss(std::move(prodSp), std::move(exact)).first;
                 }
                 productIndices.push_back(index);

@@ -1019,6 +1019,22 @@ PatternGraph::computeFingerprint ( ) const
     return fingerprint;
 }
 
+bool
+PatternGraph::has_nauty_complete_label ( ) const noexcept
+{
+    if ( !rawString_.empty() ) return false;
+    for ( const Node * u : nodes )
+    {
+        const NodeType & ut = u->get_type();
+        for ( edge_const_iter_t it = u->edges_out_begin(); it != u->edges_out_end(); ++it )
+        {
+            if ( compareNodeTypesStrict( ut, (*it)->get_type() ) == 0 )
+                return false;
+        }
+    }
+    return true;
+}
+
 
 // splice g2 onto this graph according to overlap map.
 //  NOTE: overlap_map: g2 -> g1.
