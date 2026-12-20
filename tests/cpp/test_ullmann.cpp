@@ -328,3 +328,91 @@ end actions
     }
     REQUIRE(afterIndices == expectedIndices);
 }
+
+TEST_CASE("Ullmann: reusable reset_target, constrain_node, for_each_match, and Map move", "[Ullmann]") {
+    // 16-molecule chain (>64 nodes) plus a 2-molecule dimer (<=64 nodes) to exercise
+    // both multi-word and single-word dirty-row/singleton refinement and target reuse.
+    std::string chain;
+    for (int i = 0; i < 16; ++i) {
+        if (i > 0) chain += ".";
+        chain += "A(l";
+        if (i > 0) chain += "!" + std::to_string(i);
+        chain += ",r";
+        if (i + 1 < 16) chain += "!" + std::to_string(i + 1);
+        chain += ",x~0)";
+    }
+    auto model = parseModel(
+        "begin parameters\n  k 1.0\nend parameters\n"
+        "begin molecule types\n  A(l,r,x~0~1)\nend molecule types\n"
+        "begin seed species\n  " + chain + " 1\n"
+        "  A(l,r!1,x~0).A(l!1,r,x~0) 1\n"
+        "  A(l,r,x~1) 1\n"
+        "end seed species\n"
+        "begin reaction rules\n"
+        "  A(r!1,x~0).A(l!1,x~0) -> A(r!1,x~1).A(l!1,x~0) k\n"
+        "end reaction rules\n"
+        "begin actions\n  generate_network({overwrite=>1,max_iter=>1})\nend actions\n");
+
+    engine::NetworkGenerator gen(*model);
+    auto network = gen.generate(std::filesystem::path("test_ullmann_reuse.bngl"));
+    const auto& pattern = model->getReactionRules()[0].getReactantPatterns()[0].getGraph();
+    const auto& chainGraph = network.species.get(0).getSpeciesGraph().getGraph();
+    const auto& dimerGraph = network.species.get(1).getSpeciesGraph().getGraph();
+    const auto& monomerGraph = network.species.get(2).getSpeciesGraph().getGraph();
+    REQUIRE(chainGraph.size() > 64);
+    REQUIRE(dimerGraph.size() <= 64);
+
+    // Find first molecule node in pattern
+    const BNGcore::Node* firstPatMol = nullptr;
+    size_t firstPatMolIdx = 0;
+    const auto& pNodes = pattern.node_vector();
+    for (size_t i = 0; i < pNodes.size(); ++i) {
+        if (pNodes[i]->in_degree() == 0 && !pNodes[i]->get_type().is_bond_type()) {
+            firstPatMol = pNodes[i];
+            firstPatMolIdx = i;
+            break;
+        }
+    }
+    REQUIRE(firstPatMol != nullptr);
+
+    // Reuse a single matcher across 3 different target graphs (multi-word, single-word, infeasible).
+    BNGcore::UllmannSGIso reusable(pattern);
+
+    reusable.reset_target(chainGraph);
+    size_t chainMatches = 0;
+    std::vector<const BNGcore::Node*> matchedAnchors;
+    reusable.for_each_match([&](BNGcore::Node* const* cur, size_t n) {
+        REQUIRE(n == pattern.size());
+        ++chainMatches;
+        matchedAnchors.push_back(cur[firstPatMolIdx]);
+        return true;
+    });
+    REQUIRE(chainMatches == 15);
+
+    // Anchor to a specific molecule in the >64-node chain -> exactly 1 match.
+    reusable.constrain_node(firstPatMol, matchedAnchors[7]);
+    size_t anchoredMatches = 0;
+    reusable.for_each_match([&](BNGcore::Node* const* cur, size_t) {
+        REQUIRE(cur[firstPatMolIdx] == matchedAnchors[7]);
+        ++anchoredMatches;
+        return true;
+    });
+    REQUIRE(anchoredMatches == 1);
+
+    // Switch target to monomer (infeasible) -> clears constraint and returns 0.
+    reusable.reset_target(monomerGraph);
+    REQUIRE(reusable.for_each_match([](BNGcore::Node* const*, size_t) { return true; }) == 0);
+
+    // Switch target to dimer (<=64 nodes) -> exactly 1 match, verify move of materialized Map.
+    reusable.reset_target(dimerGraph);
+    BNGcore::Map movedMap;
+    size_t dimerMatches = reusable.for_each_match([&](BNGcore::Node* const*, size_t) {
+        BNGcore::Map tmp = reusable.materialize_map();
+        movedMap = std::move(tmp);
+        return true;
+    });
+    REQUIRE(dimerMatches == 1);
+    REQUIRE(movedMap.size() == pattern.size());
+    REQUIRE(movedMap.get_source_graph() == &pattern);
+    REQUIRE(movedMap.get_target_graph() == &dimerGraph);
+}
