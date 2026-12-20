@@ -5607,6 +5607,14 @@ bool OdeIntegrator::compileDiffExpression(const ast::Expression& expr,
                     n.dependsOnState = out.nodes[*child].dependsOnState;
                     return addNode(n);
                 }
+                if (e.name() == "!" || e.name() == "~") {
+                    DiffNode n;
+                    n.op = DiffNode::Op::Not;
+                    n.a = *child;
+                    n.dependsOnState = out.nodes[*child].dependsOnState;
+                    if (n.dependsOnState) out.hasConditional = true;
+                    return addNode(n);
+                }
                 return std::nullopt;
             }
             case ast::ExpressionKind::Binary: {
@@ -5624,6 +5632,15 @@ bool OdeIntegrator::compileDiffExpression(const ast::Expression& expr,
                 else if (e.name() == "*") n.op = DiffNode::Op::Mul;
                 else if (e.name() == "/") n.op = DiffNode::Op::Div;
                 else if (e.name() == "^" || e.name() == "**") n.op = DiffNode::Op::Pow;
+                else if (e.name() == "==") { n.op = DiffNode::Op::Eq; if (n.dependsOnState) out.hasConditional = true; }
+                else if (e.name() == "!=" || e.name() == "~=") { n.op = DiffNode::Op::Ne; if (n.dependsOnState) out.hasConditional = true; }
+                else if (e.name() == "<") { n.op = DiffNode::Op::Lt; if (n.dependsOnState) out.hasConditional = true; }
+                else if (e.name() == "<=") { n.op = DiffNode::Op::Le; if (n.dependsOnState) out.hasConditional = true; }
+                else if (e.name() == ">") { n.op = DiffNode::Op::Gt; if (n.dependsOnState) out.hasConditional = true; }
+                else if (e.name() == ">=") { n.op = DiffNode::Op::Ge; if (n.dependsOnState) out.hasConditional = true; }
+                else if (e.name() == "&&") { n.op = DiffNode::Op::And; if (n.dependsOnState) out.hasConditional = true; }
+                else if (e.name() == "||") { n.op = DiffNode::Op::Or; if (n.dependsOnState) out.hasConditional = true; }
+                else if (e.name() == "^^") { n.op = DiffNode::Op::Xor; if (n.dependsOnState) out.hasConditional = true; }
                 else return std::nullopt;
                 return addNode(n);
             }
@@ -5671,8 +5688,60 @@ bool OdeIntegrator::compileDiffExpression(const ast::Expression& expr,
                     else if (fn == "asinh") n.op = DiffNode::Op::Asinh;
                     else if (fn == "acosh") n.op = DiffNode::Op::Acosh;
                     else if (fn == "atanh") n.op = DiffNode::Op::Atanh;
-                    else if (fn == "sum" || fn == "avg") return *a0;
-                    else return std::nullopt;
+                    else if (fn == "abs" || fn == "fabs") {
+                        n.op = DiffNode::Op::Abs;
+                        if (n.dependsOnState) out.hasConditional = true;
+                    } else if (fn == "floor") {
+                        n.op = DiffNode::Op::Floor;
+                        if (n.dependsOnState) out.hasConditional = true;
+                    } else if (fn == "ceil" || fn == "ceiling") {
+                        n.op = DiffNode::Op::Ceil;
+                        if (n.dependsOnState) out.hasConditional = true;
+                    } else if (fn == "rint") {
+                        n.op = DiffNode::Op::Rint;
+                        if (n.dependsOnState) out.hasConditional = true;
+                    } else if (fn == "sign") {
+                        n.op = DiffNode::Op::Sign;
+                        if (n.dependsOnState) out.hasConditional = true;
+                    } else if (fn == "sum" || fn == "avg" || fn == "min" || fn == "max") {
+                        return *a0;
+                    } else return std::nullopt;
+                    return addNode(n);
+                }
+                if ((fn == "min" || fn == "max") && args.size() >= 2) {
+                    auto acc = lower(args[0], depth + 1);
+                    if (!acc.has_value()) return std::nullopt;
+                    for (std::size_t i = 1; i < args.size(); ++i) {
+                        const auto rhs = lower(args[i], depth + 1);
+                        if (!rhs.has_value()) return std::nullopt;
+                        DiffNode cmp;
+                        cmp.op = (fn == "min") ? DiffNode::Op::Min : DiffNode::Op::Max;
+                        cmp.a = *acc;
+                        cmp.b = *rhs;
+                        cmp.dependsOnState =
+                            out.nodes[*acc].dependsOnState || out.nodes[*rhs].dependsOnState;
+                        if (cmp.dependsOnState) out.hasConditional = true;
+                        acc = addNode(cmp);
+                    }
+                    return *acc;
+                }
+                if (fn == "if" && args.size() == 3) {
+                    const auto cond = lower(args[0], depth + 1);
+                    const auto tBranch = lower(args[1], depth + 1);
+                    const auto fBranch = lower(args[2], depth + 1);
+                    if (!cond.has_value() || !tBranch.has_value() || !fBranch.has_value()) {
+                        return std::nullopt;
+                    }
+                    DiffNode n;
+                    n.op = DiffNode::Op::If;
+                    n.a = *cond;
+                    n.b = *tBranch;
+                    n.c = *fBranch;
+                    n.dependsOnState =
+                        out.nodes[*tBranch].dependsOnState || out.nodes[*fBranch].dependsOnState;
+                    if (out.nodes[*cond].dependsOnState) {
+                        out.hasConditional = true;
+                    }
                     return addNode(n);
                 }
                 if ((fn == "sum" || fn == "avg") && !args.empty()) {
@@ -5817,6 +5886,7 @@ bool OdeIntegrator::ensureAnalyticalOdeDiffCache() const {
     }
     diffCache_.odeGeneration = reactionCompileGeneration_;
     diffCache_.odeAnalyzed = true;
+    diffCache_.odeHasConditional = false;
     diffCache_.functionalExprs.clear();
 
     if (!hasFunctionalRates_) {
@@ -5830,6 +5900,7 @@ bool OdeIntegrator::ensureAnalyticalOdeDiffCache() const {
         if (rxn.delay > 0.0) {
             diffCache_.functionalExprs.clear();
             diffCache_.odeSupported = false;
+            diffCache_.odeHasConditional = false;
             return false;
         }
         const ast::Expression* exprPtr = nullptr;
@@ -5840,12 +5911,17 @@ bool OdeIntegrator::ensureAnalyticalOdeDiffCache() const {
         } else {
             diffCache_.functionalExprs.clear();
             diffCache_.odeSupported = false;
+            diffCache_.odeHasConditional = false;
             return false;
         }
         if (!compileDiffExpression(*exprPtr, diffCache_.functionalExprs[k])) {
             diffCache_.functionalExprs.clear();
             diffCache_.odeSupported = false;
+            diffCache_.odeHasConditional = false;
             return false;
+        }
+        if (diffCache_.functionalExprs[k].hasConditional) {
+            diffCache_.odeHasConditional = true;
         }
     }
     diffCache_.odeSupported = true;
@@ -5863,6 +5939,7 @@ bool OdeIntegrator::ensureAnalyticalIdaDiffCache() const {
     }
     diffCache_.algebraicGeneration = algebraicRuleGeneration_;
     diffCache_.idaAnalyzed = true;
+    diffCache_.idaHasConditional = false;
     diffCache_.algebraicExprs.clear();
     diffCache_.algebraicExprs.resize(algebraicResiduals_.size());
     for (std::size_t k = 0; k < algebraicResiduals_.size(); ++k) {
@@ -5870,7 +5947,11 @@ bool OdeIntegrator::ensureAnalyticalIdaDiffCache() const {
                                    diffCache_.algebraicExprs[k])) {
             diffCache_.algebraicExprs.clear();
             diffCache_.idaSupported = false;
+            diffCache_.idaHasConditional = false;
             return false;
+        }
+        if (diffCache_.algebraicExprs[k].hasConditional) {
+            diffCache_.idaHasConditional = true;
         }
     }
     diffCache_.idaSupported = true;
@@ -5878,11 +5959,13 @@ bool OdeIntegrator::ensureAnalyticalIdaDiffCache() const {
 }
 
 bool OdeIntegrator::canUseAnalyticalOdeJacobian() const {
-    return algebraicResiduals_.empty() && ensureAnalyticalOdeDiffCache();
+    return algebraicResiduals_.empty() && ensureAnalyticalOdeDiffCache() &&
+           !diffCache_.odeHasConditional;
 }
 
 bool OdeIntegrator::canUseAnalyticalIdaJacobian() const {
-    return !algebraicResiduals_.empty() && ensureAnalyticalIdaDiffCache();
+    return !algebraicResiduals_.empty() && ensureAnalyticalIdaDiffCache() &&
+           !diffCache_.odeHasConditional && !diffCache_.idaHasConditional;
 }
 
 std::pair<double, double> OdeIntegrator::evalDiffExprDual(
@@ -6087,6 +6170,94 @@ std::pair<double, double> OdeIntegrator::evalDiffExprDual(
                     dN * dots[node.c] + dS * dots[node.d];
                 break;
             }
+            case DiffNode::Op::Abs:
+                v = std::abs(vals[node.a]);
+                d = (vals[node.a] > 0.0) ? dots[node.a]
+                    : ((vals[node.a] < 0.0) ? -dots[node.a] : 0.0);
+                break;
+            case DiffNode::Op::Floor:
+                v = std::floor(vals[node.a]);
+                break;
+            case DiffNode::Op::Ceil:
+                v = std::ceil(vals[node.a]);
+                break;
+            case DiffNode::Op::Rint:
+                v = ast::builtins::evaluateRintHalfUp(vals[node.a]);
+                break;
+            case DiffNode::Op::Sign:
+                v = std::isnan(vals[node.a])
+                    ? vals[node.a]
+                    : ((vals[node.a] > 0.0) ? 1.0 : ((vals[node.a] < 0.0) ? -1.0 : 0.0));
+                break;
+            case DiffNode::Op::Not:
+                v = (vals[node.a] == 0.0 || std::isnan(vals[node.a])) ? 1.0 : 0.0;
+                break;
+            case DiffNode::Op::Eq:
+                v = (vals[node.a] == vals[node.b]) ? 1.0 : 0.0;
+                break;
+            case DiffNode::Op::Ne:
+                v = (vals[node.a] != vals[node.b]) ? 1.0 : 0.0;
+                break;
+            case DiffNode::Op::Lt:
+                v = (vals[node.a] < vals[node.b]) ? 1.0 : 0.0;
+                break;
+            case DiffNode::Op::Le:
+                v = (vals[node.a] <= vals[node.b]) ? 1.0 : 0.0;
+                break;
+            case DiffNode::Op::Gt:
+                v = (vals[node.a] > vals[node.b]) ? 1.0 : 0.0;
+                break;
+            case DiffNode::Op::Ge:
+                v = (vals[node.a] >= vals[node.b]) ? 1.0 : 0.0;
+                break;
+            case DiffNode::Op::And: {
+                const bool lhsT = (vals[node.a] != 0.0 && !std::isnan(vals[node.a]));
+                const bool rhsT = (vals[node.b] != 0.0 && !std::isnan(vals[node.b]));
+                v = (lhsT && rhsT) ? 1.0 : 0.0;
+                break;
+            }
+            case DiffNode::Op::Or: {
+                const bool lhsT = (vals[node.a] != 0.0 && !std::isnan(vals[node.a]));
+                const bool rhsT = (vals[node.b] != 0.0 && !std::isnan(vals[node.b]));
+                v = (lhsT || rhsT) ? 1.0 : 0.0;
+                break;
+            }
+            case DiffNode::Op::Xor: {
+                const bool lhsT = (vals[node.a] != 0.0 && !std::isnan(vals[node.a]));
+                const bool rhsT = (vals[node.b] != 0.0 && !std::isnan(vals[node.b]));
+                v = (lhsT != rhsT) ? 1.0 : 0.0;
+                break;
+            }
+            case DiffNode::Op::Min:
+                if (std::isnan(vals[node.a]) || std::isnan(vals[node.b])) {
+                    v = std::numeric_limits<double>::quiet_NaN();
+                    d = 0.0;
+                } else if (vals[node.a] <= vals[node.b]) {
+                    v = vals[node.a];
+                    d = dots[node.a];
+                } else {
+                    v = vals[node.b];
+                    d = dots[node.b];
+                }
+                break;
+            case DiffNode::Op::Max:
+                if (std::isnan(vals[node.a]) || std::isnan(vals[node.b])) {
+                    v = std::numeric_limits<double>::quiet_NaN();
+                    d = 0.0;
+                } else if (vals[node.a] >= vals[node.b]) {
+                    v = vals[node.a];
+                    d = dots[node.a];
+                } else {
+                    v = vals[node.b];
+                    d = dots[node.b];
+                }
+                break;
+            case DiffNode::Op::If: {
+                const bool condT = (vals[node.a] != 0.0 && !std::isnan(vals[node.a]));
+                v = condT ? vals[node.b] : vals[node.c];
+                d = condT ? dots[node.b] : dots[node.c];
+                break;
+            }
         }
         vals[i] = v;
         dots[i] = d;
@@ -6160,6 +6331,59 @@ double OdeIntegrator::evalDiffExprReverse(
                 v = ast::builtins::evaluateHillRate(
                     vals[node.a], vals[node.b], vals[node.c], vals[node.d]);
                 break;
+            case DiffNode::Op::Abs: v = std::abs(vals[node.a]); break;
+            case DiffNode::Op::Floor: v = std::floor(vals[node.a]); break;
+            case DiffNode::Op::Ceil: v = std::ceil(vals[node.a]); break;
+            case DiffNode::Op::Rint:
+                v = ast::builtins::evaluateRintHalfUp(vals[node.a]);
+                break;
+            case DiffNode::Op::Sign:
+                v = std::isnan(vals[node.a])
+                    ? vals[node.a]
+                    : ((vals[node.a] > 0.0) ? 1.0 : ((vals[node.a] < 0.0) ? -1.0 : 0.0));
+                break;
+            case DiffNode::Op::Not:
+                v = (vals[node.a] == 0.0 || std::isnan(vals[node.a])) ? 1.0 : 0.0;
+                break;
+            case DiffNode::Op::Eq: v = (vals[node.a] == vals[node.b]) ? 1.0 : 0.0; break;
+            case DiffNode::Op::Ne: v = (vals[node.a] != vals[node.b]) ? 1.0 : 0.0; break;
+            case DiffNode::Op::Lt: v = (vals[node.a] < vals[node.b]) ? 1.0 : 0.0; break;
+            case DiffNode::Op::Le: v = (vals[node.a] <= vals[node.b]) ? 1.0 : 0.0; break;
+            case DiffNode::Op::Gt: v = (vals[node.a] > vals[node.b]) ? 1.0 : 0.0; break;
+            case DiffNode::Op::Ge: v = (vals[node.a] >= vals[node.b]) ? 1.0 : 0.0; break;
+            case DiffNode::Op::And: {
+                const bool lhsT = (vals[node.a] != 0.0 && !std::isnan(vals[node.a]));
+                const bool rhsT = (vals[node.b] != 0.0 && !std::isnan(vals[node.b]));
+                v = (lhsT && rhsT) ? 1.0 : 0.0;
+                break;
+            }
+            case DiffNode::Op::Or: {
+                const bool lhsT = (vals[node.a] != 0.0 && !std::isnan(vals[node.a]));
+                const bool rhsT = (vals[node.b] != 0.0 && !std::isnan(vals[node.b]));
+                v = (lhsT || rhsT) ? 1.0 : 0.0;
+                break;
+            }
+            case DiffNode::Op::Xor: {
+                const bool lhsT = (vals[node.a] != 0.0 && !std::isnan(vals[node.a]));
+                const bool rhsT = (vals[node.b] != 0.0 && !std::isnan(vals[node.b]));
+                v = (lhsT != rhsT) ? 1.0 : 0.0;
+                break;
+            }
+            case DiffNode::Op::Min:
+                v = (std::isnan(vals[node.a]) || std::isnan(vals[node.b]))
+                    ? std::numeric_limits<double>::quiet_NaN()
+                    : std::min(vals[node.a], vals[node.b]);
+                break;
+            case DiffNode::Op::Max:
+                v = (std::isnan(vals[node.a]) || std::isnan(vals[node.b]))
+                    ? std::numeric_limits<double>::quiet_NaN()
+                    : std::max(vals[node.a], vals[node.b]);
+                break;
+            case DiffNode::Op::If: {
+                const bool condT = (vals[node.a] != 0.0 && !std::isnan(vals[node.a]));
+                v = condT ? vals[node.b] : vals[node.c];
+                break;
+            }
         }
         vals[i] = v;
     }
@@ -6313,6 +6537,55 @@ double OdeIntegrator::evalDiffExprReverse(
                 if (expr.nodes[node.b].dependsOnState) adjs[node.b] += adj * dK;
                 if (expr.nodes[node.c].dependsOnState) adjs[node.c] += adj * dN;
                 if (expr.nodes[node.d].dependsOnState) adjs[node.d] += adj * dS;
+                break;
+            }
+            case DiffNode::Op::Abs:
+                if (vals[node.a] > 0.0) {
+                    adjs[node.a] += adj;
+                } else if (vals[node.a] < 0.0) {
+                    adjs[node.a] -= adj;
+                }
+                break;
+            case DiffNode::Op::Floor:
+            case DiffNode::Op::Ceil:
+            case DiffNode::Op::Rint:
+            case DiffNode::Op::Sign:
+            case DiffNode::Op::Not:
+            case DiffNode::Op::Eq:
+            case DiffNode::Op::Ne:
+            case DiffNode::Op::Lt:
+            case DiffNode::Op::Le:
+            case DiffNode::Op::Gt:
+            case DiffNode::Op::Ge:
+            case DiffNode::Op::And:
+            case DiffNode::Op::Or:
+            case DiffNode::Op::Xor:
+                break;
+            case DiffNode::Op::Min:
+                if (!std::isnan(vals[node.a]) && !std::isnan(vals[node.b])) {
+                    if (vals[node.a] <= vals[node.b]) {
+                        if (expr.nodes[node.a].dependsOnState) adjs[node.a] += adj;
+                    } else {
+                        if (expr.nodes[node.b].dependsOnState) adjs[node.b] += adj;
+                    }
+                }
+                break;
+            case DiffNode::Op::Max:
+                if (!std::isnan(vals[node.a]) && !std::isnan(vals[node.b])) {
+                    if (vals[node.a] >= vals[node.b]) {
+                        if (expr.nodes[node.a].dependsOnState) adjs[node.a] += adj;
+                    } else {
+                        if (expr.nodes[node.b].dependsOnState) adjs[node.b] += adj;
+                    }
+                }
+                break;
+            case DiffNode::Op::If: {
+                const bool condT = (vals[node.a] != 0.0 && !std::isnan(vals[node.a]));
+                if (condT) {
+                    if (expr.nodes[node.b].dependsOnState) adjs[node.b] += adj;
+                } else {
+                    if (expr.nodes[node.c].dependsOnState) adjs[node.c] += adj;
+                }
                 break;
             }
         }
@@ -11749,11 +12022,18 @@ OdeResult OdeIntegrator::integrateCvode(const OdeOptions& opts,
             if (flag != CV_SUCCESS) {
                 throw std::runtime_error("CVodeSetLinearSolver (dense) failed");
             }
-            // For small dense networks (< 100 species), keep CVODE's default
-            // dense finite-difference Jacobian so BDF step-size sequences stay
-            // tightly aligned with canonical BNG2 on sub-atol transient species;
-            // use the analytical dense Jacobian for larger dense networks.
-            if (useAnalyticalJac && nSpecies_ >= 100) {
+            // For small smooth dense networks (< 100 species), keep CVODE's
+            // default dense finite-difference Jacobian so BDF step-size
+            // sequences stay tightly aligned with canonical BNG2 on sub-atol
+            // transient species. Use the analytical dense Jacobian for larger
+            // dense networks AND for conditional/piecewise functional rates
+            // (if/min/max/abs/floor/ceil/rint) where finite-difference
+            // perturbations can straddle a discontinuity and inject a huge
+            // spurious Jacobian spike that stalls Newton convergence.
+            const bool usePiecewiseDenseJac =
+                algebraicResiduals_.empty() && ensureAnalyticalOdeDiffCache() &&
+                diffCache_.odeHasConditional;
+            if ((useAnalyticalJac && nSpecies_ >= 100) || usePiecewiseDenseJac) {
                 flag = CVodeSetJacFn(cvode_mem, cvodeDenseJacWrapper);
                 if (flag != CV_SUCCESS) {
                     throw std::runtime_error("CVodeSetJacFn (dense) failed");
