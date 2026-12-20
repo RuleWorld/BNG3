@@ -390,7 +390,8 @@ std::vector<CompSortEntry> buildSortedComponents(const Node* mol) {
 
 std::string buildBNG2String(const node_container_t& nodes,
                             const std::string& rawString,
-                            std::vector<std::string>* moleculeCompartments) {
+                            std::vector<std::string>* moleculeCompartments,
+                            bool appendCompartmentsSuffix = false) {
     if (moleculeCompartments != nullptr) {
         moleculeCompartments->clear();
     }
@@ -403,85 +404,136 @@ std::string buildBNG2String(const node_container_t& nodes,
 
     // Collect root molecule nodes (entity nodes without entity parents).
     // Most nodes are components/bonds, so filter first without sorting them.
-    node_container_t root_molecules;
-    root_molecules.reserve(nodes.size() > 8 ? 8 : nodes.size());
+    // Stack-allocate up to 16 roots (covers nearly all complexes) with vector fallback.
+    constexpr std::size_t kRootStackMax = 16;
+    Node* rootStack[kRootStackMax];
+    node_container_t rootHeap;
+    std::size_t nRoots = 0;
     for (Node* node : nodes) {
-        if (node->get_type() < ENTITY_NODE_TYPE) {
+        if (node->get_type().is_entity_subtype()) {
             bool has_parents = false;
             for (auto edge_iter = node->edges_in_begin(); edge_iter != node->edges_in_end(); ++edge_iter) {
-                if ((*edge_iter)->get_type() < ENTITY_NODE_TYPE) {
+                if ((*edge_iter)->get_type().is_entity_subtype()) {
                     has_parents = true;
                     break;
                 }
             }
             if (!has_parents) {
-                root_molecules.push_back(node);
+                if (rootHeap.empty()) {
+                    if (nRoots < kRootStackMax) {
+                        rootStack[nRoots++] = node;
+                    } else {
+                        rootHeap.assign(rootStack, rootStack + kRootStackMax);
+                        rootHeap.push_back(node);
+                        ++nRoots;
+                    }
+                } else {
+                    rootHeap.push_back(node);
+                    ++nRoots;
+                }
             }
         }
     }
+    Node** roots = rootHeap.empty() ? rootStack : rootHeap.data();
 
-    if (root_molecules.size() > 1) {
-        // Sort root molecules using Perl BNG2 convention (cmp_molecule):
-        // 1. Molecule name (lexical)
-        // 2. Number of components (ascending)
-        // 3. Component-by-component comparison (name, state, bond count desc)
-        // 4. Canonical index (ascending)
-        // Cache sorted component lists lazily per root molecule so repeated
-        // comparisons between same-type molecules don't re-sort components.
-        const std::size_t nRoots = root_molecules.size();
-        std::vector<std::size_t> order(nRoots);
-        for (std::size_t i = 0; i < nRoots; ++i) order[i] = i;
-        std::vector<std::vector<CompSortEntry>> cachedComps(nRoots);
-        std::vector<unsigned char> hasComps(nRoots, 0);
-
-        auto getComps = [&](std::size_t idx) -> const std::vector<CompSortEntry>& {
-            if (!hasComps[idx]) {
-                cachedComps[idx] = buildSortedComponents(root_molecules[idx]);
-                hasComps[idx] = 1;
-            }
-            return cachedComps[idx];
-        };
-
-        std::sort(order.begin(), order.end(),
-            [&](std::size_t ia, std::size_t ib) -> bool {
-                const Node* a = root_molecules[ia];
-                const Node* b = root_molecules[ib];
-                const int molTypeCmp = compareNodeTypesStrict(a->get_type(), b->get_type());
-                if (molTypeCmp != 0) return molTypeCmp < 0;
-                const auto& ac = getComps(ia);
-                const auto& bc = getComps(ib);
-                if (ac.size() != bc.size()) return ac.size() < bc.size();
-                for (std::size_t i = 0; i < ac.size(); ++i) {
-                    const int compTypeCmp = compareNodeTypesStrict(ac[i].node->get_type(), bc[i].node->get_type());
-                    if (compTypeCmp != 0) return compTypeCmp < 0;
-                    const int compStateCmp = compareStatesStrict(ac[i].node->get_state(), bc[i].node->get_state());
-                    if (compStateCmp != 0) return compStateCmp < 0;
-                    if (ac[i].bonds != bc[i].bonds) return ac[i].bonds > bc[i].bonds;
+    if (nRoots > 1) {
+        // Check whether all root molecules have distinct NodeTypes (e.g. E.S dimer).
+        // When distinct, molecule-type comparison alone orders them with zero
+        // component-sorting allocations.
+        bool hasDupMolType = false;
+        for (std::size_t i = 0; i < nRoots && !hasDupMolType; ++i) {
+            const NodeType& ti = roots[i]->get_type();
+            for (std::size_t j = i + 1; j < nRoots; ++j) {
+                if (ti == roots[j]->get_type() ||
+                    ti.get_type_name() == roots[j]->get_type().get_type_name()) {
+                    hasDupMolType = true;
+                    break;
                 }
-                return a->get_index() < b->get_index();
-            });
-
-        node_container_t sorted_roots;
-        sorted_roots.reserve(nRoots);
-        for (std::size_t idx : order) {
-            sorted_roots.push_back(root_molecules[idx]);
+            }
         }
-        root_molecules.swap(sorted_roots);
+
+        if (!hasDupMolType) {
+            std::sort(roots, roots + nRoots,
+                [](const Node* a, const Node* b) -> bool {
+                    const int molTypeCmp = compareNodeTypesStrict(a->get_type(), b->get_type());
+                    if (molTypeCmp != 0) return molTypeCmp < 0;
+                    return a->get_index() < b->get_index();
+                });
+        } else {
+            // Sort root molecules using Perl BNG2 convention (cmp_molecule):
+            // 1. Molecule name (lexical)
+            // 2. Number of components (ascending)
+            // 3. Component-by-component comparison (name, state, bond count desc)
+            // 4. Canonical index (ascending)
+            std::vector<std::size_t> order(nRoots);
+            for (std::size_t i = 0; i < nRoots; ++i) order[i] = i;
+            std::vector<std::vector<CompSortEntry>> cachedComps(nRoots);
+            std::vector<unsigned char> hasComps(nRoots, 0);
+
+            auto getComps = [&](std::size_t idx) -> const std::vector<CompSortEntry>& {
+                if (!hasComps[idx]) {
+                    cachedComps[idx] = buildSortedComponents(roots[idx]);
+                    hasComps[idx] = 1;
+                }
+                return cachedComps[idx];
+            };
+
+            std::sort(order.begin(), order.end(),
+                [&](std::size_t ia, std::size_t ib) -> bool {
+                    const Node* a = roots[ia];
+                    const Node* b = roots[ib];
+                    const int molTypeCmp = compareNodeTypesStrict(a->get_type(), b->get_type());
+                    if (molTypeCmp != 0) return molTypeCmp < 0;
+                    const auto& ac = getComps(ia);
+                    const auto& bc = getComps(ib);
+                    if (ac.size() != bc.size()) return ac.size() < bc.size();
+                    for (std::size_t i = 0; i < ac.size(); ++i) {
+                        const int compTypeCmp = compareNodeTypesStrict(ac[i].node->get_type(), bc[i].node->get_type());
+                        if (compTypeCmp != 0) return compTypeCmp < 0;
+                        const int compStateCmp = compareStatesStrict(ac[i].node->get_state(), bc[i].node->get_state());
+                        if (compStateCmp != 0) return compStateCmp < 0;
+                        if (ac[i].bonds != bc[i].bonds) return ac[i].bonds > bc[i].bonds;
+                    }
+                    return a->get_index() < b->get_index();
+                });
+
+            if (nRoots <= kRootStackMax) {
+                Node* tmp[kRootStackMax];
+                for (std::size_t i = 0; i < nRoots; ++i) tmp[i] = roots[order[i]];
+                for (std::size_t i = 0; i < nRoots; ++i) roots[i] = tmp[i];
+            } else {
+                node_container_t sorted_roots;
+                sorted_roots.reserve(nRoots);
+                for (std::size_t idx : order) sorted_roots.push_back(roots[idx]);
+                rootHeap.swap(sorted_roots);
+                roots = rootHeap.data();
+            }
+        }
     }
 
     int ii = 1;
     std::vector<std::pair<const Node*, int>> bond_index;
-    bond_index.reserve(8);
+    if (nRoots > 1) bond_index.reserve(8);
     std::string s;
-    s.reserve(root_molecules.size() * 24);
+    s.reserve(nRoots * 24);
     if (moleculeCompartments != nullptr) {
-        moleculeCompartments->reserve(root_molecules.size());
+        moleculeCompartments->reserve(nRoots);
     }
-    for (std::size_t idx = 0; idx < root_molecules.size(); ++idx) {
+    bool hasAnyComp = false;
+    for (std::size_t idx = 0; idx < nRoots; ++idx) {
         if (idx > 0) s.push_back('.');
-        root_molecules[idx]->append_BNG2_string(s, bond_index, ii);
+        roots[idx]->append_BNG2_string(s, bond_index, ii);
+        const std::string& mc = roots[idx]->get_compartment();
+        if (!mc.empty()) hasAnyComp = true;
         if (moleculeCompartments != nullptr) {
-            moleculeCompartments->push_back(root_molecules[idx]->get_compartment());
+            moleculeCompartments->push_back(mc);
+        }
+    }
+    if (appendCompartmentsSuffix && hasAnyComp) {
+        s += "||";
+        for (std::size_t idx = 0; idx < nRoots; ++idx) {
+            if (idx > 0) s.push_back(',');
+            s += roots[idx]->get_compartment();
         }
     }
     return s;
@@ -509,29 +561,23 @@ PatternGraph::get_BNG2_string ( std::vector<std::string>& moleculeCompartments )
 std::string
 PatternGraph::get_BNG2_string_with_compartments ( ) const
 {
-    std::vector<std::string> molComps;
-    std::string base = get_BNG2_string(molComps);
-    // Append sorted compartment info to distinguish species with different
-    // per-molecule compartment assignments.
-    bool hasAnyComp = false;
-    for (const auto& c : molComps) {
-        if (!c.empty()) { hasAnyComp = true; break; }
-    }
-    if (hasAnyComp) {
-        base += "||";
-        for (size_t i = 0; i < molComps.size(); ++i) {
-            if (i > 0) base += ",";
-            base += molComps[i];
-        }
-    }
-    return base;
+    return buildBNG2String(nodes, rawString_, nullptr, true);
 }
 
 // Generate a canonical string for graph (requires that canonical ordering has been determined.
 std::string
 PatternGraph::get_label ( ) const
 {
-    return get_label(false);
+    return get_label_ref();
+}
+
+const std::string &
+PatternGraph::get_label_ref ( ) const
+{
+    if ( !rawString_.empty() ) return rawString_;
+    if ( canonical_flag ) return label;
+    get_label(false);
+    return label;
 }
 
 

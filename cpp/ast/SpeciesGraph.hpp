@@ -19,6 +19,7 @@ public:
     // Structural canonical label; per-molecule and outer compartments are
     // deliberately excluded, so this is not a complete species identity.
     std::string canonicalLabel() const;
+    const std::string& canonicalLabelRef() const;
     std::string fingerprint() const;
     // Compare exact graph identity (node types, exact states, connectivity,
     // and per-molecule compartments). Wildcard state matching is deliberately

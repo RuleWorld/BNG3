@@ -426,32 +426,66 @@ inline void appendUintptr(std::string& out, std::uintptr_t value) {
 std::string reactionLabel(
     const ReactionRule& rule,
     const std::vector<std::size_t>& reactants,
-    const std::vector<std::string>& products) {
+    const std::vector<std::size_t>& productIndices,
+    const SpeciesList& speciesList) {
     // Sort reactants for label/dedup (actual Rxn preserves BNGL pattern order)
-    auto sortedReactants = reactants;
-    if (sortedReactants.size() > 1) {
-        std::sort(sortedReactants.begin(), sortedReactants.end());
+    constexpr std::size_t kStackMax = 8;
+    std::size_t rStack[kStackMax];
+    std::vector<std::size_t> rHeap;
+    const std::size_t nR = reactants.size();
+    const std::size_t* rPtr = reactants.data();
+    if (nR > 1) {
+        std::size_t* dst = rStack;
+        if (nR > kStackMax) {
+            rHeap.resize(nR);
+            dst = rHeap.data();
+        }
+        std::copy(reactants.begin(), reactants.end(), dst);
+        if (nR == 2) {
+            if (dst[0] > dst[1]) std::swap(dst[0], dst[1]);
+        } else {
+            std::sort(dst, dst + nR);
+        }
+        rPtr = dst;
     }
-    std::size_t reserveLen = rule.getLabel().size() + 16 + sortedReactants.size() * 8;
-    for (const auto& p : products) {
-        reserveLen += p.size() + 1;
+
+    const std::size_t nP = productIndices.size();
+    const std::string* pStack[kStackMax];
+    std::vector<const std::string*> pHeap;
+    const std::string** pPtrs = pStack;
+    if (nP > kStackMax) {
+        pHeap.resize(nP);
+        pPtrs = pHeap.data();
     }
+    std::size_t reserveLen = rule.getLabel().size() + 16 + nR * 8;
+    for (std::size_t i = 0; i < nP; ++i) {
+        const std::string& lbl = speciesList.get(productIndices[i]).getSpeciesGraph().canonicalLabelRef();
+        pPtrs[i] = &lbl;
+        reserveLen += lbl.size() + 1;
+    }
+    if (nP == 2) {
+        if (*pPtrs[1] < *pPtrs[0]) std::swap(pPtrs[0], pPtrs[1]);
+    } else if (nP > 2) {
+        std::sort(pPtrs, pPtrs + nP,
+            [](const std::string* a, const std::string* b) { return *a < *b; });
+    }
+
     std::string out;
     out.reserve(reserveLen);
     out += rule.getLabel();
     out.push_back('|');
-    for (std::size_t i = 0; i < sortedReactants.size(); ++i) {
+    for (std::size_t i = 0; i < nR; ++i) {
         if (i != 0) {
             out.push_back(',');
         }
-        appendSizeT(out, sortedReactants[i]);
+        appendSizeT(out, rPtr[i]);
     }
     out += "->";
-    for (std::size_t i = 0; i < products.size(); ++i) {
+    for (std::size_t i = 0; i < nP; ++i) {
         if (i != 0) {
             out.push_back(',');
         }
-        out += products[i];
+        out += *pPtrs[i];
     }
     return out;
 }
@@ -461,8 +495,11 @@ std::string reactionLabel(
 BNGcore::Node* findAttachedUnboundBondNode(BNGcore::Node* componentNode) {
     if (componentNode == nullptr) return nullptr;
     for (auto edge = componentNode->edges_out_begin(); edge != componentNode->edges_out_end(); ++edge) {
-        if (isBondNode(**edge) && (*edge)->get_state().get_BNG2_string() == "!-") {
-            return *edge;
+        if (isBondNode(**edge)) {
+            const auto& st = (*edge)->get_state();
+            if (!st.is_wildcard() && st == BNGcore::UNBOUND_STATE) {
+                return *edge;
+            }
         }
     }
     return nullptr;
@@ -608,6 +645,7 @@ FlatNodeMap cloneGraphIntoTarget(
         srcNodes.push_back(src);
         auto* clone = src->clone();
         clone->set_index(savedIndices.back());
+        clone->reserve_edges(src->in_degree(), src->out_degree());
         target.add_node(clone);
         clones.entries.emplace_back(src, clone);
     }
@@ -1912,7 +1950,15 @@ double identicalReactantPatternPermutationFactor(
 struct ReactantMatchPlan {
     struct MolReq {
         const BNGcore::NodeType* type;
+        uint64_t typeHash;
         std::size_t needed;
+    };
+    struct StatefulCompReq {
+        const BNGcore::Node* node;
+        const BNGcore::NodeType* type;
+        uint64_t typeHash;
+        const BNGcore::StateType* stateType;
+        const BNGcore::LabelState* labelState;
     };
     struct NodeCheck {
         bool isMol = false;
@@ -1943,8 +1989,9 @@ struct ReactantMatchPlan {
     };
 
     std::vector<MolReq> molReqs;
-    std::vector<const BNGcore::Node*> requiredStatefulComps;
+    std::vector<StatefulCompReq> requiredStatefulComps;
     std::size_t requiredExplicitBoundBonds = 0;
+    std::size_t minBoundBondsNeeded = 0;
     bool needsAnyBoundBond = false;
     std::vector<NodeCheck> nodeChecks;
     std::vector<RxnCenterRow> rxnCenterRows;
@@ -2336,13 +2383,21 @@ void ReactionRule::initialize() {
                         }
                     }
                     if (!found) {
-                        plan.molReqs.push_back({mt, 1});
+                        plan.molReqs.push_back({mt, mt->type_hash(), 1});
                     }
                 } else {
                     chk.isComp = true;
                     if (!pNode->get_state().is_wildcard() &&
                         !pNode->get_state().get_BNG2_string().empty()) {
-                        plan.requiredStatefulComps.push_back(pNode);
+                        const auto& st = pNode->get_state();
+                        const auto* nt = &pNode->get_type();
+                        plan.requiredStatefulComps.push_back({
+                            pNode,
+                            nt,
+                            nt->type_hash(),
+                            &st.get_type(),
+                            dynamic_cast<const BNGcore::LabelState*>(&st)
+                        });
                     }
                     bool hasAnyWild = false;
                     bool hasBoundWild = false;
@@ -2363,6 +2418,9 @@ void ReactionRule::initialize() {
                     chk.bondMode = hasAnyWild ? 2 : (hasBoundWild ? 1 : 0);
                 }
             }
+            plan.minBoundBondsNeeded = plan.needsAnyBoundBond
+                ? std::max<std::size_t>(1, plan.requiredExplicitBoundBonds)
+                : 0;
 
             if (pi < reactionCenter_.size() && pi < patternCache_->reactantInfo.size()) {
                 const auto& rInfo = patternCache_->reactantInfo;
@@ -3341,7 +3399,7 @@ std::vector<ReactionRule::EmbeddingResult> ReactionRule::findEmbeddingsForSpecie
 
     const auto& patternMoleculeReqs = plan.molReqs;
     const auto& requiredStatefulComps = plan.requiredStatefulComps;
-    const std::size_t requiredExplicitBoundBonds = plan.requiredExplicitBoundBonds;
+    const std::size_t minBoundBondsNeeded = plan.minBoundBondsNeeded;
     const bool needsAnyBoundBond = plan.needsAnyBoundBond;
     const bool hasPreFilter =
         !patternMoleculeReqs.empty() || needsAnyBoundBond || !requiredStatefulComps.empty();
@@ -3534,45 +3592,70 @@ std::vector<ReactionRule::EmbeddingResult> ReactionRule::findEmbeddingsForSpecie
             std::fill(compMatched.begin(), compMatched.end(), 0);
             std::size_t targetBoundBonds = 0;
             std::size_t compsRemaining = requiredStatefulComps.size();
+            std::size_t molReqsRemaining = patternMoleculeReqs.size();
             for (const BNGcore::Node* tNode : targetGraph.node_vector()) {
-                if (isBondNode(*tNode)) {
-                    if (needsAnyBoundBond && tNode->get_state() == BNGcore::BOUND_STATE) {
-                        ++targetBoundBonds;
+                const BNGcore::NodeType* tt = &tNode->get_type();
+                if (tt->is_bond_type()) {
+                    if (targetBoundBonds < minBoundBondsNeeded) {
+                        const auto& st = tNode->get_state();
+                        const bool isBound = (&st.get_type() == &BNGcore::BOND_STATE_TYPE)
+                            ? static_cast<const BNGcore::LabelState&>(st).equals_same_type(BNGcore::BOUND_STATE)
+                            : (st == BNGcore::BOUND_STATE);
+                        if (isBound) {
+                            ++targetBoundBonds;
+                            if (compsRemaining == 0 && molReqsRemaining == 0 &&
+                                targetBoundBonds >= minBoundBondsNeeded) {
+                                break;
+                            }
+                        }
                     }
                 } else if (tNode->in_degree() == 0) {
-                    const BNGcore::NodeType* tt = &tNode->get_type();
-                    for (std::size_t m = 0; m < patternMoleculeReqs.size(); ++m) {
-                        if (molCounts[m] < patternMoleculeReqs[m].needed &&
-                            (patternMoleculeReqs[m].type == tt || *patternMoleculeReqs[m].type == *tt)) {
-                            ++molCounts[m];
-                            break;
+                    if (molReqsRemaining > 0) {
+                        const uint64_t tHash = tt->type_hash();
+                        for (std::size_t m = 0; m < patternMoleculeReqs.size(); ++m) {
+                            if (molCounts[m] < patternMoleculeReqs[m].needed &&
+                                (patternMoleculeReqs[m].type == tt ||
+                                 (patternMoleculeReqs[m].typeHash == tHash &&
+                                  patternMoleculeReqs[m].type->equals_slow(*tt)))) {
+                                ++molCounts[m];
+                                if (molCounts[m] == patternMoleculeReqs[m].needed) {
+                                    --molReqsRemaining;
+                                    if (compsRemaining == 0 && molReqsRemaining == 0 &&
+                                        targetBoundBonds >= minBoundBondsNeeded) {
+                                        goto prefilter_passed;
+                                    }
+                                }
+                                break;
+                            }
                         }
                     }
                 } else if (compsRemaining > 0) {
-                    const BNGcore::NodeType* tt = &tNode->get_type();
+                    const uint64_t tHash = tt->type_hash();
                     for (std::size_t c = 0; c < requiredStatefulComps.size(); ++c) {
                         if (compMatched[c]) continue;
-                        const BNGcore::Node* pc = requiredStatefulComps[c];
-                        if ((&pc->get_type() == tt || pc->get_type() == *tt) &&
-                            pc->get_state() == tNode->get_state()) {
-                            compMatched[c] = 1;
-                            --compsRemaining;
+                        const auto& req = requiredStatefulComps[c];
+                        if (req.type == tt || (req.typeHash == tHash && req.type->equals_slow(*tt))) {
+                            const auto& ts = tNode->get_state();
+                            const bool stEq = (req.labelState != nullptr && &ts.get_type() == req.stateType)
+                                ? req.labelState->equals_same_type(static_cast<const BNGcore::LabelState&>(ts))
+                                : (req.node->get_state() == ts);
+                            if (stEq) {
+                                compMatched[c] = 1;
+                                --compsRemaining;
+                                if (compsRemaining == 0 && molReqsRemaining == 0 &&
+                                    targetBoundBonds >= minBoundBondsNeeded) {
+                                    goto prefilter_passed;
+                                }
+                            }
                         }
                     }
                 }
             }
-            if (compsRemaining > 0) continue;
-            if (needsAnyBoundBond && targetBoundBonds == 0) continue;
-            if (targetBoundBonds < requiredExplicitBoundBonds) continue;
-            bool molsOk = true;
-            for (std::size_t m = 0; m < patternMoleculeReqs.size(); ++m) {
-                if (molCounts[m] < patternMoleculeReqs[m].needed) {
-                    molsOk = false;
-                    break;
-                }
+            if (compsRemaining > 0 || molReqsRemaining > 0 || targetBoundBonds < minBoundBondsNeeded) {
+                continue;
             }
-            if (!molsOk) continue;
         }
+        prefilter_passed:;
 
         matcher.reset_target(targetGraph);
 
@@ -4670,7 +4753,6 @@ bool ReactionRule::buildReaction(
     }
 
     std::vector<std::size_t> productIndices;
-    std::vector<std::string> productLabels;
   std::string productLocalRateContext;
 
   if (debug) {
@@ -4978,14 +5060,13 @@ bool ReactionRule::buildReaction(
                     index = *exactIndex;
                 } else {
                     prodSp.getSpeciesGraph().canonicalLabel();
-                    index = speciesList.addWithExactKey(std::move(prodSp), std::move(exact)).first;
+                    index = speciesList.addAfterExactMiss(std::move(prodSp), std::move(exact)).first;
                 }
-                productLabels.push_back(speciesList.get(index).getSpeciesGraph().canonicalLabel());
                 productIndices.push_back(index);
             }
         }
         // else: Pure degradation rule (e.g., A() -> 0): no products
-        // productIndices and productLabels remain empty
+        // productIndices remain empty
     } else {
         FlatNodeIndexMap aggNodeToComp;
         auto productGraphs = splitIntoSpeciesGraphsByMove(std::move(aggregateGraph), &aggNodeToComp);
@@ -5314,13 +5395,11 @@ bool ReactionRule::buildReaction(
                 index = *exactIndex;
             } else {
                 prodSp.getSpeciesGraph().canonicalLabel();
-                index = speciesList.addWithExactKey(std::move(prodSp), std::move(exact)).first;
+                index = speciesList.addAfterExactMiss(std::move(prodSp), std::move(exact)).first;
             }
-            productLabels.push_back(speciesList.get(index).getSpeciesGraph().canonicalLabel());
             productIndices.push_back(index);
         }
     }
-    std::sort(productLabels.begin(), productLabels.end());
 
     // Do NOT sort reactantIndices or productIndices — preserve BNGL pattern order (Perl compatibility)
 
@@ -5381,7 +5460,7 @@ bool ReactionRule::buildReaction(
   }
 
   const bool hasTotalRate = patternCache_->hasTotalRateModifier;
-  const std::string label = reactionLabel(*this, reactantIndices, productLabels);
+  const std::string label = reactionLabel(*this, reactantIndices, productIndices, speciesList);
     const bool added = rxnList.add(Rxn(
         label,
         reactantIndices,

@@ -52,18 +52,20 @@ bool keepOriginRuleInSignature(const Rxn& reaction) {
 
 std::string reactionSignature(
     const Rxn& reaction,
-    const std::vector<std::size_t>& sortedReactants,
-    const std::vector<std::size_t>& sortedProducts) {
+    const std::size_t* sortedReactants,
+    std::size_t nReactants,
+    const std::size_t* sortedProducts,
+    std::size_t nProducts) {
     std::string out;
     out.reserve(64 + reaction.getRateLaw().size());
-    for (std::size_t i = 0; i < sortedReactants.size(); ++i) {
+    for (std::size_t i = 0; i < nReactants; ++i) {
         if (i != 0) {
             out.push_back(',');
         }
         appendSizeT(out, sortedReactants[i]);
     }
     out += "->";
-    for (std::size_t i = 0; i < sortedProducts.size(); ++i) {
+    for (std::size_t i = 0; i < nProducts; ++i) {
         if (i != 0) {
             out.push_back(',');
         }
@@ -100,20 +102,55 @@ bool RxnList::add(Rxn reaction) {
     // dedup so generated and loaded networks match Perl on both paths.
     // Zero-effect rules (0 -> 0, from SBML import of empty reactions) are
     // exempt: BNG3 deliberately preserves them as rate-carrying no-ops.
-    auto sortedReactants = reaction.getReactants();
-    auto sortedProducts = reaction.getProducts();
-    if (sortedReactants.size() > 1) {
-        std::sort(sortedReactants.begin(), sortedReactants.end());
+    const auto& rawReactants = reaction.getReactants();
+    const auto& rawProducts = reaction.getProducts();
+    const std::size_t nR = rawReactants.size();
+    const std::size_t nP = rawProducts.size();
+
+    constexpr std::size_t kStackMax = 8;
+    std::size_t rStack[kStackMax];
+    std::size_t pStack[kStackMax];
+    std::vector<std::size_t> rHeap;
+    std::vector<std::size_t> pHeap;
+
+    const std::size_t* rPtr = rawReactants.data();
+    if (nR > 1) {
+        std::size_t* dst = rStack;
+        if (nR > kStackMax) {
+            rHeap.resize(nR);
+            dst = rHeap.data();
+        }
+        std::copy(rawReactants.begin(), rawReactants.end(), dst);
+        if (nR == 2) {
+            if (dst[0] > dst[1]) std::swap(dst[0], dst[1]);
+        } else {
+            std::sort(dst, dst + nR);
+        }
+        rPtr = dst;
     }
-    if (sortedProducts.size() > 1) {
-        std::sort(sortedProducts.begin(), sortedProducts.end());
+
+    const std::size_t* pPtr = rawProducts.data();
+    if (nP > 1) {
+        std::size_t* dst = pStack;
+        if (nP > kStackMax) {
+            pHeap.resize(nP);
+            dst = pHeap.data();
+        }
+        std::copy(rawProducts.begin(), rawProducts.end(), dst);
+        if (nP == 2) {
+            if (dst[0] > dst[1]) std::swap(dst[0], dst[1]);
+        } else {
+            std::sort(dst, dst + nP);
+        }
+        pPtr = dst;
     }
+
     const bool isConsumingDelayed =
         reaction.getDelayExpression().has_value() && !reaction.isNonConsuming();
-    if (!sortedReactants.empty() && sortedReactants == sortedProducts && !isConsumingDelayed) {
+    if (nR > 0 && nR == nP && !isConsumingDelayed && std::equal(rPtr, rPtr + nR, pPtr)) {
         return false;
     }
-    const auto signature = reactionSignature(reaction, sortedReactants, sortedProducts);
+    const auto signature = reactionSignature(reaction, rPtr, nR, pPtr, nP);
     const auto existing = indexBySignature_.find(signature);
     if (existing != indexBySignature_.end()) {
         static const bool debugFactors = (std::getenv("BNG_DEBUG_FACTORS") != nullptr);

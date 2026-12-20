@@ -497,6 +497,10 @@ namespace BNGcore
             size_t  in_degree   ( ) const { return edges_in.size();  };
             size_t  out_degree  ( ) const { return edges_out.size(); };
             // add and delete edges
+            void  reserve_edges   ( size_t in_cap, size_t out_cap ) {
+                if ( in_cap > 0 ) edges_in.reserve( in_cap );
+                if ( out_cap > 0 ) edges_out.reserve( out_cap );
+            };
             void  add_edge_in     ( Node * node );
             void  add_edge_out    ( Node * node );
             bool  delete_edge_in  ( Node * node );
@@ -597,6 +601,7 @@ namespace BNGcore
             std::string  get_BNG2_string_with_compartments ( ) const;
             std::string  get_label ( ) const ;
             std::string  get_label ( bool preserve_prior_order ) const;
+            const std::string & get_label_ref ( ) const;
             // set a raw string representation (used for species loaded from .net files)
             void  set_raw_string ( const std::string & raw ) { rawString_ = raw; };
             const std::string& get_raw_string ( ) const { return rawString_; };    
