@@ -60,12 +60,16 @@ def compact(text: str) -> str:
         if text.count(needle) != 1:
             raise ValueError(f"expected exactly one occurrence of {needle!r}")
     if "\\0" in text or "\\x00" in text:
-        raise ValueError("embedded NUL escapes are not supported by const char* name tables")
+        raise ValueError(
+            "embedded NUL escapes are not supported by const char* name tables"
+        )
     text = text.replace(ATN_ARRAY_OLD, ATN_ARRAY_NEW)
     text = text.replace(VIEW_ASSIGN_OLD, VIEW_ASSIGN_NEW)
     text = text.replace(VIEW_DECL, STORAGE_DECL + VIEW_DECL)
     text = text.replace("namespace {\n", "namespace {\n\n" + HELPER, 1)
-    text, count = NAMES_BLOCK.subn(lambda m: f"bng3AntlrNames({{\n{m.group(1)}\n    }}){m.group(2)}\n", text)
+    text, count = NAMES_BLOCK.subn(
+        lambda m: f"bng3AntlrNames({{\n{m.group(1)}\n    }}){m.group(2)}\n", text
+    )
     if count == 0:
         raise ValueError("no std::vector<std::string> name tables found")
     return text
@@ -73,7 +77,9 @@ def compact(text: str) -> str:
 
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
-    parser.add_argument("--check", action="store_true", help="fail if any file needs compaction")
+    parser.add_argument(
+        "--check", action="store_true", help="fail if any file needs compaction"
+    )
     parser.add_argument("--dir", type=Path, default=GENERATED_DIR)
     args = parser.parse_args(argv)
     stale = []
@@ -89,7 +95,10 @@ def main(argv: list[str] | None = None) -> int:
             path.write_bytes(updated.encode("utf-8"))
             print(f"compacted {path}")
     if stale:
-        print(f"needs compaction: {', '.join(stale)} (run {Path(__file__).name})", file=sys.stderr)
+        print(
+            f"needs compaction: {', '.join(stale)} (run {Path(__file__).name})",
+            file=sys.stderr,
+        )
         return 1
     return 0
 
