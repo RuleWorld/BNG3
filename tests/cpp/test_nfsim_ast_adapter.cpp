@@ -38,7 +38,7 @@
 #include <antlr4-runtime.h>
 #include "io/XmlWriter.hpp"
 #include "io/BnglWriter.hpp"
-#include "parser/BNGAstVisitor.hpp"
+#include "parser/ParseBngl.hpp"
 
 namespace {
 
