@@ -7838,7 +7838,6 @@ BngExecutionResult executeFromBioNetGen(const bng::compile::CompiledModel& sourc
         }
     }
 
-    constexpr std::uint32_t kNoPerMatchCacheRadius = 0xFFFFFFFFu;
     struct RuleIncPlan {
         enum class Kind : std::uint8_t {
             None = 0,
@@ -7864,7 +7863,7 @@ BngExecutionResult executeFromBioNetGen(const bng::compile::CompiledModel& sourc
         bool collapse0{false};
         bool requiresAcyclic{false};
         double extraVolumeFactor{1.0};
-        std::uint32_t perMatchCacheRadius{kNoPerMatchCacheRadius};
+        std::uint32_t perMatchCacheRadius{IncrementalRuleIndex::kNone};
     };
     auto isProductMolecularityStaticallySatisfied = [&](const ExpandedRuleIR& rule) -> bool {
         if (rule.product_molecularity.empty()) return true;
@@ -8380,7 +8379,7 @@ BngExecutionResult executeFromBioNetGen(const bng::compile::CompiledModel& sourc
     std::uint32_t maxPmCacheRadius = 0;
     for (std::size_t ri = 0; ri < nExpandedRules; ++ri) {
         if (ruleIncPlans[ri].kind == RuleIncPlan::Kind::SingleNodePerMatch &&
-            ruleIncPlans[ri].perMatchCacheRadius != kNoPerMatchCacheRadius) {
+            ruleIncPlans[ri].perMatchCacheRadius != IncrementalRuleIndex::kNone) {
             pmCachedRules.push_back(ri);
             if (ruleIncPlans[ri].perMatchCacheRadius > maxPmCacheRadius) {
                 maxPmCacheRadius = ruleIncPlans[ri].perMatchCacheRadius;
@@ -9528,7 +9527,7 @@ BngExecutionResult executeFromBioNetGen(const bng::compile::CompiledModel& sourc
                             const double baseRate = (!rule.runtime_arrhenius.enabled && !hasLocalFuncs)
                                 ? evalGlobalRate() : rate;
                             const bool useSlotCache =
-                                (plan.perMatchCacheRadius != kNoPerMatchCacheRadius);
+                                (plan.perMatchCacheRadius != IncrementalRuleIndex::kNone);
                             if (useSlotCache) {
                                 const std::size_t cap = state.capacity();
                                 if (pmCachedWeights[index].size() < cap) {
