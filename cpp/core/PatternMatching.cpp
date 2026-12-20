@@ -12,35 +12,17 @@
 namespace bng::core {
 namespace {
 
-bool isBondNode(const BNGcore::Node& node) {
-    return node.get_type().get_type_name() == BNGcore::BOND_NODE_TYPE.get_type_name();
+inline bool isBondNode(const BNGcore::Node& node) {
+    return node.get_type().is_bond_type();
 }
 
-bool isWildcardBondNode(const BNGcore::Node& node) {
+inline bool isWildcardBondNode(const BNGcore::Node& node) {
     if (!isBondNode(node) || node.in_degree() != 1) return false;
-    const auto state = node.get_state().get_BNG2_string();
-    return state == "!+" || state == "!?";
+    const auto& st = node.get_state();
+    return st.is_wildcard() || st == BNGcore::BOUND_STATE;
 }
 
-// Collect pattern nodes whose target images distinguish distinct embeddings
-// (all molecule, component, explicit-bond, and unbound-marker nodes; single-site
-// wildcard bond predicates `!+` and `!?` are excluded so multi-bonded target
-// components are counted once per component mapping).
-std::vector<BNGcore::Node*> collectNonWildcardPatternNodes(
-    const BNGcore::PatternGraph& pattern, bool& hasWildcardBond) {
-    hasWildcardBond = false;
-    std::vector<BNGcore::Node*> keyNodes;
-    for (auto it = pattern.begin(); it != pattern.end(); ++it) {
-        if (isWildcardBondNode(**it)) {
-            hasWildcardBond = true;
-        } else {
-            keyNodes.push_back(*it);
-        }
-    }
-    return keyNodes;
-}
-
-bool isComponentNode(const BNGcore::Node& node) {
+inline bool isComponentNode(const BNGcore::Node& node) {
     if (isBondNode(node)) return false;
     for (auto edge = node.edges_in_begin(); edge != node.edges_in_end(); ++edge) {
         if (!isBondNode(**edge)) return true;
@@ -48,57 +30,109 @@ bool isComponentNode(const BNGcore::Node& node) {
     return false;
 }
 
-bool isMoleculeNode(const BNGcore::Node& node) {
+inline bool isMoleculeNode(const BNGcore::Node& node) {
     return !isBondNode(node) && !isComponentNode(node);
 }
 
-bool nodeCompatible(const BNGcore::Node& patternNode, const BNGcore::Node& targetNode) {
-    if (!(patternNode.get_type() == targetNode.get_type())) return false;
-    return patternNode.get_state() == targetNode.get_state();
-}
+// Precomputed per-pattern-node semantic checks so every Ullmann candidate is
+// validated directly on `Node* const* cur_map` with zero heap allocations,
+// zero std::map lookups, and zero get_BNG2_string() calls.
+struct PatternNodeCheck {
+    bool isMol = false;
+    bool isComp = false;
+    // 0 = exact bond count, 1 = at least (!+), 2 = any (!?)
+    uint8_t bondMode = 0;
+    std::size_t patternBondCount = 0;
+    const std::string* requiredComp = nullptr;
+};
 
-bool embeddingRespectsBioNetGenSemantics(const BNGcore::PatternGraph& pattern,
-                                         const BNGcore::Map& map) {
-    for (auto nodeIter = pattern.begin(); nodeIter != pattern.end(); ++nodeIter) {
-        auto* target = map.mapf(*nodeIter);
-        if (target == nullptr || !nodeCompatible(**nodeIter, *target)) return false;
-        if (isMoleculeNode(**nodeIter) != isMoleculeNode(*target)) return false;
+struct CompiledPatternSpec {
+    std::vector<PatternNodeCheck> checks;
+    std::vector<std::size_t> keyNodeRows;
+    bool hasWildcardBond = false;
+    bool hasAnyCompCheck = false;
+    std::size_t firstMolRow = static_cast<std::size_t>(-1);
+    const BNGcore::Node* firstMolNode = nullptr;
+};
 
-        if (isMoleculeNode(**nodeIter)) {
-            const auto& patternComp = (*nodeIter)->get_compartment();
-            if (!patternComp.empty()) {
-                const auto& targetComp = target->get_compartment();
-                if (patternComp != targetComp) return false;
-            }
+CompiledPatternSpec compilePatternSpec(const BNGcore::PatternGraph& pattern) {
+    CompiledPatternSpec spec;
+    const auto& pNodes = pattern.node_vector();
+    const std::size_t pa = pNodes.size();
+    spec.checks.resize(pa);
+    spec.keyNodeRows.reserve(pa);
+
+    for (std::size_t i = 0; i < pa; ++i) {
+        const BNGcore::Node* pn = pNodes[i];
+        auto& chk = spec.checks[i];
+        if (isWildcardBondNode(*pn)) {
+            spec.hasWildcardBond = true;
+        } else {
+            spec.keyNodeRows.push_back(i);
         }
 
-        if (isComponentNode(**nodeIter)) {
-            std::vector<BNGcore::Node*> patternBonds;
-            std::vector<BNGcore::Node*> targetBonds;
-            for (auto edge = (*nodeIter)->edges_out_begin();
-                 edge != (*nodeIter)->edges_out_end(); ++edge) {
-                if (isBondNode(**edge)) patternBonds.push_back(*edge);
+        if (isMoleculeNode(*pn)) {
+            chk.isMol = true;
+            if (spec.firstMolNode == nullptr) {
+                spec.firstMolNode = pn;
+                spec.firstMolRow = i;
             }
-            for (auto edge = target->edges_out_begin();
-                 edge != target->edges_out_end(); ++edge) {
-                if (isBondNode(**edge)) targetBonds.push_back(*edge);
+            if (!pn->get_compartment().empty()) {
+                chk.requiredComp = &pn->get_compartment();
             }
-            bool hasAnyWildcard = false;
-            bool hasBoundWildcard = false;
-            for (const auto* pb : patternBonds) {
-                const auto pbState = pb->get_state().get_BNG2_string();
-                if (pbState == "!?") {
-                    hasAnyWildcard = true;
-                } else if (pbState == "!+" && pb->in_degree() == 1) {
-                    hasBoundWildcard = true;
+        } else if (isComponentNode(*pn)) {
+            chk.isComp = true;
+            spec.hasAnyCompCheck = true;
+            bool hasAnyWild = false;
+            bool hasBoundWild = false;
+            std::size_t bondCount = 0;
+            for (auto edge = pn->edges_out_begin(); edge != pn->edges_out_end(); ++edge) {
+                const BNGcore::Node* b = *edge;
+                if (!isBondNode(*b)) continue;
+                ++bondCount;
+                const auto& st = b->get_state();
+                if (st.is_wildcard()) {
+                    hasAnyWild = true;
+                } else if (b->in_degree() == 1 && st == BNGcore::BOUND_STATE) {
+                    hasBoundWild = true;
                 }
             }
-            if (hasAnyWildcard) {
-                // Any target bond cardinality >= matched non-wildcard bonds is valid.
-            } else if (hasBoundWildcard) {
-                if (targetBonds.size() < patternBonds.size()) return false;
-            } else if (targetBonds.size() != patternBonds.size()) {
+            chk.patternBondCount = bondCount;
+            chk.bondMode = hasAnyWild ? 2 : (hasBoundWild ? 1 : 0);
+        }
+    }
+    return spec;
+}
+
+inline bool matchRespectsBioNetGenSemantics(
+    const CompiledPatternSpec& spec,
+    BNGcore::Node* const* cur,
+    std::size_t pa) {
+    for (std::size_t i = 0; i < pa; ++i) {
+        const auto& chk = spec.checks[i];
+        const BNGcore::Node* target = cur[i];
+        if (target == nullptr) return false;
+        // UllmannSGIso already verified type + state + compartment compatibility via
+        // Node::matches_without_type_check; verify molecule/component role and
+        // exact/bounded bond cardinality.
+        if (chk.isMol) {
+            if (!isMoleculeNode(*target)) return false;
+            if (chk.requiredComp != nullptr && target->get_compartment() != *chk.requiredComp) {
                 return false;
+            }
+        } else {
+            if (isMoleculeNode(*target)) return false;
+            if (chk.isComp && chk.bondMode != 2) {
+                std::size_t targetBonds = 0;
+                for (auto edge = target->edges_out_begin();
+                     edge != target->edges_out_end(); ++edge) {
+                    if (isBondNode(**edge)) ++targetBonds;
+                }
+                if (chk.bondMode == 1) {
+                    if (targetBonds < chk.patternBondCount) return false;
+                } else {
+                    if (targetBonds != chk.patternBondCount) return false;
+                }
             }
         }
     }
@@ -111,13 +145,17 @@ bool patternMatchesSpecies(const BNGcore::PatternGraph& pattern,
                            const BNGcore::PatternGraph& target) {
     if (pattern.empty()) return true;
     if (target.empty()) return false;
+    const auto spec = compilePatternSpec(pattern);
     BNGcore::UllmannSGIso matcher(pattern, target);
-    BNGcore::List<BNGcore::Map> maps;
-    matcher.find_maps(maps);
-    for (auto it = maps.begin(); it != maps.end(); ++it) {
-        if (embeddingRespectsBioNetGenSemantics(pattern, *it)) return true;
-    }
-    return false;
+    bool matched = false;
+    matcher.for_each_match([&](BNGcore::Node* const* cur, std::size_t pa) -> bool {
+        if (matchRespectsBioNetGenSemantics(spec, cur, pa)) {
+            matched = true;
+            return false;
+        }
+        return true;
+    });
+    return matched;
 }
 
 bool patternMatchesSpecies(const ast::SpeciesGraph& patternSpecies,
@@ -133,28 +171,27 @@ bool patternMatchesSpecies(const ast::SpeciesGraph& patternSpecies,
 std::size_t countPatternMatches(const BNGcore::PatternGraph& pattern,
                                 const BNGcore::PatternGraph& target) {
     if (pattern.empty() || target.empty()) return 0;
+    const auto spec = compilePatternSpec(pattern);
     BNGcore::UllmannSGIso matcher(pattern, target);
-    BNGcore::List<BNGcore::Map> maps;
-    matcher.find_maps(maps);
-    bool hasWildcardBond = false;
-    const auto keyNodes = collectNonWildcardPatternNodes(pattern, hasWildcardBond);
-    if (!hasWildcardBond) {
+    if (!spec.hasWildcardBond) {
         std::size_t count = 0;
-        for (auto it = maps.begin(); it != maps.end(); ++it) {
-            if (embeddingRespectsBioNetGenSemantics(pattern, *it)) ++count;
-        }
+        matcher.for_each_match([&](BNGcore::Node* const* cur, std::size_t pa) -> bool {
+            if (matchRespectsBioNetGenSemantics(spec, cur, pa)) ++count;
+            return true;
+        });
         return count;
     }
     std::set<std::vector<const BNGcore::Node*>> uniqueEmbeddings;
-    for (auto it = maps.begin(); it != maps.end(); ++it) {
-        if (!embeddingRespectsBioNetGenSemantics(pattern, *it)) continue;
+    matcher.for_each_match([&](BNGcore::Node* const* cur, std::size_t pa) -> bool {
+        if (!matchRespectsBioNetGenSemantics(spec, cur, pa)) return true;
         std::vector<const BNGcore::Node*> key;
-        key.reserve(keyNodes.size());
-        for (BNGcore::Node* pn : keyNodes) {
-            key.push_back(it->mapf(pn));
+        key.reserve(spec.keyNodeRows.size());
+        for (std::size_t row : spec.keyNodeRows) {
+            key.push_back(cur[row]);
         }
         uniqueEmbeddings.insert(std::move(key));
-    }
+        return true;
+    });
     return uniqueEmbeddings.size();
 }
 
@@ -196,39 +233,38 @@ std::size_t countPatternMatchesForScopedMoleculeImpl(
     if (scopedMolecule == nullptr) return 0;
     if (pattern.empty() || target.empty()) return 0;
 
-    BNGcore::Node* firstPatternMolecule = nullptr;
-    for (auto it = pattern.begin(); it != pattern.end(); ++it) {
-        if (isMoleculeNode(**it)) {
-            firstPatternMolecule = *it;
-            break;
-        }
-    }
-    if (firstPatternMolecule == nullptr) return 0;
+    const auto spec = compilePatternSpec(pattern);
+    if (spec.firstMolNode == nullptr) return 0;
 
     BNGcore::UllmannSGIso matcher(pattern, target);
-    BNGcore::List<BNGcore::Map> maps;
-    matcher.find_maps(maps);
-    bool hasWildcardBond = false;
-    const auto keyNodes = collectNonWildcardPatternNodes(pattern, hasWildcardBond);
-    if (!hasWildcardBond) {
+    // Pin the first pattern molecule to `scopedMolecule` directly in M0 so
+    // refinement and backtracking only explore embeddings anchored at this molecule.
+    matcher.constrain_node(spec.firstMolNode, scopedMolecule);
+    if (!spec.hasWildcardBond) {
         std::size_t count = 0;
-        for (auto it = maps.begin(); it != maps.end(); ++it) {
-            if (!embeddingRespectsBioNetGenSemantics(pattern, *it)) continue;
-            if (it->mapf(firstPatternMolecule) == scopedMolecule) ++count;
-        }
+        matcher.for_each_match([&](BNGcore::Node* const* cur, std::size_t pa) -> bool {
+            if (cur[spec.firstMolRow] == scopedMolecule &&
+                matchRespectsBioNetGenSemantics(spec, cur, pa)) {
+                ++count;
+            }
+            return true;
+        });
         return count;
     }
     std::set<std::vector<const BNGcore::Node*>> uniqueEmbeddings;
-    for (auto it = maps.begin(); it != maps.end(); ++it) {
-        if (!embeddingRespectsBioNetGenSemantics(pattern, *it)) continue;
-        if (it->mapf(firstPatternMolecule) != scopedMolecule) continue;
+    matcher.for_each_match([&](BNGcore::Node* const* cur, std::size_t pa) -> bool {
+        if (cur[spec.firstMolRow] != scopedMolecule ||
+            !matchRespectsBioNetGenSemantics(spec, cur, pa)) {
+            return true;
+        }
         std::vector<const BNGcore::Node*> key;
-        key.reserve(keyNodes.size());
-        for (BNGcore::Node* pn : keyNodes) {
-            key.push_back(it->mapf(pn));
+        key.reserve(spec.keyNodeRows.size());
+        for (std::size_t row : spec.keyNodeRows) {
+            key.push_back(cur[row]);
         }
         uniqueEmbeddings.insert(std::move(key));
-    }
+        return true;
+    });
     return uniqueEmbeddings.size();
 }
 
