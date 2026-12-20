@@ -19,7 +19,7 @@
 #include <antlr4-runtime.h>
 #include "generated/BNGLexer.h"
 #include "generated/BNGParser.h"
-#include "parser/BNGAstVisitor.hpp"
+#include "parser/ParseBngl.hpp"
 #include "parser/PatternGraphBuilder.hpp"
 #include "core/Ullmann.hpp"
 #include "engine/NetworkGenerator.hpp"

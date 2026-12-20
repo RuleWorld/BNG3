@@ -12,7 +12,7 @@
 #include "antlr4-runtime.h"
 #include "BNGLexer.h"
 #include "BNGParser.h"
-#include "parser/BNGAstVisitor.hpp"
+#include "parser/ParseBngl.hpp"
 #include "parser/PatternGraphBuilder.hpp"
 #include "core/PatternMatching.hpp"
 #include "core/Ullmann.hpp"
