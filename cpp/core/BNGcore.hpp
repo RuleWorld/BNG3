@@ -111,6 +111,8 @@ namespace BNGcore
     ////
     
 
+    class LabelStateType;
+
     // base class for StateTypes
     class StateType
     {
@@ -149,6 +151,9 @@ namespace BNGcore
             std::string          get_label ( ) const { return type_name; };
             const std::string &  get_label_ref ( ) const { return type_name; };
 
+            // RTTI-free downcast to LabelStateType
+            virtual const LabelStateType* asLabelStateType() const noexcept { return nullptr; }
+
         protected:
             const std::string  type_name;
             const StateType    * const parent_type;
@@ -183,6 +188,7 @@ namespace BNGcore
             bool  add_state ( const std::string & state );
             // check a label_state is valid
             virtual bool  check_state ( const std::string & state ) const;
+            virtual const LabelStateType* asLabelStateType() const noexcept { return this; }
             
         protected:
             const std::string            default_state;

@@ -1946,8 +1946,8 @@ struct NetworkRulePlan::Impl {
             }
             if (changedComponent == nullptr) continue;
 
-            const auto* stateType = dynamic_cast<const BNGcore::LabelStateType*>(
-                &changedComponent->get_type().get_state_type());
+            const auto* stateType =
+                changedComponent->get_type().get_state_type().asLabelStateType();
             if (stateType == nullptr ||
                 !changedComponent->set_state(
                     BNGcore::LabelState(*stateType, unaryProductState))) {

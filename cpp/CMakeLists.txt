@@ -160,13 +160,17 @@ if(BNG3_BUILD_HOSTED)
     bng3_apply_hosted_compile_flags(bng_hosted_core)
     bng3_apply_hosted_wasm_size_flags(bng_hosted_core)
     if(EMSCRIPTEN)
-        # All bng_hosted_core TUs except NetworkRulePlan.cpp have zero RTTI usage
-        # and define no classes targeted by dynamic_cast across translation units.
+        # All bng_hosted_core TUs except those that directly include antlr4-runtime
+        # (OdeIntegrator.cpp, NetWriter.cpp, InMemoryActionExecutor.cpp) have zero
+        # RTTI usage and define no classes targeted by dynamic_cast across TUs.
         set(_bng_hosted_core_no_rtti_sources
             engine/NetworkGenerator.cpp
+            engine/NetworkRulePlan.cpp
             engine/LegacyNetworkRuleKernel.cpp
             engine/ObservableProjection.cpp
             engine/EventClock.cpp
+            engine/PlaSimulator.cpp
+            engine/PsaSimulator.cpp
             io/NetReader.cpp
             io/BnglWriter.cpp
             io/ContactMapWriter.cpp
@@ -253,6 +257,15 @@ if(BNG3_BUILD_HOSTED)
     endif()
     bng3_apply_hosted_compile_flags(nfsim_hosted_core)
     bng3_apply_hosted_wasm_size_flags(nfsim_hosted_core)
+    if(EMSCRIPTEN)
+        # All nfsim_hosted_core TUs except NFinput_fromAst.cpp (which includes
+        # antlr4-runtime headers) have zero RTTI usage.
+        set(_nfsim_hosted_no_rtti_sources ${NFSIM_HOSTED_LIB_SOURCES})
+        list(FILTER _nfsim_hosted_no_rtti_sources EXCLUDE REGEX ".*/NFinput_fromAst\\.cpp$")
+        set_source_files_properties(${_nfsim_hosted_no_rtti_sources}
+            PROPERTIES COMPILE_OPTIONS "-fno-rtti"
+        )
+    endif()
 
     # =========================================================================
     # bng_interchange_hosted_core (SBML/SED-ML/OMEX/XPP interchange + analyzers)
@@ -292,36 +305,7 @@ if(BNG3_BUILD_HOSTED)
     )
     bng3_apply_hosted_compile_flags(bng_interchange_hosted_core)
     bng3_apply_hosted_wasm_size_flags(bng_interchange_hosted_core)
-    if(EMSCRIPTEN)
-        # All bng_interchange_hosted_core TUs except io/SbmlWriter.cpp (which includes
-        # antlr4-runtime headers) have zero RTTI usage.
-        set(_bng_interchange_no_rtti_sources
-            io/SbmlReader.cpp
-            io/SbmlUnitWriter.cpp
-            io/ResolvedExpressionMathML.cpp
-            io/EnergyExportGuard.cpp
-            io/SbmlMultiWriter.cpp
-            io/SedmlWriter.cpp
-            io/OmexManifestWriter.cpp
-            io/XppOdeWriter.cpp
-            analysis/DenseLinAlg.cpp
-            analysis/CrntAnalyzer.cpp
-            analysis/FimAnalyzer.cpp
-            analysis/FluxAnalyzer.cpp
-            analysis/BifurcationAnalyzer.cpp
-            analysis/BpslEvaluator.cpp
-            analysis/NetworkMetrics.cpp
-            analysis/LnaAnalyzer.cpp
-            analysis/NcaAnalyzer.cpp
-            analysis/ParameterEstimation.cpp
-            analysis/QssaReducer.cpp
-            analysis/FirstPassageTime.cpp
-            analysis/RuleBlocker.cpp
-        )
-        set_source_files_properties(${_bng_interchange_no_rtti_sources}
-            PROPERTIES COMPILE_OPTIONS "-fno-rtti"
-        )
-    endif()
+    bng3_apply_hosted_wasm_no_rtti(bng_interchange_hosted_core)
 
     if(EMSCRIPTEN)
         foreach(_hosted_dep IN ITEMS
@@ -352,11 +336,18 @@ if(BNG3_BUILD_HOSTED)
                 bng3_apply_hosted_wasm_size_flags(${_hosted_dep})
             endif()
         endforeach()
-        foreach(_no_rtti_dep IN ITEMS bng_units bng_tinyxml)
+        foreach(_no_rtti_dep IN ITEMS bng_units bng_tinyxml bng_core bng_compile)
             if(TARGET ${_no_rtti_dep})
                 bng3_apply_hosted_wasm_no_rtti(${_no_rtti_dep})
             endif()
         endforeach()
+        # All bng_ast TUs except PopulationMappingRule.cpp (which includes
+        # antlr4-runtime headers) have zero RTTI usage.
+        set(_bng_ast_no_rtti_sources ${BNG_AST_SOURCES})
+        list(FILTER _bng_ast_no_rtti_sources EXCLUDE REGEX ".*/PopulationMappingRule\\.cpp$")
+        set_source_files_properties(${_bng_ast_no_rtti_sources}
+            PROPERTIES COMPILE_OPTIONS "-fno-rtti"
+        )
     endif()
 endif()
 

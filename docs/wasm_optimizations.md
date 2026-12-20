@@ -78,7 +78,84 @@ Chronological ledger of profile-guided WebAssembly binary size, cold-init, and J
 | `bng3_interchange` `sbml_to_bngl` × 10 | 14.61 ms | 14.25 ms | **-2.5%** |
 | `bng3_nf` `nf_run` × 5 | 11.03 ms | 10.90 ms | **-1.2%** |
 
+### Pre-Existing CI Fix Included
+- **`fix(ci): resolve pre-existing O(F*R) atomizer function-lookup and amt-collision scaling`** (`cpp/atomizer/writer_math.hpp`, `cpp/atomizer/writer_math.cpp`, `cpp/atomizer/writer.cpp`): wired up `WriterModelCache`'s declared `fn_lookup_*`, `reserved_model_amt_names`, and `parameter_amt_names` cache fields to fix the pre-existing `test_large_function_heavy_sbml_atomizes_fast_and_deterministically` CI failure (`10.13x–10.36x` vs `< 10.0x` on Ubuntu Python 3.9).
+
 ### Verification
 - `scripts/wasm/build_hosted_modules.sh` + `scripts/wasm/smoke_node_v1.mjs`: **ALL CHECKS PASSED** across `bng3_finite`, `bng3_nf`, `bng3_interchange`, and `bng3-wasm-manifest.json`.
 - Native Release `cmake --build build && ctest --test-dir build --output-on-failure`: **1010/1010 tests passed (0 failures)**, including all `host::` C++ ABI contract tests.
+- Native hosted smoke (`SKIP_WASM=1 bash scripts/wasm/build_host_smoke.sh`): **passed**.
+
+---
+
+## 2026-12-19 — Daily WASM Optimization Pass (`perf/daily-wasm-2026-12-19`)
+
+- **Base**: `origin/main` (`6d4a9134`)
+- **Toolchain**: `emcc 6.0.10-git` (matches `scripts/wasm/versions.json` CI pin `6.0.10`), `node v26.10.0`, `Ninja`, `Release` + `-Oz -flto -fwasm-exceptions --closure=1`
+
+### Profiling Findings
+1. **Remaining RTTI Across Core/AST/Compile/NFsim/Interchange**: `bng_core`, `bng_ast`, `bng_compile`, `nfsim_hosted_core`, `PlaSimulator.cpp`, `PsaSimulator.cpp`, `NetworkRulePlan.cpp`, `SbmlWriter.cpp`, and `ResidualAnalyzer.cpp` were still compiled with RTTI solely due to 6 `dynamic_cast<const BNGcore::LabelStateType*>` calls, 1 `dynamic_cast<const EnergyRxnClass*>` call, and 4 unnecessary `#include "parser/BNGAstVisitor.hpp"` / `<antlr4-runtime.h>` includes (`SbmlWriter.cpp`, `SymbolLiveness.cpp`, `PlaSimulator.cpp`, `PsaSimulator.cpp`).
+2. **Initial Linear Memory Headroom**: Static stack (`2 MiB`) + static data occupied `2.36–2.57 MiB` across all three modules (`__stack_pointer` = `2.47–2.70 MB`), leaving `INITIAL_MEMORY=8 MiB` twice as large as necessary for cold start while `ALLOW_MEMORY_GROWTH=1` handles larger runs dynamically.
+3. **Host ABI Dispatch Frame & Response/JSON Marshaling Overhead**:
+   - In `bng3_finite.wasm`, LLVM LTO inlined all 10 `handle*` operations into a single 50.3 KB `bng_host_call` function, penalizing lightweight ops like `hello` (`2.46 ms` vs `1.32 ms` in `bng3_interchange`).
+   - `JsonValue` stored `std::string`, `std::vector<JsonValue>`, and `std::vector<Member>` side-by-side (`56 B` on `wasm32`, `88 B` on 64-bit native) and parsed numbers via `memcpy` + `std::strtod`; `appendJsonDouble` / `formatJsonDouble` formatted via `std::snprintf`.
+   - `ResponseObject` copied every JSON response (`JsonWriter::str()` → `std::vector<uint8_t>`) and `memcpy`-packed every `std::vector<double>` / `std::vector<uint32_t>` output buffer.
+4. **Speculative ANTLR4 `parseExpression` Stderr Syscall Spam**: `parseExpressionImpl` in `cpp/parser/BNGAstVisitor.cpp` removed error listeners from `BNGLexer` but left `ConsoleErrorListener` attached to `BNGParser`, and did not fast-path empty or plain numeric literals. During `session_run_actions` and `session_parameter_scan`, speculative parses triggered repeated ~2.2 KB `line 1:0 mismatched input '<EOF>'` writes to `stderr` across the WASM `fd_write` boundary.
+
+### Optimizations Implemented
+1. **`perf(wasm): expand -fno-rtti across core/ast/compile/nfsim/interchange and halve initial memory to 4 MiB`** (`cpp/core/BNGcore.hpp`, `cpp/ast/ReactionRule.cpp`, `cpp/compile/{PatternDescriptor,PatternLowering,SymbolLiveness}.cpp`, `cpp/engine/{NetworkRulePlan,PlaSimulator,PsaSimulator}.cpp`, `cpp/io/SbmlWriter.cpp`, `cpp/parser/PatternGraphBuilder.cpp`, `cpp/nfsim/{NFcore/NFcore.hh,NFreactions/reactions/{reaction.hh,DORreaction.cpp}}`, `cpp/CMakeLists.txt`, `cmake/HostedProfile.cmake`, `cpp/host/CMakeLists.txt`, `scripts/wasm/generate_manifest.mjs`)
+   - Replaced all 6 `dynamic_cast<const BNGcore::LabelStateType*>` calls with `virtual const LabelStateType* StateType::asLabelStateType() const noexcept` and the 1 `dynamic_cast<const EnergyRxnClass*>` call with `virtual bool ReactionClass::usesSimpleEnergyMembership() const`.
+   - Switched `SbmlWriter.cpp`, `SymbolLiveness.cpp`, `PlaSimulator.cpp`, and `PsaSimulator.cpp` to `parser/ParseBngl.hpp` (removing transitive ANTLR4 RTTI headers) and applied `-fno-rtti` across `bng_core`, `bng_compile`, `bng_interchange_hosted_core`, `bng_ast` (except `PopulationMappingRule.cpp`), `nfsim_hosted_core` (except `NFinput_fromAst.cpp`), and `bng_hosted_core` (except `OdeIntegrator.cpp`, `NetWriter.cpp`, `InMemoryActionExecutor.cpp`).
+   - Reduced `INITIAL_MEMORY` from `8 MiB` (`8388608`) to `4 MiB` (`4194304`) across all three modules (`-50%` initial linear memory, `24 MiB → 12 MiB` combined) while keeping `ALLOW_MEMORY_GROWTH=1` and existing `MAXIMUM_MEMORY` caps.
+2. **`perf(wasm): compact JsonValue/HostBuffer, charconv number marshaling, zero-copy responses, and outlined Host ABI dispatch`** (`cpp/host/host_json.hpp`, `cpp/host/host_finite.cpp`, `cpp/host/host_nf.cpp`, `cpp/host/host_interchange.cpp`, `cpp/io/JsonUtils.hpp`)
+   - Replaced `JsonValue` side-by-side container members with a compact tagged union (`56 B → 24 B` on `wasm32`) and constructed JSON array elements in-place.
+   - Switched `JsonParser` number parsing to zero-copy `std::from_chars` (with exact `strtod` fallback for out-of-range edge cases) and switched `appendJsonDouble` / `bng::io::formatJsonDouble` to `std::to_chars` (with `snprintf` fallback).
+   - Introduced tagged-union `HostBuffer` for zero-copy ownership transfer of `JsonWriter` strings, static `hello` views, and little-endian `std::vector<double>` / `std::vector<uint32_t>` output buffers.
+   - Annotated Host ABI `handle*` dispatch targets with `BNG_HOST_NOINLINE` so `bng_host_call` avoids inlining all handlers into one oversized frame.
+3. **`perf(wasm): fast-path empty/numeric parseExpression and silence speculative ANTLR stderr syscalls`** (`cpp/parser/BNGAstVisitor.cpp`)
+   - Fast-rejected empty/whitespace-only expressions and fast-parsed plain non-negative decimal literals before constructing ANTLR4 lexer/parser instances, and detached `BNGParser` console error listeners (`parser.removeErrorListeners()`) while preserving `_syntaxErrors` tracking and identical exception behavior.
+
+### Rejected / Deferred Experiments
+- **`bng::atomizer::OrderedMap<std::string, V>` out-of-line `StringIndex` with `TransparentHash` + `noinline`**: Rejected — increased `bng3_interchange.wasm` by `+20.0 KB` raw and `+6.5 KB` gzip-9 because the heterogeneous `std::unordered_map<std::string, std::size_t, TransparentHash, std::equal_to<>>` instantiated a second `std::__hash_table` specialization alongside existing `std::unordered_map<std::string, ...>` tables in atomizer.
+- **`-sMALLOC=emmalloc`**: Deferred — saved only `~7.1 KB` raw (`~0.23%`) per module while risking allocation throughput regressions on small-object-heavy workloads.
+- **`-Wl,-mllvm,-inline-threshold=0` / `5` and `-Wl,--lto-O3 -Wl,-mllvm,-mergefunc-use-aliases`**: Rejected — `<0.05%` gzip delta beyond `-Oz -flto -Wl,-mllvm,-enable-merge-functions`.
+- **`-sWASM_LEGACY_EXCEPTIONS=0` (ExnRef `try_table`)**: Deferred — not universally enabled by default on Node 22 (CI baseline) and older Safari releases.
+
+### Measured Results (Baseline `6d4a9134` vs. Candidate `perf/daily-wasm-2026-12-19`)
+
+#### Binary & JS Glue Sizes
+| Module | Artifact | Baseline Raw | Candidate Raw | Delta Raw | Baseline Gzip-9 | Candidate Gzip-9 | Delta Gzip-9 |
+| --- | --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| `bng3_finite` | `.wasm` | 2,272,104 B | 2,244,259 B | **-1.23%** (-27,845 B) | 841,314 B | 837,304 B | **-0.48%** (-4,010 B) |
+| `bng3_finite` | `.mjs` | 6,401 B | 6,401 B | 0.00% (0 B) | 3,045 B | 3,045 B | 0.00% (0 B) |
+| `bng3_nf` | `.wasm` | 2,067,581 B | 2,028,390 B | **-1.90%** (-39,191 B) | 774,797 B | 767,182 B | **-0.98%** (-7,615 B) |
+| `bng3_nf` | `.mjs` | 6,361 B | 6,361 B | 0.00% (0 B) | 3,034 B | 3,034 B | 0.00% (0 B) |
+| `bng3_interchange` | `.wasm` | 4,672,028 B | 4,644,267 B | **-0.59%** (-27,761 B) | 1,753,146 B | 1,749,519 B | **-0.21%** (-3,627 B) |
+| `bng3_interchange` | `.mjs` | 6,371 B | 6,371 B | 0.00% (0 B) | 3,036 B | 3,036 B | 0.00% (0 B) |
+| **Total WASM** | **3 `.wasm`** | **9,011,713 B** | **8,916,916 B** | **-1.05%** (-94,797 B) | **3,369,257 B** | **3,354,005 B** | **-0.45%** (-15,252 B) |
+
+#### Interleaved Node.js Cold-Init & Memory Footprint (15 alternating subprocess pairs, quiet CPU, median)
+| Module | Cold Total (import + init + open/close) | Delta | Initial Linear Memory | Delta |
+| --- | ---: | ---: | ---: | ---: |
+| `bng3_finite` | 4.73 ms → 4.68 ms | **-1.1%** | 8 MiB → 4 MiB | **-50.0%** |
+| `bng3_nf` | 4.35 ms → 4.34 ms | **-0.1%** | 8 MiB → 4 MiB | **-50.0%** |
+| `bng3_interchange` | 7.38 ms → 7.40 ms | +0.3% | 8 MiB → 4 MiB | **-50.0%** |
+
+#### Interleaved Node.js Host ABI & Marshaling Timings (9 alternating pairs, quiet CPU, median)
+| Workload | Baseline | Candidate | Delta |
+| --- | ---: | ---: | ---: |
+| `bng3_finite` `hello` × 500 | 2.46 ms | 1.60 ms | **-35.0%** |
+| `bng3_nf` `hello` × 500 | 1.41 ms | 1.18 ms | **-16.4%** |
+| `bng3_finite` 500-step CVODE + species binary output × 10 | 27.36 ms | 23.31 ms | **-14.8%** |
+| `bng3_finite` 30-pt CVODE parameter scan × 3 | 73.73 ms | 62.99 ms | **-14.6%** |
+| `bng3_interchange` `hello` × 500 | 1.32 ms | 1.27 ms | **-3.5%** |
+| `bng3_interchange` LNA time-course (50 steps) × 10 | 34.29 ms | 33.70 ms | **-1.7%** |
+| `bng3_nf` `nf_run` × 5 | 6.44 ms | 6.38 ms | **-1.0%** |
+
+### Pre-Existing CI Fix Included
+- **`fix(ci): resolve pre-existing O(F*R) atomizer function-lookup and amt-collision scaling`** (`cpp/atomizer/writer_math.hpp`, `cpp/atomizer/writer_math.cpp`, `cpp/atomizer/writer.cpp`): wired up `WriterModelCache`'s declared `fn_lookup_*`, `reserved_model_amt_names`, and `parameter_amt_names` cache fields to fix the pre-existing `test_large_function_heavy_sbml_atomizes_fast_and_deterministically` CI failure (`10.13x–10.36x` vs `< 10.0x` on Ubuntu Python 3.9).
+
+### Verification
+- `scripts/wasm/build_hosted_modules.sh` + `scripts/wasm/smoke_node_v1.mjs`: **ALL CHECKS PASSED** across `bng3_finite`, `bng3_nf`, `bng3_interchange`, and `bng3-wasm-manifest.json` (with zero ANTLR stderr noise).
+- Native Release `cmake --build build-native && ctest --test-dir build-native --output-on-failure`: **956/956 tests passed (0 failures)**, including all `host::` C++ ABI contract tests.
 - Native hosted smoke (`SKIP_WASM=1 bash scripts/wasm/build_host_smoke.sh`): **passed**.

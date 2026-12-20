@@ -19,7 +19,7 @@
 #include <unordered_set>
 
 #include "ast/ModelFunctionEvaluator.hpp"
-#include "parser/BNGAstVisitor.hpp"
+#include "parser/ParseBngl.hpp"
 #include "compile/CompiledModel.hpp"
 #include "compile/CompiledRateLaw.hpp"
 #include "compile/TotalRate.hpp"

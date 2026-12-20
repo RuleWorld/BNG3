@@ -4251,7 +4251,7 @@ bool ReactionRule::buildReaction(
                 // Apply state change if requested
                 if (!posc.newState.empty() && posc.newState != "?") {
                     const auto& stateType = (*edge)->get_type().get_state_type();
-                    if (const auto* labelType = dynamic_cast<const BNGcore::LabelStateType*>(&stateType)) {
+                    if (const auto* labelType = stateType.asLabelStateType()) {
                         BNGcore::LabelState state(*labelType, posc.newState);
                         graph->set_node_state(*edge, state);
                     }
@@ -4395,7 +4395,7 @@ bool ReactionRule::buildReaction(
             if (cloneIt == productCloneMaps.end()) continue;
             BNGcore::Node* targetComp = cloneIt->second;
             const auto& stateType = targetComp->get_type().get_state_type();
-            if (const auto* labelType = dynamic_cast<const BNGcore::LabelStateType*>(&stateType)) {
+            if (const auto* labelType = stateType.asLabelStateType()) {
                 std::string currentState = targetComp->get_state().get_BNG2_string();
                 if (currentState == "~?" || currentState == "?") {
                     BNGcore::LabelState state(*labelType, reactantState);
