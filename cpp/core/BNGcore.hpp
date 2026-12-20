@@ -111,6 +111,8 @@ namespace BNGcore
     ////
     
 
+    class LabelStateType;
+
     // base class for StateTypes
     class StateType
     {
@@ -139,14 +141,18 @@ namespace BNGcore
             
             // less-than method for sorting (note that this isn't static!)
             bool  less ( const StateType & type2 ) const
-            {   return ( type_name < type2.type_name );   };
+            {   return ( this != &type2 ) && ( type_name < type2.type_name );   };
 
             // check states
             virtual bool  check_state ( int ) const                 { return false; };
             virtual bool  check_state ( const std::string & ) const { return false; };
                         
             // get state_type label
-            std::string  get_label ( ) const { return type_name; };
+            std::string          get_label ( ) const { return type_name; };
+            const std::string &  get_label_ref ( ) const { return type_name; };
+
+            // RTTI-free downcast to LabelStateType
+            virtual const LabelStateType* asLabelStateType() const noexcept { return nullptr; }
 
         protected:
             const std::string  type_name;
@@ -182,6 +188,7 @@ namespace BNGcore
             bool  add_state ( const std::string & state );
             // check a label_state is valid
             virtual bool  check_state ( const std::string & state ) const;
+            virtual const LabelStateType* asLabelStateType() const noexcept { return this; }
             
         protected:
             const std::string            default_state;
@@ -240,6 +247,8 @@ namespace BNGcore
             // get labels, BNG2 string
             virtual std::string  get_label ( ) const;
             virtual std::string  get_BNG2_string ( ) const;
+            virtual void         append_label ( std::string & out ) const;
+            virtual void         append_BNG2_string ( std::string & out ) const;
             // test equality, compare for sorting
             virtual bool  operator== ( const State & state2 ) const;
             bool  operator!= ( const State & state2 ) const { return !(*this == state2); };
@@ -272,7 +281,9 @@ namespace BNGcore
             virtual bool  set_state ( const std::string & _state );   
             // get labels, BNG2 string
             virtual std::string  get_label ( ) const;
-            virtual std::string  get_BNG2_string ( ) const; 
+            virtual std::string  get_BNG2_string ( ) const;
+            virtual void         append_label ( std::string & out ) const;
+            virtual void         append_BNG2_string ( std::string & out ) const;
             // test equality, compare for sorting
             virtual bool  operator== ( const State & state2 ) const;
             virtual bool  less ( const State & state2 ) const;
@@ -293,6 +304,8 @@ namespace BNGcore
             // get labels, BNG2 string
             virtual std::string  get_label ( ) const;
             virtual std::string  get_BNG2_string ( ) const;
+            virtual void         append_label ( std::string & out ) const;
+            virtual void         append_BNG2_string ( std::string & out ) const;
     };
     
     class CounterState : public State
@@ -313,7 +326,9 @@ namespace BNGcore
             virtual bool  less ( const State & state2 ) const;
             // get labels, BNG2 string
             virtual std::string  get_label ( ) const;
-            virtual std::string  get_BNG2_string ( ) const; 
+            virtual std::string  get_BNG2_string ( ) const;
+            virtual void         append_label ( std::string & out ) const;
+            virtual void         append_BNG2_string ( std::string & out ) const;
     
         protected:
             int  state;
@@ -482,6 +497,7 @@ namespace BNGcore
 
             // get node label (for canonical labeling)
             std::string  get_label ( ) const;
+            void         append_label ( std::string & out ) const;
             // write node as a BNG2 string
             std::string  get_BNG2_string ( link_index_t & link_index, int & next_bond ) const;
             void         append_BNG2_string ( std::string & out,
@@ -542,6 +558,11 @@ namespace BNGcore
             // add node by pointer (use carefully! once the pointer is passed to the graph,
             //   memory deallocation is handled by graph)
 		    void    add_node ( Node * node );
+            // Reserve node storage capacity before bulk node insertions.
+            void    reserve_nodes ( size_t n ) { nodes.reserve( n ); };
+            // Transfer ownership of all Node* pointers out of this graph without
+            // deleting them (leaves this graph empty and non-canonical).
+            node_container_t release_nodes ( ) noexcept;
 		    
             // query canonical status, or reset canonical indexing
             bool  is_canonical ( ) const;

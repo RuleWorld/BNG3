@@ -76,7 +76,7 @@ BpslConstraintResult evaluateOne(
         const bool inc = (c.type == "monotone_increasing");
         double penalty = 0.0;
         for (std::size_t i = 1; i < n; ++i) {
-            if (time[i] < t0 || time[i - 1] > t1) continue;
+            if (time[i - 1] < t0 || time[i] > t1) continue;
             const double diff = vals[i] - vals[i - 1];
             if (inc && diff < 0.0) penalty += diff * diff;
             if (!inc && diff > 0.0) penalty += diff * diff;
@@ -190,8 +190,21 @@ BpslConstraintResult evaluateOne(
         const double minR = c.args.size() >= 1 ? c.args[0] : 0.0;
         const double maxR = c.args.size() >= 2 ? c.args[1] : std::numeric_limits<double>::infinity();
         const std::size_t idx = (c.args.size() >= 3) ? closestTimeIndex(time, c.args[2]) : (n - 1);
+        const double numer = vals[idx];
         const double denom = it2->second[idx];
-        const double ratio = (denom != 0.0) ? (vals[idx] / denom) : 1e6;
+        if (!std::isfinite(numer) || !std::isfinite(denom) || denom == 0.0) {
+            res.penalty = 100.0;
+            res.satisfied = false;
+            res.message = (denom == 0.0) ? "Ratio denominator is zero" : "Ratio is non-finite";
+            return res;
+        }
+        const double ratio = numer / denom;
+        if (!std::isfinite(ratio)) {
+            res.penalty = 100.0;
+            res.satisfied = false;
+            res.message = "Ratio is non-finite";
+            return res;
+        }
         if (ratio < minR) res.penalty = std::pow(minR - ratio, 2);
         else if (ratio > maxR) res.penalty = std::pow(ratio - maxR, 2);
         res.satisfied = (res.penalty == 0.0);
@@ -287,9 +300,9 @@ BpslConstraintResult evaluateOne(
         return res;
     }
 
-    res.penalty = 0.0;
-    res.satisfied = true;
-    res.message = "Unknown constraint ignored";
+    res.penalty = 100.0;
+    res.satisfied = false;
+    res.message = "Unknown constraint '" + c.type + "'";
     return res;
 }
 

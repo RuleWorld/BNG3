@@ -296,14 +296,14 @@ For stochastic engines, report throughput together with parity/reproducibility e
 
 Do not trade correctness for benchmark numbers.
 
-## Python and C++ boundaries
+## Python, C++, WASM, and GPU boundaries
 
-Keep responsibilities clear.
+Keep a single source of truth for scientific and modeling semantics across all execution targets:
 
-- C++ owns performance-critical model representation and simulation machinery.
-- Python owns user-facing APIs, orchestration, translation utilities, and tooling where appropriate.
-- Avoid duplicating core semantics independently in Python and C++.
-- pybind11 bindings should expose the native implementation rather than recreate it.
+- **C++ (`cpp/`)** owns all canonical parsing, IR, SBML atomization (`cpp/atomizer/`), network generation, ODE/SSA/PLA/PSA/NFsim/NFnext simulation, analysis (`cpp/analysis/`), and export writers.
+- **Python (`python/bionetgen/`)** owns user-facing APIs, orchestration, MCP/CLI entry points, and thin `pybind11` wrappers over C++ (`cpp/bindings/`). Do not reimplement core parsing, atomization, simulation, or analysis semantics in Python.
+- **WASM (`cpp/host/`, `bng3_finite`, `bng3_nf`, `bng3_interchange`)** exposes the exact same C++ libraries through the Host ABI v1 JSON/binary interface; never fork model or solver logic for browser builds.
+- **GPU / JAX (`cpp/engine/*Cuda*`, `python/bionetgen/jax_*.py`)** accelerates batched/differentiable execution using the same compiled reaction-network IR and semantic contracts as CPU C++; parity tests must verify agreement against the CPU C++ engine.
 
 The normal Python entry point is:
 
@@ -312,6 +312,30 @@ import bionetgen
 ```
 
 Legacy code is reference/compatibility material, not the preferred implementation path.
+
+## Local lint, dead-code, and static checks
+
+Run the configured formatters and static analyzers locally before opening or updating a PR so CI failures are caught upfront:
+
+```bash
+# Python formatting (blocking in CI)
+black --check --diff --target-version py312 .
+
+# Python lint baseline (blocking in CI)
+ruff check python/ tests/ scripts/ formal/
+
+# Python complexity, simplification, and bug patterns on changed files
+ruff check --select E,F,B,SIM,C90,UP --ignore E501 <changed_python_files>
+
+# Python dead-code scan
+vulture python/bionetgen tools/vulture_whitelist.py \
+  --min-confidence 80 \
+  --exclude "python/bionetgen/assets,python/bionetgen/atomizer"
+
+# C++ static analysis on changed first-party sources (uses root .clang-tidy)
+cmake -B build -G Ninja -DCMAKE_EXPORT_COMPILE_COMMANDS=ON -DBUILD_PYTHON_BINDINGS=OFF -DBUILD_TESTS=OFF
+clang-tidy -p build <changed_first_party_cpp_files>
+```
 
 ## Changes and commits
 

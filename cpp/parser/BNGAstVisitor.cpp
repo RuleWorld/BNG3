@@ -4914,6 +4914,46 @@ ast::Action buildActionFromArgs(const std::string& name, BNGParser::Action_argsC
 }
 
 ast::Expression parseExpressionImpl(const std::string& exprText) {
+    // Fast-path empty/whitespace-only expressions and plain non-negative numeric
+    // literals without constructing an ANTLR4 lexer/parser/token stream.
+    std::size_t trimStart = 0;
+    while (trimStart < exprText.size() &&
+           (exprText[trimStart] == ' ' || exprText[trimStart] == '\t' ||
+            exprText[trimStart] == '\r' || exprText[trimStart] == '\n')) {
+        ++trimStart;
+    }
+    std::size_t trimEnd = exprText.size();
+    while (trimEnd > trimStart &&
+           (exprText[trimEnd - 1] == ' ' || exprText[trimEnd - 1] == '\t' ||
+            exprText[trimEnd - 1] == '\r' || exprText[trimEnd - 1] == '\n')) {
+        --trimEnd;
+    }
+    if (trimStart == trimEnd) {
+        throw std::runtime_error("Failed to parse expression: " + exprText);
+    }
+    if (exprText[trimStart] >= '0' && exprText[trimStart] <= '9') {
+        std::size_t p = trimStart;
+        while (p < trimEnd && exprText[p] >= '0' && exprText[p] <= '9') ++p;
+        bool validNum = true;
+        if (p < trimEnd && exprText[p] == '.') {
+            ++p;
+            const std::size_t fracStart = p;
+            while (p < trimEnd && exprText[p] >= '0' && exprText[p] <= '9') ++p;
+            if (p == fracStart) validNum = false;
+        }
+        if (validNum && p < trimEnd && (exprText[p] == 'e' || exprText[p] == 'E')) {
+            ++p;
+            if (p < trimEnd && (exprText[p] == '+' || exprText[p] == '-')) ++p;
+            const std::size_t expStart = p;
+            while (p < trimEnd && exprText[p] >= '0' && exprText[p] <= '9') ++p;
+            if (p == expStart) validNum = false;
+        }
+        if (validNum && p == trimEnd) {
+            return ast::Expression::number(
+                parseNumberLiteral(exprText.substr(trimStart, trimEnd - trimStart)));
+        }
+    }
+
     const std::string normalizedExpr = spaceModuloInExpressionText(
         normalizeExpressionKeywords(
             normalizeTfunSyntax(
@@ -4927,6 +4967,7 @@ ast::Expression parseExpressionImpl(const std::string& exprText) {
     lexer.addErrorListener(&lexerErrors);
     antlr4::CommonTokenStream tokens(&lexer);
     BNGParser parser(&tokens);
+    parser.removeErrorListeners();
 
     auto* exprCtx = parser.expression();
     const auto* currentToken = parser.getCurrentToken();

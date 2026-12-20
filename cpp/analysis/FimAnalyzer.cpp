@@ -6,6 +6,7 @@
 #include <sstream>
 #include <stdexcept>
 
+#include "analysis/ParameterPerturbation.hpp"
 #include "io/JsonUtils.hpp"
 
 // SUNDIALS CVODE v7 headers (native + WASM compatible)
@@ -47,25 +48,6 @@ std::vector<double> evaluateObservableVector(
         }
     }
     return out;
-}
-
-engine::GeneratedNetwork cloneNetworkWithRefreshedSeeds(
-    const ast::Model& model,
-    const engine::GeneratedNetwork& baseNetwork) {
-    engine::GeneratedNetwork copy = baseNetwork;
-    const auto& seeds = model.getSeedSpecies();
-    for (std::size_t k = 0; k < seeds.size() && k < copy.seedSpeciesIndices.size(); ++k) {
-        const std::size_t spIdx = copy.seedSpeciesIndices[k];
-        if (spIdx < copy.species.size()) {
-            const double amt = seeds[k].getAmount().evaluate([&](const std::string& name) {
-                return model.getParameters().evaluate(name);
-            }, 0.0);
-            if (std::isfinite(amt)) {
-                copy.species.get(spIdx).setAmount(amt);
-            }
-        }
-    }
-    return copy;
 }
 
 struct ExactForwardSensData {
@@ -172,7 +154,8 @@ bool tryExactForwardSensitivities(
     if (baseInteg.hasFunctionalRates()) return false;
     const auto& compiledRxns = baseInteg.getCompiledReactions();
     for (const auto& cr : compiledRxns) {
-        if (cr.isFunctional || cr.isTimeDependent || cr.isRateRuleChannel || cr.delay > 0.0) {
+        if (cr.isFunctional || cr.isTimeDependent || cr.isRateRuleChannel ||
+            cr.isAbsoluteFlux || cr.delay > 0.0) {
             return false;
         }
     }
@@ -204,14 +187,14 @@ bool tryExactForwardSensitivities(
         const double theta0 = origValues[j];
         const double h = std::max(1e-8, 1e-6 * std::abs(theta0));
 
-        model.getParameters().add(ast::Parameter(paramNames[j], ast::Expression::number(theta0 + h)));
+        setTrialParameter(model, paramNames[j], theta0 + h);
         model.getParameters().evaluateAll();
         model.refreshParameterDependentCompartments();
         const auto netP = cloneNetworkWithRefreshedSeeds(model, network);
         engine::OdeIntegrator integP(model, netP);
         const auto kP = integP.evaluateRateCoefficients(0.0, y0.data());
 
-        model.getParameters().add(ast::Parameter(paramNames[j], ast::Expression::number(theta0 - h)));
+        setTrialParameter(model, paramNames[j], theta0 - h);
         model.getParameters().evaluateAll();
         model.refreshParameterDependentCompartments();
         const auto netM = cloneNetworkWithRefreshedSeeds(model, network);
@@ -433,14 +416,14 @@ FimResult FimAnalyzer::analyze(
             const double theta0 = origValues[j];
             const double h = std::max(options.absStep, options.relStep * std::abs(theta0));
 
-            model.getParameters().add(ast::Parameter(paramNames[j], ast::Expression::number(theta0 + h)));
+            setTrialParameter(model, paramNames[j], theta0 + h);
             model.getParameters().evaluateAll();
             model.refreshParameterDependentCompartments();
             const auto netPlus = cloneNetworkWithRefreshedSeeds(model, network);
             const auto yPlus = evaluateObservableVector(
                 model, netPlus, simOpts, obsIndices, fallbackToSpecies);
 
-            model.getParameters().add(ast::Parameter(paramNames[j], ast::Expression::number(theta0 - h)));
+            setTrialParameter(model, paramNames[j], theta0 - h);
             model.getParameters().evaluateAll();
             model.refreshParameterDependentCompartments();
             const auto netMinus = cloneNetworkWithRefreshedSeeds(model, network);
@@ -451,6 +434,9 @@ FimResult FimAnalyzer::analyze(
             model.getParameters().evaluateAll();
             model.refreshParameterDependentCompartments();
 
+            if (yPlus.size() != nObs || yMinus.size() != nObs) {
+                throw std::runtime_error("FimAnalyzer: perturbations changed the observation grid");
+            }
             for (std::size_t i = 0; i < nObs; ++i) {
                 double deriv = (yPlus[i] - yMinus[i]) / (2.0 * h);
                 if (options.logParameters) {
@@ -459,7 +445,8 @@ FimResult FimAnalyzer::analyze(
                 if (options.scaleByObservableValues && std::abs(yBase[i]) > 1e-12) {
                     deriv /= std::abs(yBase[i]);
                 }
-                J(i, j) = std::isfinite(deriv) ? deriv : 0.0;
+                if (!std::isfinite(deriv)) throw std::runtime_error("FimAnalyzer: non-finite sensitivity");
+                J(i, j) = deriv;
             }
         }
     }
@@ -483,6 +470,10 @@ FimResult FimAnalyzer::analyzeJacobian(
     const std::vector<std::string>& parameterNames,
     const std::vector<std::string>& observationLabels,
     const FimOptions& options) {
+    if (!std::isfinite(options.regularization) || options.regularization < 0.0 ||
+        !std::isfinite(options.rankTol) || options.rankTol < 0.0) {
+        throw std::invalid_argument("FimAnalyzer: regularization and rank tolerance must be finite and nonnegative");
+    }
     FimResult res;
     res.parameterNames = parameterNames;
     res.observationLabels = observationLabels;
@@ -514,7 +505,7 @@ FimResult FimAnalyzer::analyzeJacobian(
 
     const double maxEig = res.eigenvalues.empty() ? 0.0 : std::max(0.0, res.eigenvalues.front());
     const double minEig = res.eigenvalues.empty() ? 0.0 : std::max(0.0, res.eigenvalues.back());
-    const double eigThreshold = options.rankTol * std::max(1.0, maxEig);
+    const double eigThreshold = options.rankTol * maxEig;
 
     res.rank = 0;
     double det = 1.0;
@@ -526,13 +517,15 @@ FimResult FimAnalyzer::analyzeJacobian(
 
     if (maxEig == 0.0 || res.rank == 0) {
         res.conditionNumber = std::numeric_limits<double>::infinity();
-        res.regularizedConditionNumber = 1.0;
+        res.regularizedConditionNumber = options.regularization > 0.0
+            ? 1.0 : std::numeric_limits<double>::infinity();
     } else {
-        res.conditionNumber = (minEig > 1e-300)
+        res.conditionNumber = (res.rank == P)
             ? (maxEig / minEig)
             : std::numeric_limits<double>::infinity();
-        res.regularizedConditionNumber =
-            (maxEig + options.regularization) / (minEig + options.regularization);
+        res.regularizedConditionNumber = options.regularization > 0.0
+            ? (maxEig + options.regularization) / (minEig + options.regularization)
+            : res.conditionNumber;
     }
 
     // Covariance via spectral pseudoinverse / regularized inverse when zero-rank or near-singular
@@ -541,6 +534,8 @@ FimResult FimAnalyzer::analyzeJacobian(
             double cov = 0.0;
             for (std::size_t k = 0; k < P; ++k) {
                 const double lam = std::max(0.0, res.eigenvalues[k]);
+                // Moore-Penrose inverse drops null directions without a ridge.
+                if (lam <= eigThreshold && options.regularization == 0.0) continue;
                 const double invLam = (lam > eigThreshold)
                     ? (1.0 / lam)
                     : (1.0 / (lam + options.regularization));
@@ -560,7 +555,7 @@ FimResult FimAnalyzer::analyzeJacobian(
                 res.correlationMatrix(i, j) = 1.0;
             } else {
                 const double denom = res.paramStdErrors[i] * res.paramStdErrors[j];
-                res.correlationMatrix(i, j) = (denom > 1e-30)
+                res.correlationMatrix(i, j) = (denom > 0.0)
                     ? std::clamp(res.covarianceMatrix(i, j) / denom, -1.0, 1.0)
                     : 0.0;
             }
@@ -588,7 +583,7 @@ FimResult FimAnalyzer::analyzeJacobian(
             ss += jacobian(i, j) * jacobian(i, j);
         }
         colNorms[j] = std::sqrt(ss);
-        if (colNorms[j] > 1e-15) {
+        if (colNorms[j] > 0.0) {
             for (std::size_t i = 0; i < nObs; ++i) {
                 Jnorm(i, j) = jacobian(i, j) / colNorms[j];
             }
@@ -621,6 +616,28 @@ FimResult FimAnalyzer::analyzeJacobian(
 }
 
 std::string FimResult::toJSON() const {
+    const auto writeDoubleArray = [](std::ostringstream& oss, const std::vector<double>& values) {
+        oss << "[";
+        for (std::size_t i = 0; i < values.size(); ++i) {
+            if (i > 0) oss << ", ";
+            oss << io::formatJsonDouble(values[i]);
+        }
+        oss << "]";
+    };
+    const auto writeDenseMatrix = [](std::ostringstream& oss, const DenseMatrix& mat) {
+        oss << "[";
+        for (std::size_t r = 0; r < mat.rows; ++r) {
+            if (r > 0) oss << ", ";
+            oss << "[";
+            for (std::size_t c = 0; c < mat.cols; ++c) {
+                if (c > 0) oss << ", ";
+                oss << io::formatJsonDouble(mat(r, c));
+            }
+            oss << "]";
+        }
+        oss << "]";
+    };
+
     std::ostringstream oss;
     oss << "{\n";
     oss << "  \"sensitivityMode\": \"" << io::escapeJsonString(sensitivityMode) << "\",\n";
@@ -634,16 +651,34 @@ std::string FimResult::toJSON() const {
     oss << "  \"conditionNumber\": " << io::formatJsonDouble(conditionNumber) << ",\n";
     oss << "  \"regularizedConditionNumber\": " << io::formatJsonDouble(regularizedConditionNumber) << ",\n";
     oss << "  \"determinant\": " << io::formatJsonDouble(determinant) << ",\n";
-    oss << "  \"eigenvalues\": [";
-    for (std::size_t i = 0; i < eigenvalues.size(); ++i) {
+    oss << "  \"eigenvalues\": ";
+    writeDoubleArray(oss, eigenvalues);
+    oss << ",\n";
+    oss << "  \"paramStdErrors\": ";
+    writeDoubleArray(oss, paramStdErrors);
+    oss << ",\n";
+    oss << "  \"vif\": ";
+    writeDoubleArray(oss, vif);
+    oss << ",\n";
+    oss << "  \"normalizedEigenvalues\": ";
+    writeDoubleArray(oss, normalizedEigenvalues);
+    oss << ",\n";
+    oss << "  \"fisherMatrix\": ";
+    writeDenseMatrix(oss, fisherMatrix);
+    oss << ",\n";
+    oss << "  \"correlationMatrix\": ";
+    writeDenseMatrix(oss, correlationMatrix);
+    oss << ",\n";
+    oss << "  \"covarianceMatrix\": ";
+    writeDenseMatrix(oss, covarianceMatrix);
+    oss << ",\n";
+    oss << "  \"eigenvectors\": ";
+    writeDenseMatrix(oss, eigenvectors);
+    oss << ",\n";
+    oss << "  \"nullspaceVectors\": [";
+    for (std::size_t i = 0; i < nullspaceVectors.size(); ++i) {
         if (i > 0) oss << ", ";
-        oss << io::formatJsonDouble(eigenvalues[i]);
-    }
-    oss << "],\n";
-    oss << "  \"paramStdErrors\": [";
-    for (std::size_t i = 0; i < paramStdErrors.size(); ++i) {
-        if (i > 0) oss << ", ";
-        oss << io::formatJsonDouble(paramStdErrors[i]);
+        writeDoubleArray(oss, nullspaceVectors[i]);
     }
     oss << "],\n";
     oss << "  \"unidentifiableParameters\": [";

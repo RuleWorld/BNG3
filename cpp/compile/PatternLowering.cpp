@@ -11,7 +11,7 @@ namespace {
 
 void setState(const PatternSiteDescriptor& site, BNGcore::Node& node) {
     const auto& stateType = node.get_type().get_state_type();
-    const auto* labelType = dynamic_cast<const BNGcore::LabelStateType*>(&stateType);
+    const auto* labelType = stateType.asLabelStateType();
     if (labelType == nullptr) return;
     const auto state = site.stateConstraint.empty() ? "?" : site.stateConstraint;
     node.set_state(BNGcore::LabelState(*labelType, state));
