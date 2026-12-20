@@ -222,7 +222,7 @@ namespace NFcore
 			virtual int getRemovalType() { return -1; };
 			// returns false if it does not meet a null condition, true if the reaction
 			// should be rejected do to a null condition
-			virtual bool checkForNullCondition(Mapping *m, MappingSet **ms) { return false; };
+			virtual bool checkForNullCondition(Mapping * /*m*/, MappingSet ** /*ms*/) { return false; };
 			virtual TemplateMolecule * getTemplateMolecule() const = 0;
 		protected:
 			int type;
@@ -234,9 +234,9 @@ namespace NFcore
 		public:
 			LocalFunctionReference(string PointerName, int scope, TemplateMolecule *tm);
 			virtual ~LocalFunctionReference() {};
-			virtual void apply(Mapping *m, MappingSet **ms) {};
+			virtual void apply(Mapping * /*m*/, MappingSet ** /*ms*/) {};
 			// AS2023 - alternative call sig to store a log of the transform
-			virtual void apply(Mapping *m, MappingSet **ms, string & logstr) {};
+			virtual void apply(Mapping * /*m*/, MappingSet ** /*ms*/, string & /*logstr*/) {};
 			virtual int getComponentIndex() const { return -1; };
 
 			TemplateMolecule *getTemplateObject() const {return tm;};
@@ -260,9 +260,9 @@ namespace NFcore
 			EmptyTransform(int cIndex);
 			EmptyTransform(int cIndex, TemplateMolecule * tm);
 			virtual ~EmptyTransform() {};
-			virtual void apply(Mapping *m, MappingSet **ms) {};
+			virtual void apply(Mapping * /*m*/, MappingSet ** /*ms*/) {};
 			// AS2023 - alternative call sig to store a log of the transform
-			virtual void apply(Mapping *m, MappingSet **ms, string & logstr) {};
+			virtual void apply(Mapping * /*m*/, MappingSet ** /*ms*/, string & /*logstr*/) {};
 			virtual int getComponentIndex() const { return cIndex; };
 			virtual TemplateMolecule * getTemplateMolecule() const {return this->tm;};
 		protected:
@@ -377,9 +377,9 @@ namespace NFcore
 			AddMoleculeTransform( MoleculeCreator * _mc );
 			AddMoleculeTransform( MoleculeCreator * _mc , TemplateMolecule * tm);
 			virtual ~AddMoleculeTransform();
-			virtual void apply( Mapping * m, MappingSet ** ms ) { cerr<<"apply method should not be called from an AddMoleculeTranform!!"<<endl;};
+			virtual void apply( Mapping * /*m*/, MappingSet ** /*ms*/ ) { cerr<<"apply method should not be called from an AddMoleculeTranform!!"<<endl;};
 			// AS2023 - alternative call sig to store a log of the transform
-			virtual void apply( Mapping * m, MappingSet ** ms, string & logstr ) { cerr<<"apply method should not be called from an AddMoleculeTranform!!"<<endl;};
+			virtual void apply( Mapping * /*m*/, MappingSet ** /*ms*/, string & /*logstr*/ ) { cerr<<"apply method should not be called from an AddMoleculeTranform!!"<<endl;};
 			virtual int getComponentIndex() const { cerr<<"You should not get a component index from an AddMoleculeTransform!!"<<endl; return -1;};
 
 			// adds molecule and points mapping set to that new molecule

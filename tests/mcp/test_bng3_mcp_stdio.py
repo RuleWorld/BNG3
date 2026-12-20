@@ -330,6 +330,9 @@ def test_mcp_stdio_initialize_tools_list_and_retired_solvers(framing: str) -> No
             "verify_model",
             "compare_models",
             "pkpd",
+            "analyze_residuals",
+            "posterior_predictive",
+            "annotate_model",
         }
         assert expected.issubset(names)
 
@@ -583,6 +586,32 @@ def test_mcp_stdio_scientific_workflows(tmp_path: Path) -> None:
         )
         assert not err
         assert 0.1 <= bayes_out["posterior"]["k1"]["mean"] <= 0.7
+        assert len(bayes_out["particles"]) >= 10
+
+        res_out, err = client.call_tool(
+            "analyze_residuals",
+            {"code": DECAY_BNGL, "experimental_data": synth_data, "t_end": 4.0},
+        )
+        assert not err
+        assert res_out["overall"]["n_points"] == 4
+
+        ppc_out, err = client.call_tool(
+            "posterior_predictive",
+            {
+                "code": DECAY_BNGL,
+                "particles": bayes_out["particles"],
+                "n_samples": 10,
+                "t_end": 4.0,
+                "n_steps": 8,
+            },
+        )
+        assert not err
+        assert ppc_out["n_successful"] == 10
+        assert "A_obs" in ppc_out["observables"]
+
+        ann_out, err = client.call_tool("annotate_model", {"code": DECAY_BNGL})
+        assert not err
+        assert ann_out["format"] == "annotations"
 
         rif_out, err = client.call_tool(
             "reaction_information_flow",
