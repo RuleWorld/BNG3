@@ -5067,16 +5067,45 @@ BngExecutionResult executeFromBioNetGen(const bng::compile::CompiledModel& sourc
             if (binding.slot > maxLocalObsSlot) maxLocalObsSlot = binding.slot;
         }
     }
-    // Precompute local observable parameter keys to avoid per-match string formatting.
+    // Precompute local observable parameter keys and slot indices to avoid per-match string formatting.
     std::vector<std::string> localObsEnvNames;
+    std::vector<std::uint32_t> localObsEnvSlots;
     if (hasAnyLocalObs) {
         localObsEnvNames.resize(static_cast<std::size_t>(maxLocalObsSlot) + 1);
+        localObsEnvSlots.resize(static_cast<std::size_t>(maxLocalObsSlot) + 1, FunctionEnvironment::kInvalidSlot);
         for (std::uint32_t slot = 0; slot <= maxLocalObsSlot; ++slot) {
             localObsEnvNames[slot] = "local_obs_" + std::to_string(slot);
             functionEnvironment.addParameter(
                 localObsEnvNames[slot], 0.0, static_cast<ParameterId>(slot));
+            localObsEnvSlots[slot] = functionEnvironment.slotFor(localObsEnvNames[slot]);
         }
     }
+    std::vector<std::uint32_t> obsEnvSlots;
+    {
+        ObservableId maxObsId = 0;
+        for (const auto& [obsId, _] : observableIdToDefIndex) {
+            if (obsId + 1 > maxObsId) maxObsId = obsId + 1;
+        }
+        obsEnvSlots.assign(maxObsId, FunctionEnvironment::kInvalidSlot);
+        for (const auto& [obsId, _] : observableIdToDefIndex) {
+            obsEnvSlots[obsId] = functionEnvironment.slotFor("observable_" + std::to_string(obsId));
+        }
+    }
+    auto setObservableEnv = [&](ObservableId depId, double obsVal) {
+        if (depId < obsEnvSlots.size() && obsEnvSlots[depId] != FunctionEnvironment::kInvalidSlot) {
+            functionEnvironment.setSlot(obsEnvSlots[depId], obsVal);
+        } else {
+            functionEnvironment.set("observable_" + std::to_string(depId), obsVal);
+        }
+    };
+    auto setLocalObsEnv = [&](std::uint32_t slotIdx, double val) {
+        if (slotIdx < localObsEnvSlots.size() &&
+            localObsEnvSlots[slotIdx] != FunctionEnvironment::kInvalidSlot) {
+            functionEnvironment.setSlot(localObsEnvSlots[slotIdx], val);
+        } else {
+            functionEnvironment.set("local_obs_" + std::to_string(slotIdx), val);
+        }
+    };
 
     // Register expression-delay slot parameters (`delay_slot_<j>`) when present.
     const bool hasExpressionDelays = !model.delay_slots.empty();
@@ -7221,7 +7250,7 @@ BngExecutionResult executeFromBioNetGen(const bng::compile::CompiledModel& sourc
                         obsIt = currentObservableValues.emplace(
                             depId, evaluateObservable(observables[def->second])).first;
                     }
-                    functionEnvironment.set("observable_" + std::to_string(depId), obsIt->second);
+                    setObservableEnv(depId, obsIt->second);
                 }
                 stepEpValues[epi] = pep.compiledFunction->evaluate(functionEnvironment);
             } else {
@@ -9050,11 +9079,6 @@ BngExecutionResult executeFromBioNetGen(const bng::compile::CompiledModel& sourc
                 if (!sampleAndApplyDirect(selected_rule)) {
                     const auto& rule = model.expanded_rules[selected_rule];
                     selected_match = sampleIncMatch(selected_rule);
-                    MatchEmbedding match_embedding;
-                    for (std::size_t node = 0; node < selected_match.particles().size(); ++node) {
-                        match_embedding.bindNode(node, selected_match.particle(node));
-                    }
-                    if (selected_match.hasSiteMaps()) match_embedding.setSiteMaps(selected_match.siteMaps());
                     std::vector<std::pair<CreatedMoleculeId, CompartmentId>> inheritedCompartments;
                     if (!rule.created_compartment_inherit.empty()) {
                         for (const auto& [createdNode, donorNode] : rule.created_compartment_inherit) {
@@ -9068,11 +9092,21 @@ BngExecutionResult executeFromBioNetGen(const bng::compile::CompiledModel& sourc
                             }
                         }
                     }
-                    const auto txResult = applyTransformation(
-                        compiled_transformations[selected_rule], match_embedding, state);
+                    std::vector<std::pair<CreatedMoleculeId, ParticleId>> createdOut;
+                    applyTransformationDirect(
+                        compiled_transformations[selected_rule],
+                        selected_match.particles().data(),
+                        selected_match.particles().size(),
+                        selected_match.hasSiteMaps() ? &selected_match.siteMaps() : nullptr,
+                        state,
+                        inheritedCompartments.empty() ? nullptr : &createdOut);
                     for (const auto& [cid, cidComp] : inheritedCompartments) {
-                        const auto createdPid = txResult.created(cid);
-                        if (state.alive(createdPid)) state.setCompartment(createdPid, cidComp);
+                        for (const auto& [createdCid, createdPid] : createdOut) {
+                            if (createdCid == cid && state.alive(createdPid)) {
+                                state.setCompartment(createdPid, cidComp);
+                                break;
+                            }
+                        }
                     }
                     for (const auto& action : rule.actions) {
                         if (action.kind == ActionKind::SetCompartment &&
@@ -9176,12 +9210,7 @@ BngExecutionResult executeFromBioNetGen(const bng::compile::CompiledModel& sourc
                                     obsIt = currentObservableValues.emplace(
                                         depId, evaluateObservable(observables[definition->second])).first;
                                 }
-                                const auto nameIt = obsEnvNames.find(depId);
-                                if (nameIt != obsEnvNames.end()) {
-                                    functionEnvironment.set(nameIt->second, obsIt->second);
-                                } else {
-                                    functionEnvironment.set("observable_" + std::to_string(depId), obsIt->second);
-                                }
+                                setObservableEnv(depId, obsIt->second);
                             }
                             rate = prep.compiledFunction->evaluate(functionEnvironment);
                             if (!std::isfinite(rate) || rate < 0.0) {
@@ -9563,7 +9592,7 @@ BngExecutionResult executeFromBioNetGen(const bng::compile::CompiledModel& sourc
                                         obsIt = currentObservableValues.emplace(
                                             depId, evaluateObservable(observables[def->second])).first;
                                     }
-                                    functionEnvironment.set("observable_" + std::to_string(depId), obsIt->second);
+                                    setObservableEnv(depId, obsIt->second);
                                 }
                             }
                             auto& weights = matchWeights[index];
@@ -9596,7 +9625,7 @@ BngExecutionResult executeFromBioNetGen(const bng::compile::CompiledModel& sourc
                                         else scratchMembers.clear();
                                         const double localVal = evaluateObservableLocally(
                                             observables[lb.observable_index], scratchMembers, anchor, lb.molecule_scope);
-                                        functionEnvironment.set(localObsEnvNames[lb.slot], localVal);
+                                        setLocalObsEnv(lb.slot, localVal);
                                     }
                                     mRate = prep.compiledFunction->evaluate(functionEnvironment);
                                     if (!std::isfinite(mRate) || mRate < 0.0) {
@@ -11080,7 +11109,7 @@ BngExecutionResult executeFromBioNetGen(const bng::compile::CompiledModel& sourc
                                     obsIt = currentObservableValues.emplace(
                                         depId, evaluateObservable(observables[def->second])).first;
                                 }
-                                functionEnvironment.set("observable_" + std::to_string(depId), obsIt->second);
+                                setObservableEnv(depId, obsIt->second);
                             }
                         }
                         auto& weights = matchWeights[index];
@@ -11109,7 +11138,7 @@ BngExecutionResult executeFromBioNetGen(const bng::compile::CompiledModel& sourc
                                     else scratchMembers.clear();
                                     const double localVal = evaluateObservableLocally(
                                         observables[lb.observable_index], scratchMembers, anchor, lb.molecule_scope);
-                                    functionEnvironment.set(localObsEnvNames[lb.slot], localVal);
+                                    setLocalObsEnv(lb.slot, localVal);
                                 }
                                 mRate = prep.compiledFunction->evaluate(functionEnvironment);
                                 if (!std::isfinite(mRate) || mRate < 0.0) {
@@ -11892,19 +11921,22 @@ BngExecutionResult executeFromBioNetGen(const bng::compile::CompiledModel& sourc
                 }
             }
 
-            MatchEmbedding match_embedding;
-            for (std::size_t node = 0; node < selected_match.particles().size(); ++node) {
-                match_embedding.bindNode(node, selected_match.particle(node));
-            }
-            if (selected_match.hasSiteMaps()) {
-                match_embedding.setSiteMaps(selected_match.siteMaps());
-            }
-            const auto txResult = applyTransformation(
-                compiled_transformations[selected_rule], match_embedding, state);
+            std::vector<std::pair<CreatedMoleculeId, ParticleId>> createdOut;
+            applyTransformationDirect(
+                compiled_transformations[selected_rule],
+                selected_match.particles().data(),
+                selected_match.particles().size(),
+                selected_match.hasSiteMaps() ? &selected_match.siteMaps() : nullptr,
+                state,
+                inheritedCompartments.empty() ? nullptr : &createdOut);
 
             for (const auto& [cid, comp] : inheritedCompartments) {
-                const auto createdPid = txResult.created(cid);
-                if (state.alive(createdPid)) state.setCompartment(createdPid, comp);
+                for (const auto& [createdCid, createdPid] : createdOut) {
+                    if (createdCid == cid && state.alive(createdPid)) {
+                        state.setCompartment(createdPid, comp);
+                        break;
+                    }
+                }
             }
 
             for (const auto& action : rule.actions) {

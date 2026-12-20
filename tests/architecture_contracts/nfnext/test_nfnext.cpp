@@ -841,6 +841,86 @@ int main() {
             verifyConn(id3, c3, nullptr, nullptr);
         }
     }
+
+    // Focused regression test for applyTransformationDirect (single-op, multi-op,
+    // created-molecule capture, error semantics, and transactional fallback).
+    {
+        ModelIR m;
+        m.molecule_types.push_back(MoleculeTypeIR{
+            0, "A", {{"s", {"u", "p"}}, {"b", {}}}, false});
+        m.molecule_types.push_back(MoleculeTypeIR{
+            1, "B", {{"b", {}}}, false});
+        GenericGraphState st(m);
+        const auto a = st.create(0);
+        const auto b = st.create(1);
+
+        TransformationIR irSet;
+        irSet.setState(0, 0, 1);
+        const auto cSet = compileTransformation(irSet, m);
+        std::array<ParticleId, 1> p1{a};
+        applyTransformationDirect(cSet, p1.data(), 1, nullptr, st);
+        assert(st.siteState(a, 0) == 1);
+
+        TransformationIR irBind;
+        irBind.addBond(0, 1, 1, 0);
+        const auto cBind = compileTransformation(irBind, m);
+        std::array<ParticleId, 2> p2{a, b};
+        applyTransformationDirect(cBind, p2.data(), 2, nullptr, st);
+        assert(st.bound(a, 1) && st.bond(a, 1).particle == b);
+        bool threwBind = false;
+        try {
+            applyTransformationDirect(cBind, p2.data(), 2, nullptr, st);
+        } catch (const TransformationError&) {
+            threwBind = true;
+        }
+        assert(threwBind);
+
+        TransformationIR irMulti;
+        irMulti.deleteBond(0, 1, 1, 0);
+        irMulti.setState(0, 0, 0);
+        const auto cid = irMulti.createMolecule(1, {}, 0);
+        irMulti.addBondExistingToCreated(0, 1, cid, 0);
+        const auto cMulti = compileTransformation(irMulti, m);
+        std::vector<std::pair<CreatedMoleculeId, ParticleId>> created;
+        applyTransformationDirect(cMulti, p2.data(), 2, nullptr, st, &created);
+        assert(created.size() == 1 && created[0].first == cid);
+        assert(!st.bound(b, 0));
+        assert(st.siteState(a, 0) == 0);
+        assert(st.bond(a, 1).particle == created[0].second);
+
+        st.destroy(b);
+        bool threwStale = false;
+        try {
+            applyTransformationDirect(cBind, p2.data(), 2, nullptr, st);
+        } catch (const StaleEmbeddingError&) {
+            threwStale = true;
+        }
+        assert(threwStale);
+    }
+
+    // Focused regression test for slot-indexed FunctionEnvironment & CompiledFunction.
+    {
+        FunctionEnvironment env1;
+        env1.addParameter("k", 2.0, 0);
+        env1.addObservable("obs_0", 3.0, 0);
+        FunctionCompiler fc;
+        const auto fn = fc.compile("k * obs_0 + 1", env1);
+        assert(fn.evaluate(env1) == 7.0);
+
+        const auto obsSlot = env1.slotFor("obs_0");
+        assert(obsSlot != FunctionEnvironment::kInvalidSlot);
+        env1.setSlot(obsSlot, 5.0);
+        assert(fn.evaluate(env1) == 11.0);
+        assert(env1.value("obs_0") == 5.0);
+
+        FunctionEnvironment env2;
+        env2.addObservable("obs_0", 10.0, 0);
+        env2.addParameter("k", 4.0, 0);
+        assert(fn.evaluate(env2) == 41.0);
+
+        env1.addParameter("obs_0", 100.0, 1);
+        assert(fn.evaluate(env1) == 201.0);
+    }
     std::cout << "nfnext tests: PASS\n";
     return 0;
 }
