@@ -35,6 +35,7 @@
 #include "analysis/NetworkMetrics.hpp"
 #include "analysis/QssaReducer.hpp"
 #include "analysis/ParameterEstimation.hpp"
+#include "analysis/ParameterPerturbation.hpp"
 #include "analysis/ResidualAnalyzer.hpp"
 #include "ast/Model.hpp"
 #include "compile/StaticValidator.hpp"
@@ -1373,21 +1374,12 @@ std::unique_ptr<ResponseObject> handleAnalyze(const JsonValue& req) {
 
             const auto scalarFn = [&](const std::vector<double>& theta) -> double {
                 for (std::size_t i = 0; i < paramNames.size(); ++i) {
-                    modelRef.getParameters().add(
-                        bng::ast::Parameter(paramNames[i], bng::ast::Expression::number(theta[i])));
+                    bng::analysis::setTrialParameter(modelRef, paramNames[i], theta[i]);
                 }
                 modelRef.getParameters().evaluateAll();
                 modelRef.refreshParameterDependentCompartments();
 
-                bng::engine::GeneratedNetwork netCopy = netRef;
-                netCopy.resetSimulationSession();
-                const auto& seeds = modelRef.getSeedSpecies();
-                for (std::size_t k = 0; k < seeds.size() && k < netCopy.seedSpeciesIndices.size(); ++k) {
-                    const double amt = seeds[k].getAmount().evaluate([&](const std::string& nm) {
-                        return modelRef.getParameters().evaluate(nm);
-                    }, 0.0);
-                    netCopy.species.get(netCopy.seedSpeciesIndices[k]).setAmount(amt);
-                }
+                const auto netCopy = bng::analysis::cloneNetworkWithRefreshedSeeds(modelRef, netRef);
                 bng::engine::OdeIntegrator integ(modelRef, netCopy);
                 const auto odeRes = integ.integrate(odeOpts);
                 if (odeRes.observables.empty()) return 0.0;
