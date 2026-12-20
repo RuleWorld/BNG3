@@ -43,6 +43,7 @@ const char* binTag(compile::BinaryOp o) {
         case O::Subtract: return "minus";
         case O::Multiply: return "times";
         case O::Divide: return "divide";
+        case O::Modulo: return "rem";
         case O::Power: return "power";
         case O::Less: return "lt";
         case O::LessEqual: return "leq";
@@ -71,6 +72,7 @@ const char* builtTag(compile::BuiltinFunction f) {
         case F::Cos: return "cos";
         case F::Cosh: return "cosh";
         case F::Exp: return "exp";
+        case F::Factorial: return "factorial";
         case F::Floor: return "floor";
         case F::Ln: return "ln";
         case F::Max: return "max";
@@ -168,7 +170,7 @@ std::string render(const compile::ResolvedExpression& e,
             if (!e.symbol) throw std::invalid_argument("resolved expression reference has no symbol");
             auto n = symbolName(*e.symbol, m);
             if (n.empty()) throw std::invalid_argument("resolved expression reference points to unknown symbol");
-            if (e.arguments.empty()) {
+            if (e.kind != K::FunctionRef && e.arguments.empty()) {
                 o << i << "<ci>" << esc(n) << "</ci>\n";
             } else {
                 o << i << "<apply>\n" << i << "  <ci>" << esc(n) << "</ci>\n";
@@ -239,6 +241,21 @@ std::string render(const compile::ResolvedExpression& e,
             if (*e.builtin == F::Sum) {
                 if (e.arguments.empty()) return i + "<cn>0</cn>\n";
                 if (e.arguments.size() == 1) return render(e.arguments[0], m, i, false);
+            }
+            if (*e.builtin == F::Avg) {
+                if (e.arguments.empty()) {
+                    throw std::invalid_argument("avg requires at least one arg");
+                }
+                if (e.arguments.size() == 1) return render(e.arguments[0], m, i, false);
+                o << i << "<apply>\n"
+                  << i << "  <divide/>\n"
+                  << i << "  <apply>\n"
+                  << i << "    <plus/>\n";
+                for (auto& a : e.arguments) o << render(a, m, i + "    ", false);
+                o << i << "  </apply>\n"
+                  << i << "  <cn>" << e.arguments.size() << "</cn>\n"
+                  << i << "</apply>\n";
+                return o.str();
             }
             if ((*e.builtin == F::Max || *e.builtin == F::Min) && e.arguments.empty()) {
                 throw std::invalid_argument("max/min requires at least one arg");
