@@ -156,6 +156,7 @@ public:
         const compile::CompiledModel& model,
         const CompiledModelSchema& schema,
         std::string ruleName,
+        bool reverseDirection,
         bool pruneZeroRates,
         bool allowBimolecular = true,
         bool allowDuplicateSites = false) {
@@ -253,6 +254,10 @@ public:
         plan.hasDeleteBondMutation_ = (deleteBondCount > 0);
         plan.singleDeleteBond_ = (deleteBondCount == 1);
         plan.ruleName_ = std::move(ruleName);
+        plan.ruleLabel_ = reverseDirection
+            ? (rule.label().empty() ? std::string("_reverse")
+                                    : std::string("_reverse__") + rule.label())
+            : rule.label();
         plan.pruneZeroRates_ = pruneZeroRates;
         plan.hasTotalRate_ = hasTotalRate;
         plan.rateExpression_ = astRate;
@@ -319,6 +324,17 @@ public:
                                 allowDuplicateSites, /*rejectOmittedDupSites=*/isBinaryBind,
                                 plan.reactants_[p])) {
                 return std::nullopt;
+            }
+            // Components carrying multiple simultaneous bond constraints (e.g.
+            // !1!2 or !1!+ / !1!?) require bond-node-level multiplicity enumeration;
+            // keep those polyvalent single-site rules on the legacy kernel.
+            for (const auto& pm : plan.reactants_[p].mols) {
+                for (const auto& ps : pm.sites) {
+                    if (ps.exactBondCount > 1 ||
+                        (ps.exactBondCount >= 1 && (ps.hasWildBound || ps.hasWildAny))) {
+                        return std::nullopt;
+                    }
+                }
             }
         }
 
@@ -628,12 +644,32 @@ public:
             std::vector<std::size_t> pVec;
             pVec.reserve(pr.nP);
             for (std::uint8_t i = 0; i < pr.nP; ++i) pVec.push_back(pr.p[i]);
+            std::string rxnLabel;
+            rxnLabel.reserve(ruleLabel_.size() + 24);
+            rxnLabel += ruleLabel_;
+            rxnLabel.push_back('|');
+            std::array<std::size_t, 2> sortedR = pr.r;
+            if (pr.nR == 2 && sortedR[0] > sortedR[1]) {
+                std::swap(sortedR[0], sortedR[1]);
+            }
+            char numBuf[24];
+            for (std::uint8_t i = 0; i < pr.nR; ++i) {
+                if (i != 0) rxnLabel.push_back(',');
+                auto [ptr, ec] = std::to_chars(numBuf, numBuf + sizeof(numBuf), sortedR[i]);
+                if (ec == std::errc()) rxnLabel.append(numBuf, ptr);
+            }
+            rxnLabel += "->";
+            for (std::uint8_t i = 0; i < pr.nP; ++i) {
+                if (i != 0) rxnLabel.push_back(',');
+                auto [ptr, ec] = std::to_chars(numBuf, numBuf + sizeof(numBuf), pr.p[i]);
+                if (ec == std::errc()) rxnLabel.append(numBuf, ptr);
+            }
             const std::string& rateStr =
                 (pr.localRateId == 0)
                     ? rateLawStr_
                     : localFullRateTable_[pr.localRateId];
             if (reactions.add(RxnT(
-                    ruleName_,
+                    std::move(rxnLabel),
                     std::move(rVec),
                     std::move(pVec),
                     rateStr,
@@ -712,6 +748,7 @@ private:
     };
 
     std::string ruleName_;
+    std::string ruleLabel_;
     std::string rateLawStr_;
     ast::Expression rateExpression_;
     bool pruneZeroRates_ = false;

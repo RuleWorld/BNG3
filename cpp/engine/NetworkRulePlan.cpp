@@ -1679,7 +1679,8 @@ struct NetworkRulePlan::Impl {
                 schemaPtr = &*localSchema;
             }
             compiledComplex = CompiledComplexRule::tryCompile(
-                compiledRule, direction, model, *schemaPtr, name, pruneZeroRates,
+                compiledRule, direction, model, *schemaPtr, name,
+                reverseDirection, pruneZeroRates,
                 /*allowBimolecular=*/true, /*allowDuplicateSites=*/true);
             if (!compiledComplex.has_value()) {
                 kernel = std::make_unique<LegacyNetworkRuleKernel>(
