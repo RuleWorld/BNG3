@@ -28,13 +28,13 @@ struct PopulationMap {
     std::string populationName;
     std::vector<std::string> populationArgs;
     Expression rateExpression = Expression::number(0.0);
-    std::string rateText;
+    std::string rateText{};
     bool hasExplicitRate = false;
     bool totalRate = false;
 
     // Compatibility aliases retained for older callers while they migrate.
-    std::string populationFunction;
-    std::vector<std::string> functionArgs;
+    std::string populationFunction{};
+    std::vector<std::string> functionArgs{};
 };
 
 } // namespace bng::ast

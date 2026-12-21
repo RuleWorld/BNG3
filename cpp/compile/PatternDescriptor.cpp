@@ -338,8 +338,7 @@ BNGcore::PatternGraph Pattern::toPatternGraph(
             graph.add_edge(moleculeNode, componentNode);
 
             const auto& stateType = componentNode->get_type().get_state_type();
-            if (const auto* labelStateType =
-                    dynamic_cast<const BNGcore::LabelStateType*>(&stateType)) {
+            if (const auto* labelStateType = stateType.asLabelStateType()) {
                 BNGcore::LabelState state(
                     *labelStateType,
                     site.stateConstraint.empty() ? BNGcore::WILDCARD_STRING

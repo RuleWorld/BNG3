@@ -15,12 +15,7 @@
 #include <string_view>
 #include <unordered_set>
 
-#include "parser/antlr_compat.hpp"
-#include <antlr4-runtime.h>
-#include "generated/BNGLexer.h"
-#include "generated/BNGParser.h"
 #include "parser/ParseBngl.hpp"
-#include "parser/PatternGraphBuilder.hpp"
 #include "core/Ullmann.hpp"
 #include "engine/NetworkGenerator.hpp"
 #include "engine/ObservableProjection.hpp"
@@ -2214,24 +2209,24 @@ std::string SbmlWriter::exprToMathML(
                     << " time </csymbol>\n";
             } else {
                 std::string id = node.name();
-                if (const auto it = symbolIds.parameters.find(node.name());
-                    it != symbolIds.parameters.end()) {
-                    id = it->second;
-                } else if (const auto it = symbolIds.functions.find(node.name());
-                           it != symbolIds.functions.end()) {
-                    id = it->second;
+                if (const auto paramIt = symbolIds.parameters.find(node.name());
+                    paramIt != symbolIds.parameters.end()) {
+                    id = paramIt->second;
+                } else if (const auto funcIt = symbolIds.functions.find(node.name());
+                           funcIt != symbolIds.functions.end()) {
+                    id = funcIt->second;
                 } else if (preferSpecies &&
                            symbolIds.observableSpecies.count(node.name()) != 0) {
                     // An observable that covers one species names that
                     // species, so the exported event keeps its meaning and a
                     // re-imported document can execute it.
                     id = symbolIds.observableSpecies.at(node.name());
-                } else if (const auto it = symbolIds.observables.find(node.name());
-                           it != symbolIds.observables.end()) {
-                    id = it->second;
-                } else if (const auto it = symbolIds.compartments.find(node.name());
-                           it != symbolIds.compartments.end()) {
-                    id = it->second;
+                } else if (const auto obsIt = symbolIds.observables.find(node.name());
+                           obsIt != symbolIds.observables.end()) {
+                    id = obsIt->second;
+                } else if (const auto compIt = symbolIds.compartments.find(node.name());
+                           compIt != symbolIds.compartments.end()) {
+                    id = compIt->second;
                 }
                 out << ind << "<ci> " << escapeXml(id) << " </ci>\n";
             }
@@ -2703,28 +2698,28 @@ std::string SbmlWriter::exprToMathML(
                     if (preferSpecies &&
                         symbolIds.observableSpecies.count(funcName) != 0) {
                         id = symbolIds.observableSpecies.at(funcName);
-                    } else if (const auto it = symbolIds.observables.find(funcName);
-                        it != symbolIds.observables.end()) {
-                        id = it->second;
-                    } else if (const auto it = symbolIds.functions.find(funcName);
-                               it != symbolIds.functions.end()) {
-                        id = it->second;
+                    } else if (const auto obsIt = symbolIds.observables.find(funcName);
+                        obsIt != symbolIds.observables.end()) {
+                        id = obsIt->second;
+                    } else if (const auto funcIt = symbolIds.functions.find(funcName);
+                               funcIt != symbolIds.functions.end()) {
+                        id = funcIt->second;
                     }
-                } else if (const auto it = symbolIds.functions.find(funcName);
-                           it != symbolIds.functions.end()) {
-                    id = it->second;
+                } else if (const auto funcIt = symbolIds.functions.find(funcName);
+                           funcIt != symbolIds.functions.end()) {
+                    id = funcIt->second;
                 } else if (preferSpecies &&
                            symbolIds.observableSpecies.count(funcName) != 0) {
                     id = symbolIds.observableSpecies.at(funcName);
-                } else if (const auto it = symbolIds.observables.find(funcName);
-                           it != symbolIds.observables.end()) {
-                    id = it->second;
-                } else if (const auto it = symbolIds.parameters.find(funcName);
-                           it != symbolIds.parameters.end()) {
-                    id = it->second;
-                } else if (const auto it = symbolIds.compartments.find(funcName);
-                           it != symbolIds.compartments.end()) {
-                    id = it->second;
+                } else if (const auto obsIt = symbolIds.observables.find(funcName);
+                           obsIt != symbolIds.observables.end()) {
+                    id = obsIt->second;
+                } else if (const auto paramIt = symbolIds.parameters.find(funcName);
+                           paramIt != symbolIds.parameters.end()) {
+                    id = paramIt->second;
+                } else if (const auto compIt = symbolIds.compartments.find(funcName);
+                           compIt != symbolIds.compartments.end()) {
+                    id = compIt->second;
                 }
                 out << ind << "<ci> " << escapeXml(id) << " </ci>\n";
             }
@@ -3055,12 +3050,12 @@ std::string SbmlWriter::rateLawToMathML(
                     << " time </csymbol>\n";
             } else {
                 std::string id = makeValidSBMLId(cleanRate);
-                if (const auto it = symbolIds.parameters.find(cleanRate);
-                    it != symbolIds.parameters.end()) {
-                    id = it->second;
-                } else if (const auto it = symbolIds.functions.find(cleanRate);
-                           it != symbolIds.functions.end()) {
-                    id = it->second;
+                if (const auto paramIt = symbolIds.parameters.find(cleanRate);
+                    paramIt != symbolIds.parameters.end()) {
+                    id = paramIt->second;
+                } else if (const auto funcIt = symbolIds.functions.find(cleanRate);
+                           funcIt != symbolIds.functions.end()) {
+                    id = funcIt->second;
                 }
                 out << indent << "<ci> " << escapeXml(id) << " </ci>\n";
             }
@@ -3085,12 +3080,12 @@ std::string SbmlWriter::rateLawToMathML(
                         << " time </csymbol>\n";
                 } else {
                     std::string id = makeValidSBMLId(cleanRate);
-                    if (const auto it = symbolIds.parameters.find(cleanRate);
-                        it != symbolIds.parameters.end()) {
-                        id = it->second;
-                    } else if (const auto it = symbolIds.functions.find(cleanRate);
-                               it != symbolIds.functions.end()) {
-                        id = it->second;
+                    if (const auto paramIt = symbolIds.parameters.find(cleanRate);
+                        paramIt != symbolIds.parameters.end()) {
+                        id = paramIt->second;
+                    } else if (const auto funcIt = symbolIds.functions.find(cleanRate);
+                               funcIt != symbolIds.functions.end()) {
+                        id = funcIt->second;
                     }
                     out << indent << "  <ci> " << escapeXml(id) << " </ci>\n";
                 }

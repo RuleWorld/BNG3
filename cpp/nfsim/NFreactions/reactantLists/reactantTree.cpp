@@ -40,12 +40,12 @@ ReactantTree::ReactantTree(
 		maxElementCount = init_capacity;
 
 	// Exact power-of-2 capacity and depth (avoids floating-point log2 rounding overshoot).
-	if (maxElementCount > (1U << 30)) {
+	if (maxElementCount > (1 << 30)) {
 		throw std::overflow_error("ReactantTree capacity exceeds maximum supported power-of-2 size");
 	}
 	unsigned int cap = 1;
 	unsigned int depth = 0;
-	while (cap < maxElementCount) {
+	while (maxElementCount > 0 && cap < static_cast<unsigned int>(maxElementCount)) {
 		cap <<= 1;
 		++depth;
 	}

@@ -147,7 +147,7 @@ struct PredicateIR {
     std::uint16_t site{0};
     std::int32_t value{0};
     std::int32_t aux{0};
-    std::vector<std::int32_t> state_set;
+    std::vector<std::int32_t> state_set{};
     // Appended after the legacy aggregate-initializer prefix for compatibility.
     PatternNodeId node{0};
 

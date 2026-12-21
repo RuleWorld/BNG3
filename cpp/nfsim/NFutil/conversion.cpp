@@ -35,7 +35,7 @@ bool getDataLine(std::istream &in, std::string &line)
 } // namespace
 
 
-TimeSeries NFutil::loadTimeSeries(const std::string& filePath, const std::string& callerName)
+TimeSeries NFutil::loadTimeSeries(const std::string& filePath, const std::string& /*callerName*/)
 {
 	TimeSeries ts;
 	std::ifstream file(filePath.c_str());

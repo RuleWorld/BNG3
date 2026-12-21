@@ -67,7 +67,7 @@ SpeciesCreator::SpeciesCreator(
 	}
 }
 
-SpeciesCreator::SpeciesCreator(vector <TemplateMolecule *> &templates)
+SpeciesCreator::SpeciesCreator(vector <TemplateMolecule *>& /*templates*/)
 {
 
 	cerr<<"Calling an old and nonfunctional SpeciesCreator constructor.  Quitting."<<endl;
@@ -102,7 +102,7 @@ void SpeciesCreator::create()
 	}
 
 	//Set the component state values correctly
-	for(int c=0; c<n_ndStates; c++)
+	for(unsigned int c=0; c<n_ndStates; c++)
 	{
 		newMoleculeCreations[ndStateMolecule[c]]->setComponentState(ndStateIndex[c],ndStateValue[c]);
 	}
@@ -146,7 +146,7 @@ void SpeciesCreator::create(string &logstr)
 	}
 
 	//Set the component state values correctly
-	for(int c=0; c<n_ndStates; c++)
+	for(unsigned int c=0; c<n_ndStates; c++)
 	{
 		newMoleculeCreations[ndStateMolecule[c]]->setComponentState(ndStateIndex[c],ndStateValue[c]);
 		if (!logstr.empty()) {

@@ -381,6 +381,24 @@ private:
             Sat,
             MM4,
             Hill,
+            Abs,
+            Floor,
+            Ceil,
+            Rint,
+            Sign,
+            Not,
+            Eq,
+            Ne,
+            Lt,
+            Le,
+            Gt,
+            Ge,
+            And,
+            Or,
+            Xor,
+            Min,
+            Max,
+            If,
         };
         Op op = Op::Const;
         bool dependsOnState = false;
@@ -396,15 +414,18 @@ private:
         std::vector<std::size_t> obsDeps;
         std::vector<std::size_t> speciesDeps;
         bool dependsOnState = false;
+        bool hasConditional = false;
     };
     struct AnalyticalDiffCache {
         std::uint64_t odeGeneration = 0;
         bool odeAnalyzed = false;
         bool odeSupported = false;
+        bool odeHasConditional = false;
         std::vector<CompiledDiffExpr> functionalExprs;
         std::uint64_t algebraicGeneration = 0;
         bool idaAnalyzed = false;
         bool idaSupported = false;
+        bool idaHasConditional = false;
         std::vector<CompiledDiffExpr> algebraicExprs;
         mutable std::vector<double> nodeVals;
         mutable std::vector<double> nodeDots;

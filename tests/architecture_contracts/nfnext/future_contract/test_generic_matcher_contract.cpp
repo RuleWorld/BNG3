@@ -74,7 +74,7 @@ CONTRACT_CASE("required-bound predicate accepts any partner unless partner const
 }
 
 CONTRACT_CASE("same particle cannot satisfy two distinct pattern nodes unless alias explicitly allowed") {
-    auto m=graphSchema(); GenericGraphState s(m); auto a=s.create(0);
+    auto m=graphSchema(); GenericGraphState s(m); (void)s.create(0);
     PatternIR p; p.addNode(0); p.addNode(0);
     REQUIRE(GenericMatcher(m).enumerate(p,s).empty());
     p.allowAlias(0,1);

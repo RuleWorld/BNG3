@@ -6,6 +6,8 @@
 #include <sstream>
 #include <unordered_map>
 
+#include "ast/Model.hpp"
+#include "engine/NetworkGenerator.hpp"
 #include "io/BnglWriter.hpp"
 #include "parser/ParseBngl.hpp"
 

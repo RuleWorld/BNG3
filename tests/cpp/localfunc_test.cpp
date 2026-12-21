@@ -11,10 +11,10 @@ typedef sunrealtype realtype;
 
 // Provide mock implementations
 extern "C" {
-    double* mxGetPr(const mxArray *pm) { return nullptr; }
-    size_t mxGetM(const mxArray *pm) { return 0; }
-    size_t mxGetN(const mxArray *pm) { return 0; }
-    mxArray* mxCreateDoubleMatrix(size_t m, size_t n, int ComplexFlag) { return nullptr; }
+    double* mxGetPr(const mxArray* /*pm*/) { return nullptr; }
+    size_t mxGetM(const mxArray* /*pm*/) { return 0; }
+    size_t mxGetN(const mxArray* /*pm*/) { return 0; }
+    mxArray* mxCreateDoubleMatrix(size_t /*m*/, size_t /*n*/, int /*ComplexFlag*/) { return nullptr; }
 }
 
 // Dummy definitions for missing SUNDIALS V2/V3 macros

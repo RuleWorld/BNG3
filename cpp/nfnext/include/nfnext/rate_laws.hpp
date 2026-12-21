@@ -105,7 +105,7 @@ public:
 private:
     double forward_, reverse_, delta_;
 };
-inline EnergyRateLaw makeTwoStateEnergyLaw(double forward, double reverse, double delta) {
+inline EnergyRateLaw makeTwoStateEnergyLaw(double forward, double /*reverse*/, double delta) {
     return EnergyRateLaw(forward, forward * std::exp(delta), delta);
 }
 

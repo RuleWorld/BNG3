@@ -616,6 +616,28 @@ FimResult FimAnalyzer::analyzeJacobian(
 }
 
 std::string FimResult::toJSON() const {
+    const auto writeDoubleArray = [](std::ostringstream& oss, const std::vector<double>& values) {
+        oss << "[";
+        for (std::size_t i = 0; i < values.size(); ++i) {
+            if (i > 0) oss << ", ";
+            oss << io::formatJsonDouble(values[i]);
+        }
+        oss << "]";
+    };
+    const auto writeDenseMatrix = [](std::ostringstream& oss, const DenseMatrix& mat) {
+        oss << "[";
+        for (std::size_t r = 0; r < mat.rows; ++r) {
+            if (r > 0) oss << ", ";
+            oss << "[";
+            for (std::size_t c = 0; c < mat.cols; ++c) {
+                if (c > 0) oss << ", ";
+                oss << io::formatJsonDouble(mat(r, c));
+            }
+            oss << "]";
+        }
+        oss << "]";
+    };
+
     std::ostringstream oss;
     oss << "{\n";
     oss << "  \"sensitivityMode\": \"" << io::escapeJsonString(sensitivityMode) << "\",\n";
@@ -629,16 +651,34 @@ std::string FimResult::toJSON() const {
     oss << "  \"conditionNumber\": " << io::formatJsonDouble(conditionNumber) << ",\n";
     oss << "  \"regularizedConditionNumber\": " << io::formatJsonDouble(regularizedConditionNumber) << ",\n";
     oss << "  \"determinant\": " << io::formatJsonDouble(determinant) << ",\n";
-    oss << "  \"eigenvalues\": [";
-    for (std::size_t i = 0; i < eigenvalues.size(); ++i) {
+    oss << "  \"eigenvalues\": ";
+    writeDoubleArray(oss, eigenvalues);
+    oss << ",\n";
+    oss << "  \"paramStdErrors\": ";
+    writeDoubleArray(oss, paramStdErrors);
+    oss << ",\n";
+    oss << "  \"vif\": ";
+    writeDoubleArray(oss, vif);
+    oss << ",\n";
+    oss << "  \"normalizedEigenvalues\": ";
+    writeDoubleArray(oss, normalizedEigenvalues);
+    oss << ",\n";
+    oss << "  \"fisherMatrix\": ";
+    writeDenseMatrix(oss, fisherMatrix);
+    oss << ",\n";
+    oss << "  \"correlationMatrix\": ";
+    writeDenseMatrix(oss, correlationMatrix);
+    oss << ",\n";
+    oss << "  \"covarianceMatrix\": ";
+    writeDenseMatrix(oss, covarianceMatrix);
+    oss << ",\n";
+    oss << "  \"eigenvectors\": ";
+    writeDenseMatrix(oss, eigenvectors);
+    oss << ",\n";
+    oss << "  \"nullspaceVectors\": [";
+    for (std::size_t i = 0; i < nullspaceVectors.size(); ++i) {
         if (i > 0) oss << ", ";
-        oss << io::formatJsonDouble(eigenvalues[i]);
-    }
-    oss << "],\n";
-    oss << "  \"paramStdErrors\": [";
-    for (std::size_t i = 0; i < paramStdErrors.size(); ++i) {
-        if (i > 0) oss << ", ";
-        oss << io::formatJsonDouble(paramStdErrors[i]);
+        writeDoubleArray(oss, nullspaceVectors[i]);
     }
     oss << "],\n";
     oss << "  \"unidentifiableParameters\": [";

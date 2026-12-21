@@ -1,6 +1,6 @@
 #include "atomizer/ir.hpp"
-#include "atomizer/double_format.hpp"
 
+#include "atomizer/to_chars_compat.hpp"
 #include <charconv>
 #include <cmath>
 #include <cstdio>
@@ -128,8 +128,8 @@ void append_json_double(std::string& out, double v) {
         return;
     }
     char buf[64];
-    const auto len = format_double_general(buf, sizeof(buf), v);
-    out.append(buf, len);
+    auto res = bng::atomizer::double_to_chars_general(buf, buf + sizeof(buf), v);
+    out.append(buf, res.ptr);
 }
 
 void append_json_str(std::string& out, std::string_view s) {

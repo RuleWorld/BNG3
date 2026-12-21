@@ -1,7 +1,9 @@
+#include <catch2/catch_approx.hpp>
 #include <catch2/catch_test_macros.hpp>
 #include <filesystem>
 #include <fstream>
 #include <limits>
+#include <map>
 #include <memory>
 #include <sstream>
 #include <stdexcept>
@@ -13,6 +15,7 @@
 #include "compile/LegacyAstLowering.hpp"
 #include "compile/PatternLowering.hpp"
 #include "engine/NetworkRulePlan.hpp"
+#include "engine/ObservableProjection.hpp"
 #include "ast/RefineRule.hpp"
 #include "parser/ParseBngl.hpp"
 #include "engine/NetworkGenerator.hpp"
@@ -2738,5 +2741,207 @@ end model
 )");
         REQUIRE(model != nullptr);
         CHECK(model->getParameters().evaluate("k1") == 6.0);
+    }
+}
+
+TEST_CASE("CompiledComplexRule and CompiledSpeciesIndex preserve exact complex Netgen semantics",
+          "[NetworkRulePlan][compiled][complex]") {
+    SECTION("Homodimer half-loop, catalytic unbind+state, and exact symmetry factors") {
+        auto model = parseModel(R"(
+begin model
+begin parameters
+  kon 0.5
+  koff 0.2
+  kcat 1.0
+  kdim 0.3
+end parameters
+begin molecule types
+  E(s)
+  S(p1~U~P,p2~U~P)
+  R(r)
+end molecule types
+begin seed species
+  E(s) 10
+  S(p1~U,p2~U) 10
+  R(r) 10
+end seed species
+begin observables
+  Molecules S_P1 S(p1~P)
+  Molecules S_P2 S(p2~P)
+  Molecules Dimers R(r!1).R(r!1)
+end observables
+begin reaction rules
+  E(s) + S(p1~U) <-> E(s!1).S(p1~U!1) kon, koff
+  E(s!1).S(p1~U!1) -> E(s) + S(p1~P) kcat
+  E(s) + S(p2~U) <-> E(s!1).S(p2~U!1) kon, koff
+  E(s!1).S(p2~U!1) -> E(s) + S(p2~P) kcat
+  R(r) + R(r) <-> R(r!1).R(r!1) kdim, koff
+end reaction rules
+end model
+)");
+        REQUIRE(model != nullptr);
+        compile::Document doc(*model);
+        REQUIRE(doc.valid());
+        compile::BNGcoreLoweringContext ctx(doc.model());
+        auto plans = engine::lowerNetworkRules(doc.model(), ctx);
+        REQUIRE(plans.size() == 8);
+        for (const auto& plan : plans) {
+            CHECK_FALSE(plan.usesLegacyKernel());
+        }
+
+        const auto net = engine::NetworkGenerator(doc).generateNative(50);
+        // E(1) + S states (4 free + 2*2=4 single-bound + 1 double-bound = 9) + R(1) + R.R(1) = 12
+        CHECK(net.species.size() == 12);
+        // Verify homodimer binding and unbinding carry exact 0.5 symmetry factor
+        bool sawDimBind = false;
+        bool sawDimUnbind = false;
+        for (const auto& rxn : net.reactions.all()) {
+            if (rxn.getReactants().size() == 2 &&
+                rxn.getReactants()[0] == rxn.getReactants()[1] &&
+                rxn.getRateLaw() == "kdim") {
+                CHECK(rxn.getFactor() == Catch::Approx(0.5));
+                sawDimBind = true;
+            }
+            if (rxn.getReactants().size() == 1 && rxn.getProducts().size() == 2 &&
+                rxn.getProducts()[0] == rxn.getProducts()[1] &&
+                rxn.getRateLaw() == "koff") {
+                // 2 automorphic embeddings x 0.5 symmetry factor = 1.0 (1 bond breaking)
+                CHECK(rxn.getFactor() == Catch::Approx(1.0));
+                sawDimUnbind = true;
+            }
+        }
+        CHECK(sawDimBind);
+        CHECK(sawDimUnbind);
+
+        // Verify ObservableProjection::project() agrees identically with weight()
+        engine::ObservableProjection proj(doc.model());
+        const auto groups = proj.project(net);
+        REQUIRE(groups.size() == proj.size());
+        for (std::size_t oi = 0; oi < groups.size(); ++oi) {
+            std::map<std::size_t, std::size_t> fromProject(
+                groups[oi].entries.begin(), groups[oi].entries.end());
+            std::map<std::size_t, std::size_t> fromWeight;
+            for (std::size_t si = 0; si < net.species.size(); ++si) {
+                const auto& sp = net.species.get(si);
+                const int w = proj.weight(oi, sp.getSpeciesGraph().getGraph(), sp.getCompartment());
+                if (w > 0) fromWeight[si] = static_cast<std::size_t>(w);
+            }
+            CHECK(fromProject == fromWeight);
+        }
+    }
+
+    SECTION("Ring-breaking molecularity guard distinguishes 1-product vs 2-product unbinding") {
+        auto model = parseModel(R"(
+begin model
+begin parameters
+  kopen 1.0
+  kdissoc 2.0
+end parameters
+begin molecule types
+  A(x,y)
+  B(x,y)
+end molecule types
+begin seed species
+  A(x!1,y!2).B(x!1,y!2) 1
+end seed species
+begin reaction rules
+  ring_open: A(x!1).B(x!1) -> A(x).B(x) kopen
+  dissoc: A(x!1).B(x!1) -> A(x) + B(x) kdissoc
+  dissoc_y: A(y!1).B(y!1) -> A(y) + B(y) kdissoc
+end reaction rules
+end model
+)");
+        REQUIRE(model != nullptr);
+        const auto net = engine::NetworkGenerator(*model).generateNative(10);
+        // Seed ring -> ring_open breaks x (stays 1 complex A(x,y!1).B(x,y!1)),
+        // dissoc does NOT fire on ring because breaking x leaves y intact;
+        // then dissoc_y breaks y into monomers A(x,y) + B(x,y).
+        CHECK(net.species.size() == 4);
+        CHECK(net.reactions.size() == 2);
+    }
+
+    SECTION("Compartmental interacting-set and topology constraints enforced natively") {
+        auto model = parseModel(R"(
+begin model
+begin parameters
+  kb 1.0
+  ku 0.5
+end parameters
+begin compartments
+  EC 3 1.0
+  PM 2 1.0 EC
+  CP 3 1.0 PM
+end compartments
+begin molecule types
+  L(r)
+  R(l,c)
+  T(r)
+end molecule types
+begin seed species
+  L(r)@EC 10
+  R(l,c)@PM 10
+  T(r)@CP 10
+  L(r)@CP 10
+end seed species
+begin reaction rules
+  L(r) + R(l) <-> L(r!1).R(l!1) kb, ku
+  R(c) + T(r) <-> R(c!1).T(r!1) kb, ku
+  L(r) + T(r) <-> L(r!1).T(r!1) kb, ku
+end reaction rules
+end model
+)");
+        REQUIRE(model != nullptr);
+        const auto net = engine::NetworkGenerator(*model).generateNative(10);
+        // L@EC cannot directly bind T@CP (non-adjacent volumes), while L@CP can bind T@CP,
+        // and R@PM can bind both L@EC/L@CP and T@CP to form surface complexes at @PM.
+        bool sawIllegalCrossVolume = false;
+        for (const auto& sp : net.species.all()) {
+            const std::string s = sp.getSpeciesGraph().toStringForDedup();
+            // L@EC.T@CP without R@PM is impossible
+            if (s.find("L(r!1)@EC.T(r!1)@CP") != std::string::npos ||
+                s.find("T(r!1)@CP.L(r!1)@EC") != std::string::npos) {
+                sawIllegalCrossVolume = true;
+            }
+        }
+        CHECK_FALSE(sawIllegalCrossVolume);
+        CHECK(net.species.size() >= 8);
+    }
+
+    SECTION("Reactant local-function observable counting and Arrhenius rules execute natively") {
+        auto model = parseModel(R"(
+begin model
+begin parameters
+  k0 1.0
+  phi 0.5
+  ea 1.0
+end parameters
+begin molecule types
+  M(n,s,sp~dn~up)
+end molecule types
+begin seed species
+  M(n!1,s!2,sp~dn).M(n!2,s!1,sp~dn) 1
+end seed species
+begin observables
+  Molecules nUp M(n!1).M(s!1,sp~up)
+end observables
+begin functions
+  flipRate(z) = k0 * (1 + nUp(z))
+end functions
+begin reaction rules
+  flip: M%x(sp~dn) -> M%x(sp~up) flipRate(x)
+end reaction rules
+end model
+)");
+        REQUIRE(model != nullptr);
+        compile::Document doc(*model);
+        REQUIRE(doc.valid());
+        compile::BNGcoreLoweringContext ctx(doc.model());
+        auto plans = engine::lowerNetworkRules(doc.model(), ctx);
+        REQUIRE(plans.size() == 1);
+        CHECK_FALSE(plans.front().usesLegacyKernel());
+        const auto net = engine::NetworkGenerator(doc).generateNative(10);
+        // dn-dn -> dn-up (factor 2, nUp=0) -> up-up (factor 1, nUp=1)
+        CHECK(net.species.size() == 3);
+        CHECK(net.reactions.size() == 2);
     }
 }

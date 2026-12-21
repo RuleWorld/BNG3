@@ -339,7 +339,7 @@ DORRxnClass::DORRxnClass(
 DORRxnClass::~DORRxnClass() {
 
 	for(unsigned int r=0; r<n_reactants; r++) {
-		if(this->DORreactantIndex!=r)
+		if(this->DORreactantIndex != static_cast<int>(r))
 			delete reactantLists[r];
 	}
 
@@ -636,7 +636,6 @@ double DORRxnClass::evaluateLocalFunctions(MappingSet *ms)
 		//solution here: just try everything taht we reference in ms for the parameter in question
 		value = this->pickLocalFunctionParameter(ms, lfe.getIndex(), lfe.getType1_Mol(), reactantCounts);
 	}
-	endloop:
 	delete [] reactantCounts;
 	//cout<<"\t\t\t\t\t"<<"composite function value="<<value<<endl;
 	validateDorRateFactor(name, value);
@@ -685,7 +684,7 @@ double DORRxnClass::update_a() {
 	}
 	a = baseRate;
 	for(unsigned int i=0; i<n_reactants; i++) {
-		if(i!=DORreactantIndex) {
+		if(static_cast<int>(i) != DORreactantIndex) {
 			a*=(double)getCorrectedReactantCount(i);
 		} else {
 			a *= countsOncePerComplex(i)
@@ -743,7 +742,7 @@ double DORRxnClass::exactRuleMonkey_a()
 	return exact_a;
 }
 
-void DORRxnClass::pickRuleMonkeyMappingSets(double random_A_number) const
+void DORRxnClass::pickRuleMonkeyMappingSets(double /*random_A_number*/) const
 {
 	// Match RuleMonkey 3.x (select_reactants is_function_product path):
 	// draw each non-DOR reactant independently (uniformly per complex when
@@ -835,7 +834,7 @@ void DORRxnClass::pickMappingSets(double randNumber) const
 	}
 }
 
-void DORRxnClass::notifyRateFactorChange(Molecule * m, int reactantIndex, int rxnListIndex) {
+void DORRxnClass::notifyRateFactorChange(Molecule * /*m*/, int reactantIndex, int rxnListIndex) {
 	if(reactantIndex==DORreactantIndex) {
 		double newValue = evaluateLocalFunctions(reactantTree->getMappingSet(rxnListIndex));
 		reactantTree->updateValue(rxnListIndex,newValue);
@@ -1387,9 +1386,7 @@ bool EnergyRxnClass::canSkipIndirectMembership(
 	if (!simpleMembership || firedReaction == 0 ||
 			!firedReaction->usesIncrementalMembership())
 		return false;
-	const EnergyRxnClass *firedEnergy =
-		dynamic_cast<const EnergyRxnClass *>(firedReaction);
-	return firedEnergy != 0 && firedEnergy->simpleMembership;
+	return firedReaction->usesSimpleEnergyMembership();
 }
 
 bool EnergyRxnClass::canUseDirectProductList() const
@@ -2047,7 +2044,7 @@ DOR2RxnClass::DOR2RxnClass(
 DOR2RxnClass::~DOR2RxnClass() {
 
 	for(unsigned int r=0; r<n_reactants; r++) {
-		if( r != DORreactantIndex1  && 	r != DORreactantIndex2 )
+		if(static_cast<int>(r) != DORreactantIndex1 && static_cast<int>(r) != DORreactantIndex2)
 			delete reactantLists[r];
 	}
 
@@ -2524,7 +2521,7 @@ double DOR2RxnClass::exactRuleMonkey_a()
 }
 
 
-void DOR2RxnClass::pickRuleMonkeyMappingSets(double random_A_number) const
+void DOR2RxnClass::pickRuleMonkeyMappingSets(double /*random_A_number*/) const
 {
 	auto pickTree = [&](ReactantTree *tree, int dorIndex) {
 		if (countsOncePerComplex(dorIndex) && tree->mayShareComplexes()) {
@@ -2620,7 +2617,7 @@ void DOR2RxnClass::pickMappingSets(double randNumber) const
 }
 
 
-void DOR2RxnClass::notifyRateFactorChange(Molecule * m, int reactantIndex, int rxnListIndex) {
+void DOR2RxnClass::notifyRateFactorChange(Molecule * /*m*/, int reactantIndex, int rxnListIndex) {
 	if (reactantIndex==DORreactantIndex1) {
 		double newValue = evaluateLocalFunctions1(reactantTree1->getMappingSet(rxnListIndex));
 		reactantTree1->updateValue(rxnListIndex,newValue);
