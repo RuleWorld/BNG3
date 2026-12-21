@@ -387,10 +387,16 @@ def test_release_nf_default(tmp_path: Path):
     assert res_equil.backend == "nfsim"
     assert len(res_equil.time) == 5
 
+    res_nf_equil = m.simulate(
+        method="nf", t_end=1.0, n_steps=2, seed=55, equilibrate=0.5
+    )
+    assert res_nf_equil.backend == "nfnext"
+    assert len(res_nf_equil.time) == 3
+
     with pytest.raises(
-        ValueError, match="equilibrate is supported only for method='nfcore'"
+        ValueError, match="equilibrate is supported only for network-free methods"
     ):
-        m.simulate(method="nf", t_end=1.0, n_steps=1, seed=55, equilibrate=0.5)
+        m.simulate(method="ode", t_end=1.0, n_steps=1, equilibrate=0.5)
 
     with pytest.raises(
         ValueError, match="traversal_limit is supported only for method='nfcore'"

@@ -2310,8 +2310,10 @@ class BioNetGenModel:
             ) from exc
         if traversal_limit < -1:
             raise ValueError("traversal_limit must be -1 or a non-negative integer")
-        if method != "nfcore" and equilibrate != 0.0:
-            raise ValueError("equilibrate is supported only for method='nfcore'")
+        if method not in {"nf", "nfnext", "nfcore"} and equilibrate != 0.0:
+            raise ValueError(
+                "equilibrate is supported only for network-free methods ('nf', 'nfnext', 'nfcore')"
+            )
         if method != "nfcore" and traversal_limit != -1:
             raise ValueError("traversal_limit is supported only for method='nfcore'")
         if isinstance(batch_size, bool):
@@ -2479,6 +2481,8 @@ class BioNetGenModel:
                     continuation=nf_state,
                     retain_state=retain_nf_state,
                     population_threshold=population_threshold,
+                    equilibrate=equilibrate,
+                    source_path=self._source_path or "",
                 )
                 if time_offset != 0.0:
                     import numpy as np

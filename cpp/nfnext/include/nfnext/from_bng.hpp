@@ -32,7 +32,8 @@ struct BngLoweringResult {
 // execution-oriented NFIR. Unsupported semantic constructs fail closed: a
 // rule that cannot be represented losslessly is omitted and reported as an
 // error instead of being approximated.
-BngLoweringResult lowerFromBioNetGen(const bng::compile::CompiledModel& model);
+BngLoweringResult lowerFromBioNetGen(const bng::compile::CompiledModel& model,
+                                     const std::string& source_path = {});
 
 // Execute one trajectory initialized at start_time. Sample times are absolute
 // and the output rows contain time followed by declared observables.
@@ -52,6 +53,13 @@ struct BngExecutionRequest {
     // Representation changes conserve total copies exactly. Zero disables the
     // reconcile step and preserves the prior execution semantics.
     std::uint64_t population_threshold{0};
+    // Optional equilibration phase duration (in model time units) executed
+    // before sampling begins. Simulation clock is reset to start_time after
+    // equilibration, matching NFsim's -eq / equil option.
+    double equilibrate{0.0};
+    // Optional BNGL source file path used to resolve relative file-backed
+    // tfun("file.tfun", ...) table paths.
+    std::string source_path;
 };
 
 struct BngExecutionResult {

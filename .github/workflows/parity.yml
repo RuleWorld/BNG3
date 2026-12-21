@@ -1992,6 +1992,11 @@ jobs:
           BNG3_SOURCE_REVISION: ${{ github.event.pull_request.head.sha || github.sha }}
           BNG3_PR_HEAD_SHA: ${{ github.event.pull_request.head.sha || github.sha }}
 
+      - name: Check cross-engine feature matrix and NFnext parity ratchet
+        run: >-
+          python -m pytest --noconftest -q
+          tests/validation/test_cross_engine_feature_matrix.py
+
       - name: Check NFnext cross-species dynamic rate against independent SSA
         run: >-
           python -m pytest --noconftest -q

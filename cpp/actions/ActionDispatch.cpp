@@ -4317,7 +4317,7 @@ void executeActionsWithState(ast::Model& model,
                 "NFnext action does not support 'stop_if'; use a finite-network method (ode, ssa, psa, or pla) instead");
         }
         for (const char* nfcoreOnlyOption :
-             {"param", "utl", "equil", "gml", "nocslf", "pcg", "notf",
+             {"param", "utl", "nocslf", "pcg", "notf",
               "print_functions", "binary_output"}) {
             const auto rawVal = stripQuotes(trim(readArgument(action, nfcoreOnlyOption, "")));
             if (!rawVal.empty() && rawVal != "0" && lowercase(rawVal) != "false") {
@@ -4420,12 +4420,37 @@ void executeActionsWithState(ast::Model& model,
         if (!maxEventsText.empty()) {
             req.max_events = parseBoundedInt<std::uint64_t>(
                 maxEventsText, model, 1, std::numeric_limits<std::uint64_t>::max(), "max_events");
+        } else {
+            req.max_events = std::numeric_limits<std::uint64_t>::max();
+        }
+        const auto equilText = stripQuotes(readArgument(action, "equil", ""));
+        if (!equilText.empty()) {
+            const double equilibration = parseScalarValue(equilText, model);
+            if (!std::isfinite(equilibration) || equilibration < 0.0) {
+                throw std::runtime_error("NFnext 'equil' must be finite and non-negative");
+            }
+            req.equilibrate = equilibration;
+        }
+        const auto gmlText = stripQuotes(readArgument(action, "gml", ""));
+        if (!gmlText.empty()) {
+            const auto normalizedGml = lowercase(gmlText);
+            if (normalizedGml == "auto") {
+                req.max_particles = 0;
+            } else {
+                const int gmlVal = parseLegacyNfInt(gmlText, "gml", model);
+                if (gmlVal < 0) {
+                    throw std::runtime_error(
+                        "NFnext 'gml' requires a non-negative integer or auto");
+                }
+                req.max_particles = static_cast<std::size_t>(gmlVal);
+            }
         }
         const auto maxParticlesText = stripQuotes(readArgument(action, "max_particles", ""));
         if (!maxParticlesText.empty()) {
             req.max_particles = parseBoundedInt<std::size_t>(
                 maxParticlesText, model, 1, std::numeric_limits<std::size_t>::max(), "max_particles");
         }
+        req.source_path = !inputSourcePath.empty() ? inputSourcePath.string() : model.getSourcePath().string();
 
         if (nfVerbose) {
             std::cerr << "[bng_cpp] Running NFnext in-process from compiled model\n";
@@ -5134,12 +5159,8 @@ void executeActionsWithState(ast::Model& model,
                 return true;
             }
             if (hybridStage != nullptr || network.has_value()) return true;
-            const bool modelUsesPopulationTypes = std::any_of(
-                model.getMoleculeTypes().begin(), model.getMoleculeTypes().end(),
-                [](const ast::MoleculeType& type) { return type.isPopulation(); });
-            if (modelUsesPopulationTypes) return true;
             for (const char* opt :
-                 {"param", "utl", "equil", "gml", "nocslf", "pcg", "notf",
+                 {"param", "utl", "nocslf", "pcg", "notf",
                   "print_functions", "binary_output", "complex", "nfsim_exec"}) {
                 const auto val = stripQuotes(trim(readArgument(action, opt, "")));
                 if (!val.empty()) return true;
@@ -5150,7 +5171,9 @@ void executeActionsWithState(ast::Model& model,
         if (!hasNfcoreOnlyControl && !model.getEventFormatVersion().has_value()) {
             const bng::compile::CompiledModel compiled(model);
             if (compiled.valid()) {
-                const auto lowered = nfnext::lowerFromBioNetGen(compiled);
+                const std::string effectiveSourcePath =
+                    !inputSourcePath.empty() ? inputSourcePath.string() : model.getSourcePath().string();
+                const auto lowered = nfnext::lowerFromBioNetGen(compiled, effectiveSourcePath);
                 if (lowered.ok()) {
                     // Check for un-lowered population maps or other lowering gaps
                     // before dispatching; only fall back to NFcore when NFnext
@@ -5169,14 +5192,17 @@ void executeActionsWithState(ast::Model& model,
                             }
                         }
                     }
-                    bool hasDelay = false;
-                    for (const auto& r : compiled.rules()) {
-                        if (r.delayExpression() || r.resolvedDelayExpression()) {
-                            hasDelay = true;
-                            break;
+                    bool hasEquilWithDelay = false;
+                    const auto equilCheck = stripQuotes(trim(readArgument(action, "equil", "")));
+                    if (!equilCheck.empty() && equilCheck != "0") {
+                        for (const auto& r : compiled.rules()) {
+                            if (r.delayExpression() || r.resolvedDelayExpression()) {
+                                hasEquilWithDelay = true;
+                                break;
+                            }
                         }
                     }
-                    if (!hasUnsupportedPopulationMap && !hasDelay) {
+                    if (!hasUnsupportedPopulationMap && !hasEquilWithDelay) {
                         runNfnextSimulation(action);
                         return;
                     }

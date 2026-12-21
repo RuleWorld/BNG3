@@ -23,7 +23,9 @@ void bind_nfnext(py::module_& m) {
                                 double t_start,
                                 const py::object& continuation,
                                 bool retain_state,
-                                std::uint64_t population_threshold) -> py::dict {
+                                std::uint64_t population_threshold,
+                                double equilibrate,
+                                const std::string& source_path) -> py::dict {
         bng::compile::CompiledModel compiled(model);
         nfnext::BngExecutionRequest req;
         req.sample_times = sample_times;
@@ -31,6 +33,8 @@ void bind_nfnext(py::module_& m) {
         req.start_time = t_start;
         req.retain_state = retain_state;
         req.population_threshold = population_threshold;
+        req.equilibrate = equilibrate;
+        req.source_path = !source_path.empty() ? source_path : model.getSourcePath().string();
         if (!continuation.is_none()) {
             auto* pointer = PyCapsule_GetPointer(continuation.ptr(), kStageState);
             if (!pointer) throw py::error_already_set();
@@ -84,6 +88,8 @@ void bind_nfnext(py::module_& m) {
     py::arg("continuation") = py::none(),
     py::arg("retain_state") = false,
     py::arg("population_threshold") = 0,
+    py::arg("equilibrate") = 0.0,
+    py::arg("source_path") = "",
     "Run NFnext simulation directly from CompiledModel.");
 
     m.def("simulate_nfnext_gpu", [](bng::ast::Model& model,
