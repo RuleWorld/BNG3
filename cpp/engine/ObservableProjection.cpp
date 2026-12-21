@@ -37,7 +37,8 @@ bool containsPopulationMolecule(
 } // namespace
 
 ObservableProjection::ObservableProjection(const compile::CompiledModel& model)
-    : loweringContext_(model) {
+    : loweringContext_(model),
+      schema_(model, loweringContext_) {
     for (const auto& compartment : model.compartments()) {
         if (compartment.id.valid() && model.compartment(compartment.id) != nullptr)
             compartmentIds_.emplace(compartment.name, compartment.id);
@@ -119,9 +120,16 @@ ObservableProjection::ObservableProjection(const compile::CompiledModel& model)
             }
             const bool targetsPopulation =
                 containsPopulationMolecule(lowered, populationTypeNames_);
+            std::optional<CompiledComplexRule::CompiledPat> compiledPat;
+            {
+                CompiledComplexRule::CompiledPat cp;
+                if (CompiledComplexRule::compilePatternPublic(term.pattern, model, schema_, cp)) {
+                    compiledPat = std::move(cp);
+                }
+            }
             observable.terms.push_back(Term{std::move(lowered), compartmentPrefix,
                                             term.relation, term.quantity, automorphisms,
-                                            targetsPopulation});
+                                            targetsPopulation, std::move(compiledPat)});
         }
         observables_.push_back(std::move(observable));
     }
@@ -212,6 +220,18 @@ std::vector<int> ObservableProjection::weights(
 
 std::vector<ObservableProjection::Group> ObservableProjection::project(
     const GeneratedNetwork& network) const {
+    const std::size_t nSpecies = network.species.size();
+    std::vector<CompactSpecies> compactSpecies;
+    const bool useCompact = schema_.valid && populationTypeNames_.empty() && nSpecies > 0;
+    if (useCompact) {
+        compactSpecies.resize(nSpecies);
+        for (std::size_t i = 0; i < nSpecies; ++i) {
+            const auto& sp = network.species.get(i);
+            compactSpecies[i].ingest(sp.getSpeciesGraph().getGraph(),
+                                     sp.getCompartment(), schema_);
+        }
+    }
+
     std::vector<Group> groups;
     groups.reserve(observables_.size());
     for (std::size_t observableIndex = 0; observableIndex < observables_.size(); ++observableIndex) {
@@ -222,7 +242,7 @@ std::vector<ObservableProjection::Group> ObservableProjection::project(
 
         if (obs.indexedSpeciesWeights.has_value()) {
             for (const auto& [speciesIndex, rawWeight] : *obs.indexedSpeciesWeights) {
-                if (speciesIndex < network.species.size() && rawWeight > 0.0) {
+                if (speciesIndex < nSpecies && rawWeight > 0.0) {
                     const auto w = static_cast<std::size_t>(std::llround(rawWeight));
                     if (w > 0) {
                         group.entries.emplace_back(speciesIndex, w);
@@ -233,12 +253,62 @@ std::vector<ObservableProjection::Group> ObservableProjection::project(
             continue;
         }
 
-        for (std::size_t speciesIndex = 0; speciesIndex < network.species.size(); ++speciesIndex) {
-            const auto& species = network.species.get(speciesIndex);
-            const int w = weight(
-                observableIndex,
-                species.getSpeciesGraph().getGraph(),
-                species.getCompartment());
+        const bool obsAllCompiled =
+            useCompact &&
+            std::all_of(obs.terms.begin(), obs.terms.end(),
+                        [](const Term& t) { return t.compiledPat.has_value(); });
+
+        for (std::size_t speciesIndex = 0; speciesIndex < nSpecies; ++speciesIndex) {
+            int w = 0;
+            if (obsAllCompiled && compactSpecies[speciesIndex].valid &&
+                !compactSpecies[speciesIndex].hasPolyvalent) {
+                const auto& cs = compactSpecies[speciesIndex];
+                const auto& spComp = network.species.get(speciesIndex).getCompartment();
+                for (const auto& term : obs.terms) {
+                    bool compartmentMatches = true;
+                    if (term.compartmentPrefix.has_value()) {
+                        const auto candidate = compartmentIds_.find(spComp);
+                        compartmentMatches = candidate != compartmentIds_.end() &&
+                                             candidate->second == *term.compartmentPrefix;
+                    }
+                    const std::size_t count =
+                        compartmentMatches
+                            ? CompiledComplexRule::countPatternMatchesPublic(*term.compiledPat, cs)
+                            : 0;
+                    if (obs.kind == compile::ObservableKind::Species) {
+                        const bool matches = compile::observablePatternCountMatches(
+                            count, term.relation, term.quantity);
+                        if (matches) ++w;
+                        if (speciesMode_ == CountMode::CountUnique &&
+                            (!term.relation.empty() || matches)) {
+                            break;
+                        }
+                    } else if (obs.kind == compile::ObservableKind::Molecules) {
+                        if (moleculesMode_ == CountMode::CountUnique) {
+                            if (count % term.automorphisms != 0) {
+                                throw std::runtime_error(
+                                    "observable '" + obs.name + "': match count " +
+                                    std::to_string(count) +
+                                    " is not divisible by the pattern's "
+                                    "automorphism count " +
+                                    std::to_string(term.automorphisms) +
+                                    "; CountUnique cannot produce an exact value");
+                            }
+                            w += static_cast<int>(count / term.automorphisms);
+                        } else {
+                            w += static_cast<int>(count);
+                        }
+                    } else {
+                        throw std::runtime_error("unknown compiled observable kind: " + obs.name);
+                    }
+                }
+            } else {
+                const auto& species = network.species.get(speciesIndex);
+                w = weight(
+                    observableIndex,
+                    species.getSpeciesGraph().getGraph(),
+                    species.getCompartment());
+            }
             if (w > 0) {
                 group.entries.emplace_back(speciesIndex, static_cast<std::size_t>(w));
             }
