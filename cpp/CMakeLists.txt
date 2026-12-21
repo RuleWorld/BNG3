@@ -160,17 +160,19 @@ if(BNG3_BUILD_HOSTED)
     bng3_apply_hosted_compile_flags(bng_hosted_core)
     bng3_apply_hosted_wasm_size_flags(bng_hosted_core)
     if(EMSCRIPTEN)
-        # All bng_hosted_core TUs except those that directly include antlr4-runtime
-        # (OdeIntegrator.cpp, NetWriter.cpp, InMemoryActionExecutor.cpp) have zero
-        # RTTI usage and define no classes targeted by dynamic_cast across TUs.
+        # No bng_hosted_core TU includes antlr4-runtime or the generated parser
+        # headers (species-pattern parsing goes through parser/ParseBngl.hpp), and
+        # none uses RTTI or defines classes targeted by dynamic_cast across TUs.
         set(_bng_hosted_core_no_rtti_sources
             engine/NetworkGenerator.cpp
             engine/NetworkRulePlan.cpp
             engine/LegacyNetworkRuleKernel.cpp
             engine/ObservableProjection.cpp
             engine/EventClock.cpp
+            engine/OdeIntegrator.cpp
             engine/PlaSimulator.cpp
             engine/PsaSimulator.cpp
+            io/NetWriter.cpp
             io/NetReader.cpp
             io/BnglWriter.cpp
             io/ContactMapWriter.cpp
@@ -178,6 +180,7 @@ if(BNG3_BUILD_HOSTED)
             io/RuleInfluenceGraphWriter.cpp
             io/ReactionNetworkGraphWriter.cpp
             io/ProcessGraphWriter.cpp
+            actions/InMemoryActionExecutor.cpp
         )
         set_source_files_properties(${_bng_hosted_core_no_rtti_sources}
             PROPERTIES COMPILE_OPTIONS "-fno-rtti"
@@ -258,11 +261,9 @@ if(BNG3_BUILD_HOSTED)
     bng3_apply_hosted_compile_flags(nfsim_hosted_core)
     bng3_apply_hosted_wasm_size_flags(nfsim_hosted_core)
     if(EMSCRIPTEN)
-        # All nfsim_hosted_core TUs except NFinput_fromAst.cpp (which includes
-        # antlr4-runtime headers) have zero RTTI usage.
-        set(_nfsim_hosted_no_rtti_sources ${NFSIM_HOSTED_LIB_SOURCES})
-        list(FILTER _nfsim_hosted_no_rtti_sources EXCLUDE REGEX ".*/NFinput_fromAst\\.cpp$")
-        set_source_files_properties(${_nfsim_hosted_no_rtti_sources}
+        # nfsim_hosted_core TUs have zero RTTI usage and include no
+        # antlr4-runtime headers (pattern parsing goes through parser/ParseBngl.hpp).
+        set_source_files_properties(${NFSIM_HOSTED_LIB_SOURCES}
             PROPERTIES COMPILE_OPTIONS "-fno-rtti"
         )
     endif()
@@ -341,11 +342,8 @@ if(BNG3_BUILD_HOSTED)
                 bng3_apply_hosted_wasm_no_rtti(${_no_rtti_dep})
             endif()
         endforeach()
-        # All bng_ast TUs except PopulationMappingRule.cpp (which includes
-        # antlr4-runtime headers) have zero RTTI usage.
-        set(_bng_ast_no_rtti_sources ${BNG_AST_SOURCES})
-        list(FILTER _bng_ast_no_rtti_sources EXCLUDE REGEX ".*/PopulationMappingRule\\.cpp$")
-        set_source_files_properties(${_bng_ast_no_rtti_sources}
+        # bng_ast TUs have zero RTTI usage and include no antlr4-runtime headers.
+        set_source_files_properties(${BNG_AST_SOURCES}
             PROPERTIES COMPILE_OPTIONS "-fno-rtti"
         )
     endif()

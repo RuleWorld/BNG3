@@ -2,6 +2,7 @@
 
 #include <cstddef>
 #include <memory>
+#include <optional>
 #include <stdexcept>
 #include <string>
 #include <utility>
@@ -52,6 +53,45 @@ ast::Expression parseExpression(const std::string& exprText);
 
 /// Parse a brace-delimited action map using the action-value grammar while
 /// retaining each key and value's source spelling and insertion order.
+/// A BNGL `species_def` pattern lowered to its pattern graph, exposed without
+/// ANTLR types so callers need not include the generated parser headers.
+struct ParsedSpeciesPattern {
+    BNGcore::PatternGraph graph;
+    std::string compartment;         ///< extractSpeciesCompartment()
+    bool compartmentPrefix = false;  ///< isSpeciesCompartmentPrefix()
+};
+
+struct SpeciesPatternParseOptions {
+    bool treatUnspecifiedBondAsWildcard = false;
+    /// Keep ANTLR's default console error listeners on the lexer and parser.
+    bool reportSyntaxErrors = true;
+    /// Reject input with tokens left after the `species_def` rule.
+    bool requireFullInput = false;
+};
+
+/// Parse `text` as a `species_def` and build its pattern graph against
+/// `model`. Returns std::nullopt on syntax errors (no graph is built);
+/// exceptions from pattern-graph construction propagate unchanged.
+std::optional<ParsedSpeciesPattern> parseSpeciesPattern(
+    const std::string& text, ast::Model& model,
+    const SpeciesPatternParseOptions& options = {});
+
+/// ANTLR-free view of a BNGL `observable_pattern`: either a species pattern
+/// with an optional stoichiometric quantifier, or a bare molecule name with a
+/// quantifier (legacy `R==2` form).
+struct ObservablePatternSyntax {
+    std::optional<ParsedSpeciesPattern> species;  ///< set for the species_def form
+    std::string moleculeName;  ///< bare STRING token text (empty if absent)
+    std::string quantity;      ///< INT token text (empty if absent)
+    std::string relation;      ///< "==", "!=", ">=", ">", "<=", "<", or empty
+};
+
+/// Parse `text` as an `observable_pattern` (keeping ANTLR's console error
+/// listeners). Returns std::nullopt on syntax errors. For the species_def form
+/// the pattern graph is built against `model` without bond wildcards.
+std::optional<ObservablePatternSyntax> parseObservablePatternSyntax(
+    const std::string& text, ast::Model& model);
+
 std::vector<std::pair<std::string, std::string>> parseNestedHashEntries(
     const std::string& sourceText);
 
