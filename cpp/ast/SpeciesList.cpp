@@ -67,11 +67,16 @@ std::pair<std::size_t, bool> SpeciesList::add(Species species) {
 
 std::pair<std::size_t, bool> SpeciesList::addWithExactKey(
     Species species, std::string exact) {
-    return addChecked(std::move(species), std::move(exact), true);
+    return addChecked(std::move(species), std::move(exact), true, false);
+}
+
+std::pair<std::size_t, bool> SpeciesList::addAfterExactMiss(
+    Species species, std::string exact) {
+    return addChecked(std::move(species), std::move(exact), true, true);
 }
 
 std::pair<std::size_t, bool> SpeciesList::addChecked(
-    Species species, std::string exact, bool hasExact) {
+    Species species, std::string exact, bool hasExact, bool skipInitialExactLookup) {
     // Use compartment-aware string for dedup to distinguish species that differ
     // only by per-molecule compartments (e.g., Im@CP.NP vs Im@NU.NP).
     if (!hasExact) {
@@ -79,7 +84,7 @@ std::pair<std::size_t, bool> SpeciesList::addChecked(
     }
 
     // Fast path 1: exact string match (O(1))
-    if (!exact.empty()) {
+    if (!skipInitialExactLookup && !exact.empty()) {
         const auto exactBucket = indicesByExactString_.find(exact);
         if (exactBucket != indicesByExactString_.end()) {
             for (const auto index : exactBucket->second) {

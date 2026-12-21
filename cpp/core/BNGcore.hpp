@@ -11,6 +11,8 @@
 #ifndef BNGCORE_HPP_
 #define BNGCORE_HPP_
 
+#include <cstdint>
+#include <cstring>
 #include <string>
 #include <set>
 #include <vector>
@@ -35,6 +37,7 @@ namespace BNGcore
 {
     // forward declarations for cyclic dependencies
     class State;
+    class LabelState;
     class NodeType;
     class Node;  
     class PatternGraph;
@@ -114,17 +117,22 @@ namespace BNGcore
     class LabelStateType;
 
     // base class for StateTypes
+    inline uint64_t hashTypeString(const std::string& s, uint64_t seed = 14695981039346656037ULL) {
+        uint64_t h = seed;
+        for (unsigned char c : s) {
+            h ^= c;
+            h *= 1099511628211ULL;
+        }
+        return h;
+    }
+
     class StateType
     {
         public:
             StateType ( const std::string & _type_name )
-               : type_name(_type_name), parent_type( 0 ) { }; 
+               : type_name(_type_name), parent_type( 0 ), type_hash_(hashTypeString(_type_name)) { };
             StateType ( const std::string & _type_name, const StateType & _parent_type )
-               : type_name(_type_name), parent_type( &_parent_type ) { };            
-            //StateType ( const StateType & _x )
-            //   : type_name(_x.type_name), parent_type(_x.parent_type) { };
-            //StateType & operator= (const StateType & _x) 
-            //{ type_name = _x.type_name; parent_type = _x.parent_type; };
+               : type_name(_type_name), parent_type( &_parent_type ), type_hash_(hashTypeString(_type_name)) { };
             virtual ~StateType ( ) { };
 
             // get new state object
@@ -132,7 +140,7 @@ namespace BNGcore
     
             // state type equivalence operator
             bool  operator== ( const StateType & type2 ) const
-            {   return (this == &type2) || (type_name == type2.type_name);   };
+            {   return (this == &type2) || (type_hash_ == type2.type_hash_ && type_name == type2.type_name);   };
             bool  operator!= ( const StateType & type2 ) const
             {   return !(*this == type2);   };
 
@@ -150,6 +158,7 @@ namespace BNGcore
             // get state_type label
             std::string          get_label ( ) const { return type_name; };
             const std::string &  get_label_ref ( ) const { return type_name; };
+            uint64_t             type_hash ( ) const { return type_hash_; };
 
             // RTTI-free downcast to LabelStateType
             virtual const LabelStateType* asLabelStateType() const noexcept { return nullptr; }
@@ -157,6 +166,7 @@ namespace BNGcore
         protected:
             const std::string  type_name;
             const StateType    * const parent_type;
+            const uint64_t     type_hash_;
     };
 
     // a state type with a finite set of possible labels
@@ -238,6 +248,8 @@ namespace BNGcore
             virtual ~State ( ) {};
             // get type
             const StateType &  get_type ( ) const { return *state_type; };
+            virtual const LabelState* asLabelState() const noexcept { return nullptr; }
+            virtual bool isNullState() const noexcept { return false; }
             // modify state
             virtual bool set_state ( const std::string & ) {  return false;  };
             virtual bool set_state ( int ) {  return false;  };
@@ -267,6 +279,7 @@ namespace BNGcore
             NullState ( const NullState & x );
             virtual NullState * clone ( ) const { return new NullState(*this); };
             virtual ~NullState ( ) {};
+            bool isNullState() const noexcept override { return true; }
     };
 
     class LabelState : public State
@@ -277,6 +290,7 @@ namespace BNGcore
             LabelState ( const LabelState & x );
             virtual LabelState * clone ( ) const { return new LabelState(*this); };
             virtual ~LabelState ( ) {};
+            const LabelState* asLabelState() const noexcept override { return this; }
             // set/modify state
             virtual bool  set_state ( const std::string & _state );   
             // get labels, BNG2 string
@@ -287,10 +301,20 @@ namespace BNGcore
             // test equality, compare for sorting
             virtual bool  operator== ( const State & state2 ) const;
             virtual bool  less ( const State & state2 ) const;
-            virtual bool  is_wildcard ( ) const;            
+            virtual bool  is_wildcard ( ) const;
+            inline bool   equals_same_type ( const LabelState & other ) const
+            {
+                if ( is_wildcard_ || other.is_wildcard_ ) return true;
+                const size_t n = state.size();
+                if ( n != other.state.size() ) return false;
+                if ( n == 1 ) return state[0] == other.state[0];
+                if ( n == 0 ) return true;
+                return std::memcmp( state.data(), other.state.data(), n ) == 0;
+            }
  
         protected:
             std::string  state;
+            bool         is_wildcard_ = false;
     };
 
     class BondState : public LabelState
@@ -353,9 +377,16 @@ namespace BNGcore
             // complete further down this header.
             virtual ~NodeType ( );
             
-            // equivalent operator
-            bool  operator== ( const NodeType & type2 ) const;
+            // equivalent operator (inline pointer + 64-bit hash fast path)
+            inline bool  operator== ( const NodeType & type2 ) const
+            {
+                if ( this == &type2 ) return true;
+                if ( type_hash_ != type2.type_hash_ ) return false;
+                return equals_slow( type2 );
+            }
+            bool  equals_slow ( const NodeType & type2 ) const;
             bool  operator!= ( const NodeType & type2 ) const { return !(*this == type2); };
+            uint64_t type_hash ( ) const { return type_hash_; };
             // less than comparator for sorting
             bool  less ( const NodeType & type2 ) const;
             // partial ordering operator (not same as sorting less than!)
@@ -404,6 +435,7 @@ namespace BNGcore
             bool                     is_entity_subtype_ = false;
             bool                     is_link_subtype_ = false;
             bool                     is_bond_type_ = false;
+            uint64_t                 type_hash_ = 0;
         private:
             const std::string        type_name;
             const NodeType * const   parent_type;
@@ -476,6 +508,10 @@ namespace BNGcore
             size_t  in_degree   ( ) const { return edges_in.size();  };
             size_t  out_degree  ( ) const { return edges_out.size(); };
             // add and delete edges
+            void  reserve_edges   ( size_t in_cap, size_t out_cap ) {
+                if ( in_cap > 0 ) edges_in.reserve( in_cap );
+                if ( out_cap > 0 ) edges_out.reserve( out_cap );
+            };
             void  add_edge_in     ( Node * node );
             void  add_edge_out    ( Node * node );
             bool  delete_edge_in  ( Node * node );
@@ -576,6 +612,7 @@ namespace BNGcore
             std::string  get_BNG2_string_with_compartments ( ) const;
             std::string  get_label ( ) const ;
             std::string  get_label ( bool preserve_prior_order ) const;
+            const std::string & get_label_ref ( ) const;
             // set a raw string representation (used for species loaded from .net files)
             void  set_raw_string ( const std::string & raw ) { rawString_ = raw; };
             const std::string& get_raw_string ( ) const { return rawString_; };    
@@ -592,6 +629,7 @@ namespace BNGcore
             node_const_iter_t  end   ( ) const {  return nodes.end();    };
             size_t             size  ( ) const {  return nodes.size();   };
             bool               empty ( ) const {  return nodes.empty();  };
+            const node_container_t & node_vector ( ) const { return nodes; };
 
 		    // gather nodes for molecule and species deletions
 		    void  gather_subtree   ( Node * curr_node, node_container_t & visited, node_container_t & bonds );
@@ -649,6 +687,9 @@ namespace BNGcore
             Map ( );
             Map ( PatternGraph * source, PatternGraph * target ); 
             Map ( const Map & source_map );
+            Map ( Map && source_map ) noexcept;
+            Map & operator= ( const Map & source_map ) = default;
+            Map & operator= ( Map && source_map ) noexcept;
             // construct an automap for this graph
             Map ( const PatternGraph & graph );
             Map * clone ( ) const { return new Map(*this); };

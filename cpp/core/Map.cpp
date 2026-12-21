@@ -46,6 +46,31 @@ Map::Map ( const Map & source_map )
     nodemap = source_map.nodemap;
 }
 
+// Move constructor
+Map::Map ( Map && source_map ) noexcept
+  : nodemap( std::move(source_map.nodemap) ),
+    source_graph( source_map.source_graph ),
+    target_graph( source_map.target_graph )
+{
+    source_map.source_graph = nullptr;
+    source_map.target_graph = nullptr;
+}
+
+// Move assignment
+Map &
+Map::operator= ( Map && source_map ) noexcept
+{
+    if ( this != &source_map )
+    {
+        nodemap = std::move(source_map.nodemap);
+        source_graph = source_map.source_graph;
+        target_graph = source_map.target_graph;
+        source_map.source_graph = nullptr;
+        source_map.target_graph = nullptr;
+    }
+    return *this;
+}
+
 // construct an automap for this graph
 Map::Map ( const PatternGraph & graph )
 {

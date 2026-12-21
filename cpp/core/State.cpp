@@ -106,17 +106,19 @@ NullState::NullState ( const NullState & x )
 
 // Constructor
 LabelState::LabelState ( const LabelStateType & state_type, const std::string & _state )
-   : State( state_type )
+   : State( state_type ),
+     state( _state ),
+     is_wildcard_( _state.size() == 1 && _state[0] == '?' )
 {
-    state = _state;
 }
 
 
 // Copy constructor            
 LabelState::LabelState ( const LabelState & x )
-   : State ( x )
+   : State ( x ),
+     state( x.state ),
+     is_wildcard_( x.is_wildcard_ )
 {
-    state = x.state;
 }
 
 
@@ -127,6 +129,7 @@ LabelState::set_state ( const std::string & _state )
     if ( get_type().check_state( _state ) )
     {
         state = _state;
+        is_wildcard_ = (state.size() == 1 && state[0] == '?');
         return true;
     }
     else
@@ -140,11 +143,7 @@ LabelState::operator== ( const State & state2 ) const
 {
     if ( get_type() == state2.get_type() )
     {
-        const std::string & other = static_cast<const LabelState&>(state2).state;
-        if ( (state.size() == 1 && state[0] == '?') ||
-             (other.size() == 1 && other[0] == '?') )
-            return true;
-        return ( state == other );
+        return equals_same_type( static_cast<const LabelState&>(state2) );
     }
     return false;
 }
@@ -154,7 +153,12 @@ bool
 LabelState::less ( const State & state2 ) const
 {   
     if ( get_type() == state2.get_type() )
-        return ( state < static_cast<const LabelState&>(state2).state );
+    {
+        const std::string & other = static_cast<const LabelState&>(state2).state;
+        if ( state.size() == 1 && other.size() == 1 )
+            return static_cast<unsigned char>(state[0]) < static_cast<unsigned char>(other[0]);
+        return ( state < other );
+    }
     else
         return  get_type().less( state2.get_type() );
 }
@@ -206,7 +210,7 @@ LabelState::get_BNG2_string ( ) const
 bool
 LabelState::is_wildcard ( ) const
 {
-    return (state.size() == 1 && state[0] == '?');
+    return is_wildcard_;
 } 
 
 
@@ -234,7 +238,6 @@ BondState::BondState ( const BondStateType & state_type, const std::string & sta
 BondState::BondState ( const BondState & x )
    : LabelState( x )
 {
-    state = x.state;
 }
             
 

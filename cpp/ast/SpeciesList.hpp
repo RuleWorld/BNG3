@@ -18,6 +18,8 @@ public:
     static const char* identityLayer();
     // Insert using an exact key already computed by findExact().
     std::pair<std::size_t, bool> addWithExactKey(Species species, std::string exact);
+    // Insert when caller already called findExact() and observed a miss on `exact`.
+    std::pair<std::size_t, bool> addAfterExactMiss(Species species, std::string exact);
     // Check the exact compartment-aware key without canonicalizing the graph.
     std::optional<std::size_t> findExact(const Species& species) const;
     std::optional<std::size_t> findExact(const Species& species, std::string& exact) const;
@@ -35,7 +37,8 @@ public:
     bool getCheckIso() const;
 
 private:
-    std::pair<std::size_t, bool> addChecked(Species species, std::string exact, bool hasExact);
+    std::pair<std::size_t, bool> addChecked(
+        Species species, std::string exact, bool hasExact, bool skipInitialExactLookup = false);
     std::vector<Species> species_;
     std::unordered_map<std::string, std::vector<std::size_t>> indicesByLabel_;
     std::unordered_map<std::string, std::vector<std::size_t>> indicesByExactString_;
