@@ -874,6 +874,17 @@ int main() {
         assert(!st.stillConnectedWithoutBond(ring[1], 1, ring[0], 0));
         // Self-bond is trivially still connected.
         assert(st.stillConnectedWithoutBond(ring[0], 0, ring[0], 0));
+        // 2-hop degree-2 triangle fast path: tri has degree 2 bonded to ring[1] and ring[2]
+        // (which are directly bonded to each other via ring[1](0)-ring[2](1)).
+        const auto tri = st.create(0);
+        st.bind(ring[1], 2, tri, 0);
+        st.bind(ring[2], 2, tri, 1);
+        assert(st.stillConnectedWithoutBond(ring[1], 2, tri, 0));
+        assert(st.stillConnectedWithoutBond(tri, 0, ring[1], 2));
+        // Break the direct ring[1]-ring[2] bond -> tri-ring[1] is now a bridge (not connected).
+        st.unbind(ring[1], 0);
+        assert(!st.stillConnectedWithoutBond(ring[1], 2, tri, 0));
+        assert(!st.stillConnectedWithoutBond(tri, 0, ring[1], 2));
     }
     // Verify IncrementalRuleIndex ComplexPair tracking (DifferentComplex & SameComplex)
     // and sampleComplexPair against brute-force GenericMatcher over 300 random mutations

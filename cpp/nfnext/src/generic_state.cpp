@@ -471,14 +471,30 @@ bool GenericGraphState::stillConnectedWithoutBond(ParticleId a, std::uint16_t sa
     }
     const std::uint32_t slotA = a.index;
     const std::uint32_t slotB = b.index;
-    // Fast 1-hop parallel-bond check from the lower-degree endpoint.
+    // Fast 1-hop parallel-bond check from the lower-degree endpoint (and 2-hop triangle
+    // check when the lower-degree endpoint has degree 2, avoiding BFS/stamp traffic).
     {
         const auto countA = type_site_counts_[types_[slotA]];
         const auto baseA = static_cast<std::size_t>(slotA) * stride_;
+        ParticleId onlyOther{};
         for (std::uint16_t site = 0; site < countA; ++site) {
             if (site == sa) continue;
             const auto partner = bond_particles_[baseA + site];
-            if (partner == b && alive(partner)) return true;
+            if (!alive(partner)) continue;
+            if (partner == b) return true;
+            onlyOther = partner;
+        }
+        if (bound_site_counts_[slotA] == 2 && onlyOther.valid()) {
+            const std::uint32_t slotC = onlyOther.index;
+            const auto countC = type_site_counts_[types_[slotC]];
+            const auto baseC = static_cast<std::size_t>(slotC) * stride_;
+            for (std::uint16_t site = 0; site < countC; ++site) {
+                const auto partner = bond_particles_[baseC + site];
+                if (partner == b && alive(partner)) return true;
+            }
+            // If slotC also has degree <= 2, its only two bonds are to slotA and a non-b node
+            // (or none); fall through to BFS only if slotC has degree >= 2.
+            if (bound_site_counts_[slotC] <= 1) return false;
         }
     }
     // Interleaved bidirectional BFS explores O(min(|compA|, |compB|)).
