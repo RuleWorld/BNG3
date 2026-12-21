@@ -75,6 +75,16 @@ std::pair<std::size_t, bool> SpeciesList::addAfterExactMiss(
     return addChecked(std::move(species), std::move(exact), true, true);
 }
 
+void SpeciesList::ensureFingerprintIndexPopulated() {
+    if (hasNonNautyCompleteSpecies_) {
+        return;
+    }
+    hasNonNautyCompleteSpecies_ = true;
+    for (std::size_t i = 0; i < species_.size(); ++i) {
+        indicesByFingerprint_[species_[i].getSpeciesGraph().fingerprint()].push_back(i);
+    }
+}
+
 std::pair<std::size_t, bool> SpeciesList::addChecked(
     Species species, std::string exact, bool hasExact, bool skipInitialExactLookup) {
     // Use compartment-aware string for dedup to distinguish species that differ
@@ -131,10 +141,7 @@ std::pair<std::size_t, bool> SpeciesList::addChecked(
     // serialization. Only compute it after the exact-key fast path misses;
     // product graphs are frequently exact duplicates of an existing species.
     const std::string preCanonicalExact = exact;
-    const std::string label = species.getSpeciesGraph().canonicalLabel();
-    // Fingerprint is only consulted by fast path 3 and the insert, and
-    // computeFingerprint() is a pure read of the graph, so compute it there
-    // rather than for every candidate that reaches canonical labeling.
+    const std::string& label = species.getSpeciesGraph().canonicalLabelRef();
     // Canonical labeling may change node-index tie breakers used by the
     // serializer, so use the canonicalized key for compartmented fallback and
     // insert paths. Unscoped species retain the pre-label exact key and avoid
@@ -172,7 +179,7 @@ std::pair<std::size_t, bool> SpeciesList::addChecked(
     // Note: canonical label is compartment-blind. Species with same graph structure
     // and same species-level compartment but different per-molecule compartments
     // (e.g., Im@CP.NP vs Im@NU.NP, both at species @NM) must NOT be merged.
-    // Check dedup string to distinguish them.
+    // Check graph isomorphism (which checks compartments too) to distinguish them.
     const auto existing = indicesByLabel_.find(label);
     if (existing != indicesByLabel_.end()) {
         for (const auto index : existing->second) {
@@ -180,9 +187,7 @@ std::pair<std::size_t, bool> SpeciesList::addChecked(
             if (existingSpecies.getCompartment() != species.getCompartment()) {
                 continue;
             }
-            // Fingerprints can differ for equivalent graphs with ambiguous
-            // repeated subgraphs. Confirm graph isomorphism and molecule
-            // compartments directly.
+            // Confirm graph isomorphism and molecule compartments directly.
             if (!existingSpecies.getSpeciesGraph().graphIsomorphicTo(
                     species.getSpeciesGraph().getGraph())) {
                 continue;
@@ -195,38 +200,53 @@ std::pair<std::size_t, bool> SpeciesList::addChecked(
         }
     }
 
-    // Fast path 3: structural fingerprint match. This catches equivalent
-    // species when canonical labels differ, with isomorphism as confirmation.
-    const std::string fp = species.getSpeciesGraph().fingerprint();
-    const auto fpBucket = indicesByFingerprint_.find(fp);
-    if (fpBucket != indicesByFingerprint_.end()) {
-        for (const auto index : fpBucket->second) {
-            auto& existingSpecies = species_[index];
-            if (existingSpecies.getCompartment() != species.getCompartment()) {
-                continue;
+    // Fast path 3: structural fingerprint fallback.
+    // When both this species and every existing species in SpeciesList have
+    // Nauty-complete canonical labels (empty rawString_ and no edges between
+    // same-typed nodes, which holds for 100% of BioNetGen species graphs),
+    // structural isomorphism implies identical canonicalLabel(), so a label
+    // miss already proves non-isomorphism without computing fingerprints or
+    // running UllmannSGIso against fingerprint-colliding non-isomorphic species.
+    const bool nautyComplete = species.getSpeciesGraph().getGraph().has_nauty_complete_label();
+    if (!nautyComplete) {
+        ensureFingerprintIndexPopulated();
+    }
+    std::string fp;
+    if (hasNonNautyCompleteSpecies_) {
+        fp = species.getSpeciesGraph().fingerprint();
+        const auto fpBucket = indicesByFingerprint_.find(fp);
+        if (fpBucket != indicesByFingerprint_.end()) {
+            for (const auto index : fpBucket->second) {
+                auto& existingSpecies = species_[index];
+                if (existingSpecies.getCompartment() != species.getCompartment()) {
+                    continue;
+                }
+                if (!existingSpecies.getSpeciesGraph().graphIsomorphicTo(
+                        species.getSpeciesGraph().getGraph())) {
+                    continue;
+                }
+                indicesByLabel_[label].push_back(index);
+                recordExactAlias(preCanonicalExact, index);
+                if (exact != preCanonicalExact) {
+                    recordExactAlias(exact, index);
+                }
+                return {index, false};
             }
-            if (!existingSpecies.getSpeciesGraph().graphIsomorphicTo(
-                    species.getSpeciesGraph().getGraph())) {
-                continue;
-            }
-            indicesByLabel_[label].push_back(index);
-            recordExactAlias(preCanonicalExact, index);
-            if (exact != preCanonicalExact) {
-                recordExactAlias(exact, index);
-            }
-            return {index, false};
         }
     }
 
     const std::size_t index = species_.size();
     species.setIndex(index);
     species_.push_back(std::move(species));
-    indicesByLabel_[label].push_back(index);
+    const std::string& storedLabel = species_[index].getSpeciesGraph().canonicalLabelRef();
+    indicesByLabel_[storedLabel].push_back(index);
     recordExactAlias(exact, index);
     if (preCanonicalExact != exact) {
         recordExactAlias(preCanonicalExact, index);
     }
-    indicesByFingerprint_[fp].push_back(index);
+    if (hasNonNautyCompleteSpecies_) {
+        indicesByFingerprint_[fp].push_back(index);
+    }
     return {index, true};
 }
 

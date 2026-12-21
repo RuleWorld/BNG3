@@ -67,9 +67,8 @@ namespace BNGcore
             // Reusable working buffers across reset_target() calls
             std::vector< uint64_t >              M_bits;
             std::vector< uint64_t >              M_stack;
-            std::vector< uint64_t >              active_b_words;
-            std::vector< uint64_t >              gb_out_bits;
-            std::vector< uint64_t >              gb_in_bits;
+            const uint64_t *                     gb_out_bits_ptr = nullptr;
+            const uint64_t *                     gb_in_bits_ptr = nullptr;
             std::vector< Node * >                cur_map;
             std::vector< uint64_t >              used_bits;
             std::vector< uint8_t >               dirty_rows;

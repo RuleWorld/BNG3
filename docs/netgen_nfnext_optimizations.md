@@ -359,3 +359,192 @@ Daily profile-guided optimization ledger strictly scoped to BNG3's unique perfor
 ### Rejected / Deferred Experiments
 - None rejected on this pass.
 - **Next alternating focus**: `NFnext` (`cpp/nfnext/` and Metal GPU `cpp/engine/gpu/NfnextMetalBackend.mm`) so both surfaces remain balanced.
+
+---
+
+## 2026-12-20 — Network Generation & Core Pattern Matching Pass (4 Optimizations, Stacked on #1213)
+
+- **Branch**: `perf/daily-netgen-nfnext-2026-12-20`
+- **Stacked Base**: `perf/daily-netgen-nfnext-2026-12-19-clean` (`#1213`, `82a3b214`)
+- **Deduplication note**: Open PR `#1212` (`perf/nfnext-evolve-combo-2026-12-20`) already carries the combined `NFnext` CPU and Metal GPU optimizations onto `main`; this pass targets strictly non-overlapping Network Generation and `cpp/core/` surfaces stacked cleanly on `#1213`.
+- **Hardware**: Apple M5 Pro, 15 CPU cores, 24 GiB RAM (macOS 27.2.1)
+- **Build configuration**: Identical Release builds (`cmake -B build -G Ninja -DCMAKE_BUILD_TYPE=Release`) in isolated baseline (`#1213`) and candidate worktrees
+- **Methodology**: CPU call-stack sampling (`sample` at 1 ms across `e7_gen`, `egfr_net_gen`, `fceri_ji_gen`, `isingspin_localfcn`, `isingspin_energy`), followed by per-model warmup (1 run each) and interleaved A/B/B/A timing (5 reps per model, 3 reps on `e7_gen`, alternating order per rep), measuring `NetworkGenerator::generateNative` total time (`BNG_NG_TIMING=1`), checking byte-exact `.net` parity against unmodified baseline `#1213`, and verifying species/reaction counts against independent `BNG2.pl`.
+
+### Accepted Optimizations
+
+1. **`7b2dc712` — `perf(core,netgen): add lazy PatternGraph::MatchIndex for O(bucket) matching and pre-filter`** (`cpp/core/BNGcore.hpp`, `cpp/core/PatternGraph.cpp`, `cpp/core/Ullmann.hpp`, `cpp/core/Ullmann.cpp`, `cpp/ast/ReactionRule.cpp`, `tests/cpp/test_ullmann.cpp`)
+   - Added a lazy, lock-free thread-safe `PatternGraphMatchIndex` (`std::atomic` acquire/release publication, invalidated on every `PatternGraph` structural mutation and preserved across moves) that buckets target graph nodes by `NodeType::type_hash()` in deterministic `b_idx` order (recording `in_deg`, `out_deg`, and molecule count) and caches single-buffer contiguous bitset adjacency (`AdjBits`) on first refinement.
+   - Replaced `O(pa * pb)` full-graph scans in `UllmannSGIso::build_M0()` and per-call `build_gb_adjacency()` with `O(bucket)` lookups and cached `Gb` bitset adjacency, and replaced `O(|target|)` node scans in `ReactionRule::findEmbeddingsForSpecies()` pre-filtering with `O(requirements)` bucket lookups.
+   - Added focused regression test in `tests/cpp/test_ullmann.cpp` covering `PatternGraphMatchIndex` invalidation across `add_node`/`add_edge`/`delete_edge` mutations and move semantics.
+   - Individual interleaved gain vs `#1213`: **+5.0% to +20.8%** across `e7_gen`, `e6_gen`, `e5_gen`, `egfr_net_gen`, `Motivating_cBNGL`, `blbr_gen`, `isingspin_localfcn`, `isingspin_energy`, **10/10 Byte-EXACT**.
+
+2. **`f1991bef` — `perf(core): compact 24-byte SmallNodeVector edges and inline/shared Node State storage`** (`cpp/core/BNGcore.hpp`, `cpp/core/Node.cpp`, `cpp/core/PatternGraph.cpp`, `tests/cpp/test_ullmann.cpp`)
+   - Replaced `std::vector<Node*>` in `BNGcore::Node::edges_in` and `edges_out` with a 24-byte union `SmallNodeVector` (`kInlineCap = 2`, same `sizeof` as `std::vector`), eliminating heap allocations for 100% of `edges_in` and ~95% of `edges_out` while spilling cleanly to heap for higher-degree molecules.
+   - Eliminated per-node heap `State` allocations in `BNGcore::Node` by sharing static `NullState`/`BOUND_STATE`/`UNBOUND_STATE` instances and placement-constructing exact `LabelState` values in an inline buffer (`inline_label_buf_`), cutting per-node allocations during `cloneGraphIntoTarget`/`~PatternGraph` by ~4x.
+   - Added focused regression test in `tests/cpp/test_ullmann.cpp` covering inline `LabelState` lifecycle, shared `BondState` isolation, and `SmallNodeVector` heap spill (`>2` in-edges and `>8` out-edges) with swap-remove deletion.
+   - Cumulative interleaved gain (Opt 1 + Opt 2) vs `#1213`: **+7.7% to +21.5%** across all 10 models, **10/10 Byte-EXACT**.
+
+3. **`d2c2baa0` — `perf(ast,core): skip redundant fingerprint and Ullmann dedup for Nauty-complete species`** (`cpp/core/BNGcore.hpp`, `cpp/core/PatternGraph.cpp`, `cpp/ast/SpeciesList.hpp`, `cpp/ast/SpeciesList.cpp`, `cpp/ast/ReactionRule.cpp`, `tests/cpp/test_network_generator.cpp`)
+   - Added `PatternGraph::has_nauty_complete_label()` (true when `rawString_` is empty and no edge connects two nodes of the same strict `NodeType` color class, which holds for all BioNetGen species graphs because Molecule -> Component -> Bond strictly descends in type).
+   - Skipped `computeFingerprint()`, `indicesByFingerprint_` insertions, and false-positive `UllmannSGIso` comparisons against fingerprint-colliding non-isomorphic species in `SpeciesList::addChecked()` when all species have Nauty-complete canonical labels (with lazy backfill of `indicesByFingerprint_` if any raw-string or same-type-edge species arrives), and switched to zero-copy `canonicalLabelRef()`.
+   - Added focused regression test in `tests/cpp/test_network_generator.cpp` covering `has_nauty_complete_label()`, `rawString_` override, and lazy fingerprint backfill on a same-type-edge graph.
+   - Cumulative interleaved gain (Opt 1–3) vs `#1213`: `isingspin_localfcn` **+35.0% (1.54x)**, `isingspin_energy` **+33.8% (1.51x)**, `egfr_net_gen` **+17.8% (1.22x)**, `e5_gen` **+17.0% (1.20x)**, **10/10 Byte-EXACT**.
+
+4. **`72e97f72` — `perf(core,netgen): unify BNGcore type/state singletons across TUs for O(1) pointer identity`** (`cpp/core/BNGcore.hpp`, `cpp/core/NodeType.cpp`, `cpp/core/Ullmann.cpp`, `cpp/ast/ReactionRule.cpp`, `cpp/core/PatternGraph.cpp`, `tests/cpp/test_ullmann.cpp`)
+   - Replaced header-scope `static` definitions of `BOND_NODE_TYPE`, `BOND_STATE_TYPE`, `NULL_STATE_TYPE`, `BOUND_STATE`, `UNBOUND_STATE`, and ancestor `NodeType`/`StateType` constants in `BNGcore.hpp` (which previously instantiated distinct copies per translation unit, defeating cross-TU pointer-identity fast paths and forcing `NodeType::equals_slow`, `matches_without_type_check`, `LabelState::operator==`, and `memcmp` on every bond comparison) with `extern` declarations defined once in strict dependency order in `cpp/core/NodeType.cpp`.
+   - Removed the unused non-const `Node::get_state()` overload (preventing accidental copy-on-write clones on read-only accesses through non-const `Node*` pointers) and added pointer-identity state fast paths in `UllmannSGIso::build_M0()` and `ReactionRule::findEmbeddingsForSpecies()`.
+   - Added cross-TU singleton-address assertions in `tests/cpp/test_ullmann.cpp`.
+
+### Interleaved A/B/B/A Results (Cumulative vs Stacked Base #1213 `82a3b214`)
+
+| Model | Class | Species / Rxns | Base #1213 (ms) | Candidate (ms) | Speedup vs #1213 | `.net` Parity vs Base | `BNG2.pl` Oracle |
+|---|---|---:|---:|---:|---:|---|---|
+| `tlbr_gen` | Small / polyvalent | 19 / 29 | 0.78 | 0.64 | **+18.0%** (1.22x) | Byte-EXACT | MATCH (19/29) |
+| `blbr_gen` | Medium / polyvalent | 20 / 92 | 2.80 | 2.12 | **+24.3%** (1.32x) | Byte-EXACT | MATCH (20/92) |
+| `Motivating_cBNGL` | Compartmental | 78 / 354 | 4.79 | 3.77 | **+21.2%** (1.27x) | Byte-EXACT | MATCH (78/354) |
+| `egfr_net_gen` | Large signaling | 356 / 3,749 | 37.52 | 27.82 | **+25.9%** (1.35x) | Byte-EXACT | MATCH (356/3,749) |
+| `fceri_ji_gen` | Large signaling | 354 / 3,680 | 27.35 | 20.57 | **+24.8%** (1.33x) | Byte-EXACT | N/A (Perl error)* |
+| `e5_gen` | Combinatorial multisite | 1,026 / 7,680 | 43.16 | 32.50 | **+24.7%** (1.33x) | Byte-EXACT | MATCH (1,026/7,680) |
+| `e6_gen` | Large combinatorial | 4,098 / 36,864 | 235.25 | 178.63 | **+24.1%** (1.32x) | Byte-EXACT | — |
+| `e7_gen` | Very large combinatorial | 16,386 / 172,032 | 1,318.59 | 1,044.96 | **+20.8%** (1.26x) | Byte-EXACT | — |
+| `isingspin_localfcn` | Local functions | 64 / 496 | 22.66 | 14.23 | **+37.2%** (1.59x) | Byte-EXACT | MATCH (64/496) |
+| `isingspin_energy` | Energy / Arrhenius | 64 / 480 | 13.62 | 8.38 | **+38.5%** (1.63x) | Byte-EXACT | MATCH (64/480) |
+
+\* `fceri_ji_gen.bngl` exits nonzero under legacy `BNG2.pl`; BNG3 candidate output is byte-identical to BNG3 baseline `#1213`.
+
+### Verification Summary
+- **C++ CTest**: `1,039/1,039` passed (100%, 0 failures, 12.29s, including new `PatternGraphMatchIndex` mutation/move tests, `SmallNodeVector` spill & inline/shared `State` tests, cross-TU singleton-address tests, and `has_nauty_complete_label` + lazy fingerprint backfill tests).
+- **Python full `tests/python`**: `5,896` passed, `32` skipped, `2` xfailed, `0` regressions (the 3 environment-specific failures—`test_b18_jax_ssa_never_fires_zero_propensity_or_goes_negative`, `test_generated_notebooks_execute_in_qualified_kernel`, and `test_formal_lean_crnt_export_bridge`—reproduced identically on unmodified baseline `#1213`).
+- **Oracle & `.net` parity**: `10/10` models are byte-identical to baseline `#1213`; `7/7` compatible models match independent `BNG2.pl` species and reaction counts exactly.
+- **Diff hygiene**: `git diff --check` clean (no Python files modified, zero `dynamic_cast`/`typeid` introduced for `-fno-rtti` compatibility).
+
+### Rejected / Deferred Experiments
+- **`SmallNodeVector<8>` for `Node::edges_out`**: Inline storage for 8 out-edges bloated `sizeof(Node)` from 128 B to 240 B (+64 B wasted on 92% of nodes that are bonds or components with `out_degree <= 1`), hurting L2 cache footprint on `e7_gen` (only `+3.2%` vs `+5.0%` after Opt 1). Rejected and replaced with the compact 24-byte union `SmallNodeVector` (`kInlineCap = 2`, same size as `std::vector<Node*>`), which immediately lifted `e7_gen` to `+9.1%` (and `+20.8%` after Opt 4).
+- **Next alternating focus**: `NFnext` (`cpp/nfnext/` and Metal GPU `cpp/engine/gpu/NfnextMetalBackend.mm`) once `#1212` lands, so both surfaces stay balanced.
+
+---
+
+## 2026-12-20 (Pass 2) — Network-Free `NFnext` Pass (4 Optimizations, Stacked on #1219)
+
+- **Branch**: `perf/daily-netgen-nfnext-2026-12-20-2`
+- **Stacked Base**: `perf/daily-netgen-nfnext-2026-12-20` (`#1219`, `88159ba3`)
+- **Deduplication note**: Strictly orthogonal to open PR `#1212` (`perf/nfnext-evolve-combo-2026-12-20`, which covers `TwoCompIndep`, `SingleNodePerMatch`, `FunctionEnvironment`/`FunctionVM` slot indexing, `applyTransformationDirect`, and `NfnextMetalBackend.mm`). This pass targets `stillConnectedWithoutBond`, incremental O(1) `ComplexPairTracker` (`DifferentComplex` & `SameComplex` ring closure), static-unbound `DifferentComplex` pruning, and zero-alloc `ConnectedPatternList`-backed evaluation for multi-node local-function and cyclic `product_molecularity` rules.
+- **Hardware**: Apple M5 Pro, 15 CPU cores, 24 GiB RAM (macOS)
+- **Build configuration**: Identical Release builds (`cmake -B build -G Ninja -DCMAKE_BUILD_TYPE=Release`) in isolated baseline (`#1219`) and candidate worktrees
+- **Methodology**: CPU call-stack sampling (`sample` at 1 ms across `ANx`, `blbr`, `tlbr`, `fceri_ji`, `e4`), followed by per-model warmup and interleaved A/B/B/A timing (5 reps per model, 3 reps on `blbr`, alternating order per rep, isolated subprocess per run), measuring `cpp.simulate_nfnext` wall time across 12 diverse model classes, verifying bit-exact parity vs baseline (`12/12`), 16-seed ensemble parity on `ANx` (`max|z| = 0.00`), and 32-seed Welch z-score parity against independent native `NFsim` (`/Users/akutuva/Documents/BioNetGen/nfsim/build/NFsim` fed BNG-XML from `BNG2.pl`).
+
+### Accepted Optimizations
+
+1. **`8b07ea14` — `perf(nfnext): add 1-hop parallel-bond fast path and bidirectional BFS to stillConnectedWithoutBond`** (`cpp/nfnext/src/generic_state.cpp`, `tests/architecture_contracts/nfnext/test_nfnext.cpp`)
+   - Swapped endpoints so `stillConnectedWithoutBond` always starts from the lower-degree particle, added an O(deg) 1-hop parallel-bond fast path (skipping BFS/epoch traffic for doubly bound pairs), and replaced unidirectional BFS with interleaved bidirectional BFS reusing `split_qa_`/`split_qb_` (`O(min(|compA|, |compB|))`).
+   - Added focused regression test in `tests/architecture_contracts/nfnext/test_nfnext.cpp` covering leaf bridges, asymmetric-degree parallel bonds, ring vs broken-ring edges, and self-bonds.
+   - Individual interleaved gain vs `#1219`: `ANx` **+3.3%**, bit-exact.
+
+2. **`9a08dbb3` — `perf(nfnext): add O(1) incremental ComplexPairTracker, static-unbound pruning, and TwoNodeSameComplex`** (`cpp/nfnext/include/nfnext/generic_state.hpp`, `cpp/nfnext/src/generic_state.cpp`, `cpp/nfnext/include/nfnext/incremental_index.hpp`, `cpp/nfnext/src/from_bng.cpp`, `tests/architecture_contracts/nfnext/test_nfnext.cpp`)
+   - Added opt-in epoch-deduplicated `complex_moved_slots_` tracking and `complexHead`/`complexNext` accessors on `GenericGraphState`.
+   - Added `ComplexPair` incremental tracking (`sum_{bound cid} cnt0[cid] * cnt1[cid]` and active-complex list for exact uniform `sampleComplexPair`) to `IncrementalRuleIndex`, turning `computeTwoNodeIncCount` (`DifferentComplex`) and the new `TwoNodeSameComplex` plan (ring closure, e.g. `blbr`'s `R(r).L(l) -> R(r!1).L(l!1)`) into O(1) lookups.
+   - Reused `siteCanBeBound` via `nodeCanEverBeBound()` to statically prove when a reactant pattern can never be bound (e.g. `E(s)`, `K(s)`, `L(r,r,r)`), eliding `DifferentComplex` complex-tracking and `boundParticles()` overhead completely on monomer-binding models (`e4`, `PushPull`).
+   - Added a 300-step randomized C++ equivalence fuzz test in `tests/architecture_contracts/nfnext/test_nfnext.cpp` verifying `ComplexPair` counts and `sampleComplexPair` against brute-force `GenericMatcher::enumerate` across dup-site molecules, merges, splits, cycles, and destroys.
+   - Cumulative interleaved gain (Opt 1 + Opt 2) vs `#1219`: `tlbr` **+29.5% (1.42x)**, `e4` **+22.3% (1.29x)**, `tlbr_perf` **+7.9%**, `PushPull` **+4.0%**, bit-exact.
+
+3. **`5f4c0af0` — `perf(nfnext): back general connected fallback rules with incremental ConnectedPatternList`** (`cpp/nfnext/src/from_bng.cpp`)
+   - Registered `ruleFallbackConnList` (`ConnectedPatternList`) for general multi-node connected rules that fall outside `RuleIncPlan` (such as multi-node local-function rules in `ANx` and cyclic `product_molecularity` rules in `blbr`), replacing full-state `GenericMatcher::enumerate` scans on every event.
+   - Cumulative interleaved gain (Opt 1–3) vs `#1219`: `blbr` **+96.2% (26.07x)**, `ANx` **+59.1% (2.44x)** (`16-seed max|z| = 0.00`).
+
+4. **`b45d3611` — `perf(nfnext): zero-alloc ConnectedPatternList filtering/local-rate evaluation and 2-hop stillConnectedWithoutBond`** (`cpp/nfnext/src/generic_state.cpp`, `cpp/nfnext/src/from_bng.cpp`, `tests/architecture_contracts/nfnext/test_nfnext.cpp`, `tests/architecture_contracts/nfnext/test_bng_lowering_bridge.cpp`)
+   - Added a 2-hop degree-2 triangle fast path to `stillConnectedWithoutBond` (avoiding BFS/stamp traffic when a degree-2 bridge molecule like `CheR`/`CheB` binds two adjacent cluster nodes).
+   - Extended `satisfiesProductMolecularity`'s single-unbind fast path to handle `SameComplex` (ring opening in `blbr`) alongside `DifferentComplex`.
+   - Cached `lastComplexAnchor` in per-match local-observable evaluation (avoiding 9x redundant `state.complexMembers` walks per match on `ANx`'s `pOn(x)`).
+   - Added a zero-allocation `ConnectedPatternList` evaluation and single-embedding sampling path for connected fallback rules with local functions and/or single-unbind `product_molecularity`, eliminating per-match `Embedding` heap allocations across all unchosen matches.
+   - Added focused C++ regression tests for the 2-hop degree-2 triangle fast path (`test_nfnext.cpp`) and end-to-end connected local-function + cyclic `SameComplex` ring closure/opening (`executesConnectedLocalFunctionAndCyclicSameComplexUnbind` in `test_bng_lowering_bridge.cpp`).
+
+### Interleaved A/B/B/A Results (Cumulative vs Stacked Base #1219 `88159ba3`)
+
+| Model | Class | Events (B/C) | Base #1219 (ms) | Candidate (ms) | Speedup vs #1219 | Parity vs Base | Native `NFsim` Oracle (N=32) |
+|---|---|---:|---:|---:|---:|---|---|
+| `blbr` | Polyvalent ring-closure (600k mols, `t=5e-10`) | 175 / 175 | 1,663.14 | 56.38 | **+96.6%** (29.50x) | BIT-EXACT | — |
+| `ANx` | Chemotaxis cluster + local fcns | 2,000 / 2,000 | 228.70 | 21.16 | **+90.7%** (10.81x) | BIT-EXACT (`max\|z\|=0.00`, N=16) | — |
+| `tlbr` | Polyvalent / dup-sites | 6,710 / 6,710 | 11.32 | 7.82 | **+31.0%** (1.45x) | BIT-EXACT | MATCH (`max\|z\|=1.58`) |
+| `e4` | Combinatorial multisite | 94,184 / 94,184 | 19.21 | 14.86 | **+22.7%** (1.29x) | BIT-EXACT | MATCH (`max\|z\|=0.83`) |
+| `PushPull` | Enzymatic signaling | 88,146 / 88,146 | 10.13 | 9.41 | **+7.1%** (1.08x) | BIT-EXACT | MATCH (`max\|z\|=0.58`) |
+| `tlbr_perf` | Polyvalent / dup-sites (perf) | 548 / 548 | 1.97 | 1.83 | **+6.9%** (1.07x) | BIT-EXACT | — |
+| `simple_system` | Small binding/signaling | 60,952 / 60,952 | 7.45 | 7.32 | +1.8% (1.02x) | BIT-EXACT | MATCH (`max\|z\|=1.03`) |
+| `isingspin_localfcn` | Local functions (3x3 torus) | 45 / 45 | 0.59 | 0.58 | +1.6% (1.02x) | BIT-EXACT | — |
+| `isingspin_energy` | Energy / Arrhenius (3x3 torus) | 1,055 / 1,055 | 1.63 | 1.65 | -1.1% (0.99x) | BIT-EXACT | — |
+| `fceri_ji` | Large signaling complexes | 107,752 / 107,752 | 23.92 | 24.32 | -1.6% (0.98x) | BIT-EXACT | MATCH (`max\|z\|=1.44`) |
+| `ANx_noAct` | Chemotaxis cluster (no local fcn) | 10,890 / 10,890 | 2.81 | 2.86 | -1.8% (0.98x) | BIT-EXACT | — |
+| `clonal_expansion` | Immune synthesis/decay | 800 / 800 | 0.27 | 0.30 | -8.3% (0.03 ms noise) | BIT-EXACT | — |
+
+### Verification Summary
+- **C++ CTest**: `1,039/1,039` passed (100%, 0 failures, 13.06s, including new `stillConnectedWithoutBond` 1-hop/2-hop/bidirectional tests, 300-step randomized `ComplexPair` equivalence fuzz test, and `executesConnectedLocalFunctionAndCyclicSameComplexUnbind`).
+- **Python NFnext suites** (`tests/python/nfnext`, `test_action_nfnext_and_units.py`, `test_audit_loop2_nfnext_gpu.py`, `test_audit_loop3_nfnext_gpu.py`, `test_audit_wave2_nfnext.py`, `test_h_r{1,2,3}_stoch_nfnext.py`, `test_nfsim_nfnext_delays.py`, `tests/validation/test_nfnext_boundary.py`): `232/232` passed (100%, 0 failures, 22.13s).
+- **Oracle & stochastic parity**: `12/12` bit-exact single-seed parity vs `#1219`; `16/16` seeds on `ANx` (`max|z| = 0.00`); `5/5` compatible models match independent native `NFsim` across 32 seeds (`max|z| <= 1.58`).
+- **Diff hygiene**: `git diff --check` clean (no Python files modified).
+
+### Rejected / Deferred Experiments
+- **Eager `ComplexPair` registration without static-unbound pruning**: Initial Opt 2 prototype activated `complex_tracking_` on monomer-binding models (`e4`, `PushPull`, `simple_system`), causing -13% to -22% regressions because baseline never activated `complex_tracking_` when `b0.empty() || b1.empty()`. Fixed by reusing `siteCanBeBound` (`nodeCanEverBeBound()`) to statically elide `DifferentComplex` when either reactant cannot be bound, turning `e4` from -22.1% into **+22.7%** and `PushPull` from -13.1% into **+7.1%**.
+- **Next alternating focus**: **Network Generation** (`cpp/engine/`, `cpp/ast/`, `cpp/core/`) to keep both surfaces balanced.
+
+---
+
+## 2026-12-21 — Network Generation & Core Pattern Matching Pass (4 Optimizations, Stacked on #1222)
+
+- **Branch**: `perf/daily-netgen-nfnext-2026-12-21`
+- **Stacked Base**: `perf/daily-netgen-nfnext-2026-12-20-2` (`#1222`, `ea9c5aec`)
+- **Deduplication note**: Strictly orthogonal to open PR `#1223` (`perf/evolve-2026-12-20`, which covers `cpp/engine/` and `cpp/io/NetWriter.cpp`) and `#1212` (`perf/nfnext-evolve-combo-2026-12-20`). This pass targets `cpp/core/` and `cpp/ast/` (`Node`, `State`, `PatternGraph`, `Ullmann`, `PatternMatching`, `ReactionRule`, `Rxn`, `RxnList`).
+- **Hardware**: Apple M5 Pro, 15 CPU cores, 24 GiB RAM (macOS, arm64)
+- **Build configuration**: Identical Release builds (`cmake -B build -G Ninja -DCMAKE_BUILD_TYPE=Release`) in isolated baseline (`#1222`) and candidate worktrees
+- **Methodology**: CPU call-stack sampling (`sample` at 1 ms across `e7_gen`, `egfr_net_gen`, `isingspin_localfcn`, `isingspin_energy`, `blbr_gen`), followed by per-model warmup (1 run each) and interleaved A/B/B/A timing (5 reps per model, alternating order per rep), measuring `NetworkGenerator::generateNative` total time (`BNG_NG_TIMING=1`), checking byte-exact `.net` parity against unmodified baseline `#1222`, and verifying species/reaction counts against independent `BNG2.pl`.
+
+### Accepted Optimizations
+
+1. **`494f8d71` — `perf(core): fast strict node/state comparison, stack canonicalization, and reusable Nauty buffers`** (`cpp/core/BNGcore.hpp`, `cpp/core/State.cpp`, `cpp/core/Node.cpp`, `cpp/core/PatternGraph.cpp`, `tests/cpp/test_ullmann.cpp`)
+   - Unified duplicated `compareNodeTypesStrict`/`compareStatesStrict` into shared inline helpers in `BNGcore.hpp` with 1-byte first-character early exit (`compare_strings_fast`), pointer-identity fast path in `compare_states_strict` (eliminating double virtual `State::less` + `memcmp` on singleton `NullState`/`BOUND_STATE`/`UNBOUND_STATE`), and direct same-type `LabelState`/`BondState` comparison.
+   - Added `Node::less_ignoring_index` and stack-backed `node_vec`/`edge_vec` + `sg` sparse-graph buffers (`<=128` nodes, `<=512` edges) and a persistent mutex-protected Nauty `cg` output buffer in `PatternGraph::find_canonical_order` / `build_canonical_label`, eliminating 6 `malloc`/`free` pairs per canonicalization and the discarded `std::string` copy in `get_label_ref()`.
+   - Added focused regression test in `tests/cpp/test_ullmann.cpp` covering strict compare helpers and repeated stack + `>128`-node heap Nauty canonicalization.
+   - Individual interleaved gain vs `#1222`: `isingspin_energy` **+26.4% (1.36x)**, `isingspin_localfcn` **+11.8%**, `e7_gen` **+6.9%**, `tlbr_gen` **+5.0%**, `fceri_ji_gen` **+4.1%**, **10/10 Byte-EXACT**.
+
+2. **`79cd1aca` — `perf(core,netgen): cache NodeType in MatchIndex, register-only build_M0, and epoch-stamped findEmbeddings`** (`cpp/core/BNGcore.hpp`, `cpp/core/PatternGraph.cpp`, `cpp/core/Ullmann.cpp`, `cpp/ast/ReactionRule.cpp`)
+   - Cached immutable `const NodeType* type` on `PatternGraphMatchIndex::NodeEntry` and `uniform_type` on `TypeBucket`, allowing `ReactionRule::findEmbeddingsForSpecies` molecule-count pre-filtering to skip inner bucket loops on uniform buckets and eliminating per-entry `Node::get_type()` dereferences in `build_M0()` and stateful-component pre-filtering.
+   - Added register-only single-word (`nWords == 1`) `build_M0()` row assembly (skipping `std::memset` and hoisting `match_kind` + `uniform_same_type` + `BOUND_STATE`/`UNBOUND_STATE` fast paths outside the inner bucket loop).
+   - Replaced per-call `std::vector<unsigned char> alreadySearched(speciesList.size(), 0)` with a reusable epoch-stamped array on `ExecutionState::Impl` and skipped copying/sorting `candidateSpecies` when already sorted.
+   - Cumulative interleaved gain (Opt 1 + Opt 2) vs `#1222`: `Motivating_cBNGL` **+7.8%**, `e5_gen` **+6.8%**, `fceri_ji_gen` **+6.3%**, `egfr_net_gen` **+5.6%**, `isingspin_localfcn` **+15.6%**, **10/10 Byte-EXACT**.
+
+3. **`38ca1c27` — `perf(core): cache reusable UllmannSGIso and PatternSpec per PatternGraph in PatternMatching`** (`cpp/core/BNGcore.hpp`, `cpp/core/PatternGraph.cpp`, `cpp/core/PatternMatching.cpp`, `tests/cpp/test_ullmann.cpp`)
+   - Added an ABA-free globally monotonic `PatternGraph::structure_version()` bumped on construction and every mutation (`add_node`, `delete_node`, `add_edge`, `delete_edge`, `set_node_state`, `release_nodes`, move).
+   - Added a 16-entry `thread_local` cache of `(CompiledPatternSpec, UllmannSGIso)` in `PatternMatching.cpp` keyed by `(const PatternGraph*, structure_version)`, eliminating per-call `compilePatternSpec`, `build_ga_metadata`, `build_ga_adjacency`, and 17 vector alloc/free pairs in `patternMatchesSpecies`, `countPatternMatches`, and `countPatternMatchesForScopedMoleculeImpl`.
+   - Added focused cache-invalidation regression test in `tests/cpp/test_ullmann.cpp`.
+   - Cumulative interleaved gain (Opt 1–3) vs `#1222`: `isingspin_localfcn` **+30.5% (1.44x)**, **Byte-EXACT**.
+
+4. **`f932c78e` — `perf(ast): open-addressed FastRxnKey dedup table in RxnList and noexcept Rxn/Expression moves`** (`cpp/ast/Expression.hpp`, `cpp/ast/Rxn.hpp`, `cpp/ast/RxnList.hpp`, `cpp/ast/RxnList.cpp`, `tests/cpp/test_network_generator.cpp`)
+   - Added a compact open-addressed hash table in `RxnList` for standard reactions (`<=2` reactants, `<=2` products, no delay expression, no rule-origin signature boundary — strictly disjoint from `indexBySignature_`), eliminating per-reaction heap-allocated signature strings and `std::unordered_map` node allocations.
+   - Explicitly defaulted `noexcept` move constructors/assignments on `Expression` and `Rxn` so `std::vector<Rxn>` moves instead of copying on growth.
+   - Added focused regression test in `tests/cpp/test_network_generator.cpp` covering fast-table growth (`100` reactions), reversed-reactant merging, `totalRate`/`absoluteFlux` flag separation, and `>2`-reactant fallback coexistence.
+
+### Interleaved A/B/B/A Results (Cumulative vs Stacked Base #1222 `ea9c5aec`)
+
+| Model | Class | Species / Rxns | Base #1222 (ms) | Candidate (ms) | Speedup vs #1222 | `.net` Parity vs Base | `BNG2.pl` Oracle |
+|---|---|---:|---:|---:|---:|---|---|
+| `tlbr_gen` | Small / polyvalent | 19 / 29 | 0.63 | 0.60 | **+4.8%** (1.05x) | Byte-EXACT | MATCH (19/29) |
+| `blbr_gen` | Medium / polyvalent | 20 / 92 | 2.17 | 2.11 | +2.7% (1.03x) | Byte-EXACT | MATCH (20/92) |
+| `Motivating_cBNGL` | Compartmental | 78 / 354 | 3.74 | 3.60 | **+3.8%** (1.04x) | Byte-EXACT | MATCH (78/354) |
+| `egfr_net_gen` | Large signaling | 356 / 3,749 | 26.27 | 24.79 | **+5.6%** (1.06x) | Byte-EXACT | MATCH (356/3,749) |
+| `fceri_ji_gen` | Large signaling | 354 / 3,680 | 25.51 | 23.37 | **+8.4%** (1.09x) | Byte-EXACT | N/A (Perl error)* |
+| `e5_gen` | Combinatorial multisite | 1,026 / 7,680 | 33.30 | 31.59 | **+5.1%** (1.05x) | Byte-EXACT | MATCH (1,026/7,680) |
+| `e6_gen` | Large combinatorial | 4,098 / 36,864 | 193.81 | 171.97 | **+11.3%** (1.13x) | Byte-EXACT | — |
+| `e7_gen` | Very large combinatorial | 16,386 / 172,032 | 1,044.62 | 969.15 | **+7.2%** (1.08x) | Byte-EXACT | — |
+| `isingspin_localfcn` | Local functions | 64 / 496 | 15.29 | 9.77 | **+36.1%** (1.56x) | Byte-EXACT | MATCH (64/496) |
+| `isingspin_energy` | Energy / Arrhenius | 64 / 480 | 8.52 | 6.60 | **+22.5%** (1.29x) | Byte-EXACT | MATCH (64/480) |
+
+\* `fceri_ji_gen.bngl` exits nonzero under legacy `BNG2.pl`; BNG3 candidate output is byte-identical to BNG3 baseline `#1222`.
+
+### Verification Summary
+- **C++ CTest**: `1,042/1,042` passed (100%, 0 failures, 14.49s, including new strict compare + large-ring Nauty reuse, `PatternGraph::structure_version` cache invalidation, and `RxnList` fast-table growth/dedup tests).
+- **Python full `tests/python`**: `5,896` passed, `32` skipped, `2` xfailed, `0` regressions (the 3 environment-specific failures—`test_b18_jax_ssa_never_fires_zero_propensity_or_goes_negative`, `test_generated_notebooks_execute_in_qualified_kernel`, and `test_formal_lean_crnt_export_bridge`—reproduced identically on unmodified baseline).
+- **Oracle & `.net` parity**: `10/10` models are byte-identical to baseline `#1222`; `7/7` compatible models match independent `BNG2.pl` species and reaction counts exactly.
+- **Diff hygiene**: `git diff --check` clean (no Python files modified).
+
+### Rejected / Deferred Experiments
+- None rejected on this pass.
+- **Next alternating focus**: `NFnext` (`cpp/nfnext/` and Metal GPU `cpp/engine/gpu/NfnextMetalBackend.mm`) to keep both surfaces balanced.

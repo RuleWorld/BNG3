@@ -77,6 +77,7 @@ State::operator== ( const State & state2 ) const
 bool
 State::less ( const State & state2 ) const
 {
+    if ( this == &state2 ) return false;
     return  get_type().less( state2.get_type() );
 }
 
@@ -152,12 +153,11 @@ LabelState::operator== ( const State & state2 ) const
 bool
 LabelState::less ( const State & state2 ) const
 {   
-    if ( get_type() == state2.get_type() )
+    if ( this == &state2 ) return false;
+    if ( &get_type() == &state2.get_type() || get_type() == state2.get_type() )
     {
         const std::string & other = static_cast<const LabelState&>(state2).state;
-        if ( state.size() == 1 && other.size() == 1 )
-            return static_cast<unsigned char>(state[0]) < static_cast<unsigned char>(other[0]);
-        return ( state < other );
+        return compare_strings_fast( state, other ) < 0;
     }
     else
         return  get_type().less( state2.get_type() );

@@ -1379,6 +1379,12 @@ jobs:
             MACOSX_DEPLOYMENT_TARGET=${{ matrix.macos_deployment_target }}
             CMAKE_ARGS="-DBUILD_TESTS=OFF -DBUILD_CLI=OFF
             -DCMAKE_OSX_DEPLOYMENT_TARGET=${{ matrix.macos_deployment_target }}"
+          # Use Ninja with the MSVC environment from ilammy/msvc-dev-cmd so all
+          # 6 Windows wheels build in parallel well within the 90-minute budget
+          # (single-threaded MSBuild takes ~21 min/wheel = ~130 min total).
+          CIBW_ENVIRONMENT_WINDOWS: >-
+            CMAKE_GENERATOR=Ninja
+            CMAKE_ARGS="-DBUILD_TESTS=OFF -DBUILD_CLI=OFF"
           # NumPy 2.5+ wheels require a newer compiler/glibc baseline than
           # manylinux2014; manylinux_2_28 provides a binary wheel target.
           CIBW_MANYLINUX_X86_64_IMAGE: manylinux_2_28

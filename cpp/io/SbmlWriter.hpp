@@ -8,9 +8,10 @@
 #include <utility>
 #include <vector>
 #include "ast/Model.hpp"
-#include "engine/NetworkGenerator.hpp"
 
+namespace bng::ast { class Rxn; }
 namespace bng::compile { class CompiledModel; }
+namespace bng::engine { struct GeneratedNetwork; }
 
 namespace bng::io {
 

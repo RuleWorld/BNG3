@@ -12,6 +12,9 @@
 #include <stdexcept>
 #include <tuple>
 
+#include "ast/Model.hpp"
+#include "engine/NetworkGenerator.hpp"
+#include "engine/OdeIntegrator.hpp"
 #include "analysis/ParameterPerturbation.hpp"
 #include "io/JsonUtils.hpp"
 

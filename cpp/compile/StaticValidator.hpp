@@ -5,10 +5,15 @@
 #include <string>
 #include <vector>
 
-#include "ast/Model.hpp"
-#include "ast/RxnList.hpp"
-#include "ast/SpeciesList.hpp"
-#include "compile/Document.hpp"
+namespace bng::ast {
+class Model;
+class RxnList;
+class SpeciesList;
+}
+
+namespace bng::compile {
+class Document;
+}
 
 namespace bng::compile {
 

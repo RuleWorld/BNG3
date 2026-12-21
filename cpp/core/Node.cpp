@@ -10,6 +10,7 @@
 #include <charconv>
 #include <climits>
 #include <iterator>
+#include <new>
 using namespace BNGcore;
 
 namespace {
@@ -24,35 +25,14 @@ inline void appendInt(std::string& out, int value) {
     }
 }
 
-int compareNodeTypesStrict(const NodeType& a, const NodeType& b) {
-    if (&a == &b) return 0;
-    if (a.get_type_name() != b.get_type_name()) {
-        return a.get_type_name() < b.get_type_name() ? -1 : 1;
-    }
-    // Distinguish molecule vs component types that share a name (for example a
-    // molecule named X and a component named X on another molecule).
-    const bool aHasParent = a.has_parent_type();
-    const bool bHasParent = b.has_parent_type();
-    if (aHasParent != bHasParent) {
-        return aHasParent ? 1 : -1;
-    }
-    if (aHasParent && bHasParent) {
-        const auto& aParent = a.get_parent_type();
-        const auto& bParent = b.get_parent_type();
-        if (&aParent != &bParent && aParent.get_type_name() != bParent.get_type_name()) {
-            return aParent.get_type_name() < bParent.get_type_name() ? -1 : 1;
-        }
-    }
-    return 0;
+NullState* sharedNullState() {
+    static NullState instance(NULL_STATE_TYPE);
+    return &instance;
 }
 
-int compareStatesStrict(const State& a, const State& b) {
-    // Use State::less (which compares exact state values without wildcard
-    // matching) rather than State::operator== (where "?" matches everything
-    // and breaks strict weak ordering transitivity).
-    if (a.less(b)) return -1;
-    if (b.less(a)) return 1;
-    return 0;
+NullState* sharedNullState() {
+    static NullState instance(NULL_STATE_TYPE);
+    return &instance;
 }
 
 } // namespace
@@ -62,11 +42,95 @@ int compareStatesStrict(const State& a, const State& b) {
 // NODE //
 //////////
 
+void
+Node::destroy_state ( ) noexcept
+{
+    if ( state_storage_ == StateStorage::OwnedHeap )
+    {
+        delete state;
+    }
+    else if ( state_storage_ == StateStorage::InlineLabel )
+    {
+        static_cast<LabelState*>(state)->~LabelState();
+    }
+    state = nullptr;
+    state_storage_ = StateStorage::SharedStatic;
+}
+
+void
+Node::assign_state_from ( const State & src )
+{
+    if ( &src.get_type() == &NULL_STATE_TYPE )
+    {
+        state = sharedNullState();
+        state_storage_ = StateStorage::SharedStatic;
+        return;
+    }
+    if ( &src == &BOUND_STATE )
+    {
+        state = const_cast<BondState*>(&BOUND_STATE);
+        state_storage_ = StateStorage::SharedStatic;
+        return;
+    }
+    if ( &src == &UNBOUND_STATE )
+    {
+        state = const_cast<BondState*>(&UNBOUND_STATE);
+        state_storage_ = StateStorage::SharedStatic;
+        return;
+    }
+    if ( src.isExactLabelState() )
+    {
+        state = ::new (inline_label_buf_) LabelState( *static_cast<const LabelState*>(&src) );
+        state_storage_ = StateStorage::InlineLabel;
+        return;
+    }
+    if ( &src.get_type() == &BOND_STATE_TYPE )
+    {
+        if ( const LabelState * ls = src.asLabelState(); ls != nullptr && !ls->is_wildcard() )
+        {
+            if ( ls->equals_same_type( BOUND_STATE ) )
+            {
+                state = const_cast<BondState*>(&BOUND_STATE);
+                state_storage_ = StateStorage::SharedStatic;
+                return;
+            }
+            if ( ls->equals_same_type( UNBOUND_STATE ) )
+            {
+                state = const_cast<BondState*>(&UNBOUND_STATE);
+                state_storage_ = StateStorage::SharedStatic;
+                return;
+            }
+        }
+    }
+    state = src.clone();
+    state_storage_ = StateStorage::OwnedHeap;
+}
+
 // Constructor
 Node::Node ( const NodeType & _type  )
   : type( &_type )
 {
-    state = type->get_state_type().get_state_object();
+    const StateType & st = type->get_state_type();
+    if ( &st == &NULL_STATE_TYPE )
+    {
+        state = sharedNullState();
+        state_storage_ = StateStorage::SharedStatic;
+    }
+    else if ( &st == &BOND_STATE_TYPE )
+    {
+        state = const_cast<BondState*>(&UNBOUND_STATE);
+        state_storage_ = StateStorage::SharedStatic;
+    }
+    else if ( const LabelStateType * lst = st.asExactLabelStateType() )
+    {
+        state = ::new (inline_label_buf_) LabelState( *lst, lst->get_default_state() );
+        state_storage_ = StateStorage::InlineLabel;
+    }
+    else
+    {
+        state = st.get_state_object();
+        state_storage_ = StateStorage::OwnedHeap;
+    }
     index = -1;
 }
 
@@ -75,7 +139,20 @@ Node::Node ( const NodeType & _type  )
 Node::Node ( const Node & orig )
   : type( orig.type )
 {
-    state = orig.state->clone();
+    if ( orig.state_storage_ == StateStorage::SharedStatic )
+    {
+        state = orig.state;
+        state_storage_ = StateStorage::SharedStatic;
+    }
+    else if ( orig.state_storage_ == StateStorage::InlineLabel )
+    {
+        state = ::new (inline_label_buf_) LabelState( *static_cast<const LabelState*>(orig.state) );
+        state_storage_ = StateStorage::InlineLabel;
+    }
+    else
+    {
+        assign_state_from( *orig.state );
+    }
     index = orig.index;
     compartment_ = orig.compartment_;
     labelTag_ = orig.labelTag_;
@@ -87,7 +164,7 @@ Node::Node ( const Node & orig )
 // Destructor
 Node::~Node ( )
 {
-    delete state;
+    destroy_state();
 }
 
 // set index
@@ -109,27 +186,22 @@ Node::set_state ( const State & new_state )
     {
         if ( &new_state == state )
             return true;
-        State * replacement = new_state.clone();
-        delete state;
-        state = replacement;
+        if ( state_storage_ == StateStorage::InlineLabel && new_state.isExactLabelState() )
+        {
+            const auto & srcLabel = *static_cast<const LabelState*>(&new_state);
+            auto * dstLabel = static_cast<LabelState*>(state);
+            if ( &dstLabel->get_type() == &srcLabel.get_type() )
+            {
+                dstLabel->~LabelState();
+                state = ::new (inline_label_buf_) LabelState( srcLabel );
+                return true;
+            }
+        }
+        destroy_state();
+        assign_state_from( new_state );
         return true;
     }
     else  return false;
-}
-
-
-// add inbound edge method
-void
-Node::add_edge_in ( Node * node )
-{
-    return edges_in.push_back( node );   
-}
-
-// add outbound edge method
-void
-Node::add_edge_out ( Node * node )
-{
-    return edges_out.push_back( node );   
 }
 
 // remove inbound edge method
@@ -169,13 +241,13 @@ Node::delete_edge_out ( Node * node )
 
 
 // find an inbound edges by node address
-node_const_iter_t
+edge_const_iter_t
 Node::find_in_edge ( Node * node ) const
 {
     return std::find( edges_in.begin(), edges_in.end(), node );
 }
 // find an inbound edges by node address
-node_const_iter_t
+edge_const_iter_t
 Node::find_out_edge ( Node * node ) const
 {
     return std::find( edges_out.begin(), edges_out.end(), node );
@@ -243,15 +315,25 @@ Node::operator< ( const Node & node2 ) const
 bool
 Node::less ( const Node * node1, const Node * node2 )
 {
-    const int typeCmp = compareNodeTypesStrict( node1->get_type(), node2->get_type() );
+    const int typeCmp = compare_node_types_strict( node1->get_type(), node2->get_type() );
     if ( typeCmp != 0 )
         return ( typeCmp < 0 );
 
-    const int stateCmp = compareStatesStrict( node1->get_state(), node2->get_state() );
+    const int stateCmp = compare_states_strict( node1->get_state(), node2->get_state() );
     if ( stateCmp != 0 )
         return ( stateCmp < 0 );
 
     return ( node1->index < node2->index );
+}
+
+bool
+Node::less_ignoring_index ( const Node * node1, const Node * node2 )
+{
+    const int typeCmp = compare_node_types_strict( node1->get_type(), node2->get_type() );
+    if ( typeCmp != 0 )
+        return ( typeCmp < 0 );
+
+    return compare_states_strict( node1->get_state(), node2->get_state() ) < 0;
 }
 
 
@@ -297,7 +379,7 @@ Node::validate_typing ( bool instance ) const
     // local variables
     typemap_const_iter_t  type_iter;
     NodeType *            adj_type;
-    node_const_iter_t     node_iter;
+    edge_const_iter_t     node_iter;
     NodeFunction *        typing_fcn;    
     int                   type_mult;
     int                   n_type;
@@ -513,9 +595,9 @@ Node::append_BNG2_string ( std::string & out,
 
     std::sort( childrenData, childrenData + nChildren,
         []( const ChildSortEntry& a, const ChildSortEntry& b ) -> bool {
-            const int typeCmp = compareNodeTypesStrict( a.node->get_type(), b.node->get_type() );
+            const int typeCmp = compare_node_types_strict( a.node->get_type(), b.node->get_type() );
             if ( typeCmp != 0 ) return typeCmp < 0;
-            const int stateCmp = compareStatesStrict( a.node->get_state(), b.node->get_state() );
+            const int stateCmp = compare_states_strict( a.node->get_state(), b.node->get_state() );
             if ( stateCmp != 0 ) return stateCmp < 0;
             if ( a.node->get_type().is_entity_subtype() )
             {
