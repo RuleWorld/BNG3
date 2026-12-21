@@ -8107,6 +8107,7 @@ BngExecutionResult executeFromBioNetGen(const bng::compile::CompiledModel& sourc
     };
 
     std::vector<RuleIncPlan> ruleIncPlans(nExpandedRules);
+    std::vector<std::uint32_t> ruleFallbackConnList(nExpandedRules, IncrementalRuleIndex::kNone);
     for (std::size_t index = 0; index < nExpandedRules; ++index) {
         const auto& rule = model.expanded_rules[index];
         if (populationOnlyReactants(rule) || mixedLumped[index].enabled) continue;
@@ -8336,7 +8337,18 @@ BngExecutionResult executeFromBioNetGen(const bng::compile::CompiledModel& sourc
             if (l0 != IncrementalRuleIndex::kNone && !incIndex.singleList(l0).isDupSites()) {
                 arrRuleSingleList[index] = l0;
                 anyArrSlotCached = true;
+                continue;
             }
+        }
+
+        // Incremental ConnectedPatternList backing for general connected fallback rules
+        // (e.g. multi-node local-function rules like ANx, or cyclic product-molecularity rules like blbr).
+        if (nNodes >= 2 && !rule.pattern.bonds.empty()) {
+            const std::vector<bool>* rnPtr =
+                ruleNeedsUnmodDedup[index] ? &ruleRelevantNodes[index] : nullptr;
+            const std::vector<std::vector<std::uint16_t>>* rsPtr =
+                ruleNeedsUnmodDedup[index] ? &ruleRelevantSites[index] : nullptr;
+            ruleFallbackConnList[index] = incIndex.registerConnectedPattern(rule.pattern, rnPtr, rsPtr);
         }
     }
     if (anyArrSlotCached) {
@@ -10971,10 +10983,19 @@ BngExecutionResult executeFromBioNetGen(const bng::compile::CompiledModel& sourc
                         }
                     }
 
-                    auto rawMatches = matcher.enumerate(rule.pattern, state);
-                    if (ruleNeedsUnmodDedup[index] && !rawMatches.empty()) {
-                        deduplicateByRelevantSites(
-                            ruleRelevantNodes[index], ruleRelevantSites[index], rawMatches);
+                    std::vector<Embedding> rawMatches;
+                    if (ruleFallbackConnList[index] != IncrementalRuleIndex::kNone) {
+                        const auto& cl = incIndex.connectedList(ruleFallbackConnList[index]);
+                        rawMatches.reserve(cl.size());
+                        for (std::size_t ci = 0; ci < cl.size(); ++ci) {
+                            rawMatches.push_back(cl.buildEmbeddingAt(ci));
+                        }
+                    } else {
+                        rawMatches = matcher.enumerate(rule.pattern, state);
+                        if (ruleNeedsUnmodDedup[index] && !rawMatches.empty()) {
+                            deduplicateByRelevantSites(
+                                ruleRelevantNodes[index], ruleRelevantSites[index], rawMatches);
+                        }
                     }
                     if (populationMap) {
                         const auto firstPartialMatch = std::remove_if(
