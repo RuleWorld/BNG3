@@ -841,6 +841,40 @@ int main() {
             verifyConn(id3, c3, nullptr, nullptr);
         }
     }
+    // Verify stillConnectedWithoutBond fast paths (leaf, 1-hop parallel bond,
+    // bidirectional BFS on asymmetric bridge vs cycle).
+    {
+        ModelIR m;
+        MoleculeTypeIR hub;
+        hub.id = 0; hub.name = "H";
+        hub.sites = {{"s0", {}}, {"s1", {}}, {"s2", {}}, {"s3", {}}, {"s4", {}}};
+        m.molecule_types.push_back(hub);
+        GenericGraphState st(m);
+        // Build a 6-node ring (n0..n5) plus a leaf attached to n0 and a 2-bond parallel pair (n0, p).
+        std::vector<ParticleId> ring;
+        for (int i = 0; i < 6; ++i) ring.push_back(st.create(0));
+        for (int i = 0; i < 6; ++i) st.bind(ring[i], 0, ring[(i + 1) % 6], 1);
+        const auto leaf = st.create(0);
+        st.bind(ring[0], 2, leaf, 0);
+        const auto par = st.create(0);
+        st.bind(ring[0], 3, par, 0);
+        st.bind(ring[0], 4, par, 1);
+        // Leaf bond is a bridge (both directions).
+        assert(!st.stillConnectedWithoutBond(ring[0], 2, leaf, 0));
+        assert(!st.stillConnectedWithoutBond(leaf, 0, ring[0], 2));
+        // Parallel bond is still connected in 1 hop (both directions, asymmetric degree 5 vs 2).
+        assert(st.stillConnectedWithoutBond(ring[0], 3, par, 0));
+        assert(st.stillConnectedWithoutBond(par, 0, ring[0], 3));
+        // Ring bond is still connected via the other path around the cycle.
+        assert(st.stillConnectedWithoutBond(ring[0], 0, ring[1], 1));
+        assert(st.stillConnectedWithoutBond(ring[1], 1, ring[0], 0));
+        // Break one ring bond -> remaining ring bonds become bridges.
+        st.unbind(ring[3], 0);
+        assert(!st.stillConnectedWithoutBond(ring[0], 0, ring[1], 1));
+        assert(!st.stillConnectedWithoutBond(ring[1], 1, ring[0], 0));
+        // Self-bond is trivially still connected.
+        assert(st.stillConnectedWithoutBond(ring[0], 0, ring[0], 0));
+    }
     std::cout << "nfnext tests: PASS\n";
     return 0;
 }

@@ -460,22 +460,73 @@ bool GenericGraphState::stillConnectedWithoutBond(ParticleId a, std::uint16_t sa
     require(a);
     require(b);
     if (a == b) return true;
-    if (boundSiteCount(a) <= 1 || boundSiteCount(b) <= 1) return false;
-    const auto epoch = nextBfsEpoch();
-    bfs_queue_.clear();
-    bfs_queue_.push_back(a);
-    bfs_stamp_[a.index] = epoch;
-    for (std::size_t head = 0; head < bfs_queue_.size(); ++head) {
-        const auto current = bfs_queue_[head];
-        const auto count = type_site_counts_[types_[current.index]];
-        const auto base = static_cast<std::size_t>(current.index) * stride_;
-        for (std::uint16_t site = 0; site < count; ++site) {
-            if ((current == a && site == sa) || (current == b && site == sb)) continue;
-            const auto partner = bond_particles_[base + site];
-            if (!alive(partner) || bfs_stamp_[partner.index] == epoch) continue;
-            if (partner == b) return true;
-            bfs_stamp_[partner.index] = epoch;
-            bfs_queue_.push_back(partner);
+    if (bound_site_counts_[a.index] <= 1 || bound_site_counts_[b.index] <= 1) return false;
+    if (bound_site_counts_[a.index] > bound_site_counts_[b.index]) {
+        std::swap(a, b);
+        std::swap(sa, sb);
+    }
+    const std::uint32_t slotA = a.index;
+    const std::uint32_t slotB = b.index;
+    // Fast 1-hop parallel-bond check from the lower-degree endpoint.
+    {
+        const auto countA = type_site_counts_[types_[slotA]];
+        const auto baseA = static_cast<std::size_t>(slotA) * stride_;
+        for (std::uint16_t site = 0; site < countA; ++site) {
+            if (site == sa) continue;
+            const auto partner = bond_particles_[baseA + site];
+            if (partner == b && alive(partner)) return true;
+        }
+    }
+    // Interleaved bidirectional BFS explores O(min(|compA|, |compB|)).
+    if (bfs_stamp_.size() < types_.size()) bfs_stamp_.resize(types_.size(), 0);
+    if (bfs_epoch_ >= std::numeric_limits<std::uint32_t>::max() - 2) {
+        std::fill(bfs_stamp_.begin(), bfs_stamp_.end(), 0);
+        bfs_epoch_ = 0;
+    }
+    const std::uint32_t epA = ++bfs_epoch_;
+    const std::uint32_t epB = ++bfs_epoch_;
+    split_qa_.clear();
+    split_qb_.clear();
+    split_qa_.push_back(slotA);
+    split_qb_.push_back(slotB);
+    bfs_stamp_[slotA] = epA;
+    bfs_stamp_[slotB] = epB;
+    std::size_t headA = 0, headB = 0;
+    while (headA < split_qa_.size() && headB < split_qb_.size()) {
+        {
+            const std::uint32_t cur = split_qa_[headA++];
+            const auto count = type_site_counts_[types_[cur]];
+            const auto base = static_cast<std::size_t>(cur) * stride_;
+            for (std::uint16_t site = 0; site < count; ++site) {
+                if (cur == slotA && site == sa) continue;
+                const auto partner = bond_particles_[base + site];
+                if (!alive(partner)) continue;
+                const std::uint32_t ps = partner.index;
+                const std::uint32_t st = bfs_stamp_[ps];
+                if (st == epB) return true;
+                if (st != epA) {
+                    bfs_stamp_[ps] = epA;
+                    split_qa_.push_back(ps);
+                }
+            }
+        }
+        if (headA >= split_qa_.size()) break;
+        {
+            const std::uint32_t cur = split_qb_[headB++];
+            const auto count = type_site_counts_[types_[cur]];
+            const auto base = static_cast<std::size_t>(cur) * stride_;
+            for (std::uint16_t site = 0; site < count; ++site) {
+                if (cur == slotB && site == sb) continue;
+                const auto partner = bond_particles_[base + site];
+                if (!alive(partner)) continue;
+                const std::uint32_t ps = partner.index;
+                const std::uint32_t st = bfs_stamp_[ps];
+                if (st == epA) return true;
+                if (st != epB) {
+                    bfs_stamp_[ps] = epB;
+                    split_qb_.push_back(ps);
+                }
+            }
         }
     }
     return false;
