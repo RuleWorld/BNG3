@@ -26,6 +26,7 @@
 #include "ast/Model.hpp"
 #include "compile/Capabilities.hpp"
 #include "compile/Document.hpp"
+#include "nfnext/from_bng.hpp"
 #include "parser/ParseBngl.hpp"
 
 #include "NFcore/NFcore.hh"
@@ -410,7 +411,7 @@ BNG_HOST_NOINLINE std::unique_ptr<ResponseObject> handleHello() {
 #else
             << "\"target\":\"native\","
 #endif
-            << "\"capabilities\":[\"hello\",\"nf_run\"],"
+            << "\"capabilities\":[\"hello\",\"nf_run\",\"nfnext\"],"
             << "\"limits\":{"
             << "\"max_species\":" << BNG_HOST_DEFAULT_MAX_SPECIES << ","
             << "\"max_reactions\":" << BNG_HOST_DEFAULT_MAX_REACTIONS << ","
@@ -453,16 +454,10 @@ BNG_HOST_NOINLINE std::unique_ptr<ResponseObject> handleNfRun(const JsonValue& r
     std::string engine = "nfcore";
     if (getOptionalString(req, "engine", engine)) {
         engine = lowercase(engine);
-        if (engine == "nfnext") {
-            return makeJsonResponse(buildErrorJson(
-                "nf_run", "unsupported", "capability", "UNSUPPORTED_ENGINE",
-                "engine='nfnext' is not enabled in PR-B3 bng3_nf; use engine='nfcore'",
-                prov));
-        }
-        if (engine != "nfcore") {
+        if (engine != "nfcore" && engine != "nfnext" && engine != "auto") {
             return makeJsonResponse(buildErrorJson(
                 "nf_run", "failed", "capability", "INVALID_ENGINE",
-                "Unsupported NFsim engine '" + engine + "'; expected 'nfcore'",
+                "Unsupported NFsim engine '" + engine + "'; expected 'nfcore', 'nfnext', or 'auto'",
                 prov));
         }
     }
@@ -700,6 +695,191 @@ BNG_HOST_NOINLINE std::unique_ptr<ResponseObject> handleNfRun(const JsonValue& r
         return makeJsonResponse(buildErrorJson(
             "nf_run", "failed", "compile", "COMPILE_INVALID",
             "Compiled document has errors", prov, diags));
+    }
+
+    // 3b. Execute via NFnext when engine == "nfnext" (explicit, no fallback)
+    //     or when engine == "auto" and the model lowers cleanly to NFnext.
+    const auto tryRunNfnext = [&](bool allowFallback) -> std::unique_ptr<ResponseObject> {
+        if (hasUtl && utl >= 0) {
+            if (allowFallback) return nullptr;
+            return makeJsonResponse(buildErrorJson(
+                "nf_run", "unsupported", "capability", "UNSUPPORTED_OPTION",
+                "utl (universal traversal limit) is only supported on engine='nfcore'",
+                prov, diags));
+        }
+        if (!seedAmountOverrides.empty()) {
+            if (allowFallback) return nullptr;
+            return makeJsonResponse(buildErrorJson(
+                "nf_run", "unsupported", "capability", "UNSUPPORTED_OPTION",
+                "species_overrides is not yet supported on engine='nfnext'; use engine='nfcore'",
+                prov, diags));
+        }
+        if (allowFallback) {
+            const auto lowered = nfnext::lowerFromBioNetGen(doc->model());
+            if (!lowered.ok()) return nullptr;
+        }
+
+        Provenance nfnextProv = prov;
+        nfnextProv.engineCore = "nfnext";
+        nfnextProv.solver = "nfnext";
+        nfnextProv.fallbackUsed = false;
+
+        const double timeOffset = (tStart < 0.0) ? -tStart : 0.0;
+        const double span = tEnd - tStart;
+        const double stepCount = static_cast<double>(nSteps);
+        const double dt = span / stepCount;
+        if (!std::isfinite(dt)) {
+            return makeJsonResponse(buildErrorJson(
+                "nf_run", "failed", "capability", "INVALID_NUMERIC_OPTION",
+                "t_end - t_start step size must be finite", nfnextProv, diags));
+        }
+        const double maxAbsTime = std::max(std::abs(tStart), std::abs(tEnd));
+        const double timeSpacing = maxAbsTime - std::nextafter(maxAbsTime, 0.0);
+        const bool useIndexedGrid = dt <= timeSpacing;
+
+        std::vector<double> origTimes;
+        std::vector<double> shiftedTimes;
+        origTimes.reserve(nSteps + 1);
+        shiftedTimes.reserve(nSteps + 1);
+        double checkpoint = tStart;
+        origTimes.push_back(tStart);
+        shiftedTimes.push_back(tStart + timeOffset);
+        for (std::size_t index = 0; index < nSteps; ++index) {
+            const std::size_t step = index + 1;
+            if (step == nSteps) {
+                checkpoint = tEnd;
+            } else if (useIndexedGrid) {
+                const double fraction = static_cast<double>(step) / stepCount;
+                checkpoint = std::clamp(std::fma(fraction, span, tStart), tStart, tEnd);
+            } else {
+                checkpoint = std::min(checkpoint + dt, tEnd);
+            }
+            origTimes.push_back(checkpoint);
+            shiftedTimes.push_back(checkpoint + timeOffset);
+        }
+
+        nfnext::BngExecutionRequest nfReq;
+        nfReq.sample_times = std::move(shiftedTimes);
+        nfReq.start_time = tStart + timeOffset;
+        nfReq.seed = hasSeed ? nfnextProv.seed : 0;
+        nfReq.max_events = maxEvents;
+        nfReq.max_particles = (hasGml && gml >= 0) ? static_cast<std::size_t>(gml) : 0;
+        nfReq.equilibrate = equil;
+
+        nfnext::BngExecutionResult nfRes;
+        try {
+            nfRes = nfnext::executeFromBioNetGen(doc->model(), nfReq);
+        } catch (const std::exception& ex) {
+            const std::string msg = ex.what();
+            const bool isUnsupported =
+                msg.find("NFnext execution unsupported:") != std::string::npos;
+            if (allowFallback && isUnsupported) {
+                return nullptr;
+            }
+            return makeJsonResponse(buildErrorJson(
+                "nf_run",
+                isUnsupported ? "unsupported" : "failed",
+                isUnsupported ? "capability" : "simulation",
+                isUnsupported ? "NFNEXT_UNSUPPORTED" : "NFNEXT_SIMULATION_ERROR",
+                msg,
+                nfnextProv,
+                diags));
+        }
+
+        nfnextProv.phasesExecuted = 1;
+        const std::size_t sampleCount = nfRes.rows.size();
+        const std::size_t observableCount =
+            nfRes.columns.size() > 1 ? (nfRes.columns.size() - 1) : 0;
+        std::vector<std::string> obsNames;
+        obsNames.reserve(observableCount);
+        for (std::size_t c = 1; c < nfRes.columns.size(); ++c) {
+            obsNames.push_back(nfRes.columns[c]);
+        }
+        std::vector<double> timePoints(sampleCount, 0.0);
+        std::vector<double> obsCols(observableCount * sampleCount, 0.0);
+        for (std::size_t t = 0; t < sampleCount; ++t) {
+            timePoints[t] = (timeOffset != 0.0 && t < origTimes.size())
+                ? origTimes[t]
+                : nfRes.rows[t][0];
+            for (std::size_t o = 0; o < observableCount; ++o) {
+                const double v = nfRes.rows[t][o + 1];
+                if (!std::isfinite(v)) {
+                    return makeJsonResponse(buildErrorJson(
+                        "nf_run", "failed", "simulation", "NONFINITE_RESULT",
+                        "NFnext produced non-finite observable value", nfnextProv, diags));
+                }
+                obsCols[o * sampleCount + t] = v;
+            }
+        }
+        const double finalTime = timePoints.empty() ? tStart : timePoints.back();
+        nfnextProv.hasLastValidTime = true;
+        nfnextProv.lastValidTime = finalTime;
+        const bool reachedRequestedEnd =
+            std::abs(finalTime - tEnd) <= 1e-9 * std::max(1.0, std::abs(tEnd));
+
+        JsonWriter oss(1024);
+        oss << "{"
+            << "\"ok\":true,"
+            << "\"status\":\"complete\","
+            << "\"op\":\"nf_run\","
+            << "\"abi_version\":" << BNG_HOST_ABI_VERSION << ","
+            << "\"sample_count\":" << sampleCount << ","
+            << "\"observable_count\":" << observableCount << ","
+            << "\"species_count\":0,"
+            << "\"final_time\":" << jsonDouble(finalTime) << ","
+            << "\"reached_requested_end\":" << (reachedRequestedEnd ? "true" : "false") << ","
+            << "\"event_count\":" << nfRes.event_count << ","
+            << "\"observable_names\":[";
+        for (std::size_t o = 0; o < observableCount; ++o) {
+            if (o > 0) oss << ",";
+            oss << jsonString(obsNames[o]);
+        }
+        oss << "],\"species_names\":[],"
+            << "\"terminal_state\":{"
+            << "\"time\":" << jsonDouble(finalTime) << ","
+            << "\"species_names\":[],"
+            << "\"species_concentrations\":[],"
+            << "\"observable_names\":[";
+        for (std::size_t o = 0; o < observableCount; ++o) {
+            if (o > 0) oss << ",";
+            oss << jsonString(obsNames[o]);
+        }
+        oss << "],\"observable_values\":[";
+        for (std::size_t o = 0; o < observableCount; ++o) {
+            if (o > 0) oss << ",";
+            oss << jsonDouble(sampleCount > 0 ? obsCols[o * sampleCount + (sampleCount - 1)] : 0.0);
+        }
+        oss << "]},\"buffers\":["
+            << "{\"index\":1,\"name\":\"time\",\"role\":\"time\",\"dtype\":\"f64_le\","
+            << "\"layout\":\"contiguous\",\"rows\":" << sampleCount << ",\"cols\":1,"
+            << "\"headers\":[\"time\"]},"
+            << "{\"index\":2,\"name\":\"observables\",\"role\":\"observables\",\"dtype\":\"f64_le\","
+            << "\"layout\":\"column_major\",\"rows\":" << sampleCount << ",\"cols\":" << observableCount
+            << ",\"headers\":[";
+        for (std::size_t o = 0; o < observableCount; ++o) {
+            if (o > 0) oss << ",";
+            oss << jsonString(obsNames[o]);
+        }
+        oss << "]}],\"warnings\":[],\"diagnostics\":";
+        appendDiagnosticsJson(oss, diags);
+        oss << ",\"provenance\":";
+        appendProvenanceJson(oss, nfnextProv);
+        oss << "}";
+
+        auto resp = makeJsonResponse(oss.takeString());
+        resp->buffers.push_back(HostBuffer::fromDoublesLE(std::move(timePoints)));
+        resp->buffers.push_back(HostBuffer::fromDoublesLE(std::move(obsCols)));
+        return resp;
+    };
+
+    if (engine == "nfnext") {
+        return tryRunNfnext(/*allowFallback=*/false);
+    }
+    if (engine == "auto") {
+        if (auto nfnextResp = tryRunNfnext(/*allowFallback=*/true)) {
+            return nfnextResp;
+        }
+        prov.fallbackUsed = true;
     }
 
     const auto capReport = bng::compile::capabilitiesFor(

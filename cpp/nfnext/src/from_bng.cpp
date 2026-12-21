@@ -690,6 +690,9 @@ std::optional<std::string> observableRateExpression(
         if (*expression.binaryOp == Binary::LogicalXor) {
             return "if(" + *left + ",if(" + *right + ",0,1),if(" + *right + ",1,0))";
         }
+        if (*expression.binaryOp == Binary::Modulo) {
+            return "fmod(" + *left + "," + *right + ")";
+        }
         const char* operation = nullptr;
         switch (*expression.binaryOp) {
         case Binary::Add: operation = "+"; break;
@@ -766,6 +769,44 @@ std::optional<std::string> observableRateExpression(
             if (!child) return std::nullopt;
             return "(log(" + *child + ")/log(2))";
         }
+        if (*expression.builtin == bng::compile::BuiltinFunction::Pi && expression.arguments.empty()) {
+            return formatExactDouble(std::acos(-1.0));
+        }
+        if (*expression.builtin == bng::compile::BuiltinFunction::E && expression.arguments.empty()) {
+            return formatExactDouble(std::exp(1.0));
+        }
+        if ((*expression.builtin == bng::compile::BuiltinFunction::Sum ||
+             *expression.builtin == bng::compile::BuiltinFunction::Avg ||
+             *expression.builtin == bng::compile::BuiltinFunction::Min ||
+             *expression.builtin == bng::compile::BuiltinFunction::Max) &&
+            !expression.arguments.empty()) {
+            std::vector<std::string> loweredArgs;
+            loweredArgs.reserve(expression.arguments.size());
+            for (const auto& argument : expression.arguments) {
+                const auto child = observableRateExpression(
+                    argument, model, observableIds,
+                    localScopes, flattened, localBindings, delaySlots);
+                if (!child) return std::nullopt;
+                loweredArgs.push_back(*child);
+            }
+            if (*expression.builtin == bng::compile::BuiltinFunction::Sum ||
+                *expression.builtin == bng::compile::BuiltinFunction::Avg) {
+                std::string acc = loweredArgs.front();
+                for (std::size_t i = 1; i < loweredArgs.size(); ++i) {
+                    acc = "(" + acc + "+" + loweredArgs[i] + ")";
+                }
+                if (*expression.builtin == bng::compile::BuiltinFunction::Avg) {
+                    acc = "(" + acc + "/" + formatExactDouble(static_cast<double>(loweredArgs.size())) + ")";
+                }
+                return acc;
+            }
+            const char* fn = (*expression.builtin == bng::compile::BuiltinFunction::Min) ? "min" : "max";
+            std::string acc = loweredArgs.front();
+            for (std::size_t i = 1; i < loweredArgs.size(); ++i) {
+                acc = std::string(fn) + "(" + acc + "," + loweredArgs[i] + ")";
+            }
+            return acc;
+        }
         const char* name = nullptr;
         std::size_t arity = 0;
         switch (*expression.builtin) {
@@ -775,6 +816,15 @@ std::optional<std::string> observableRateExpression(
         case bng::compile::BuiltinFunction::Sin: name = "sin"; arity = 1; break;
         case bng::compile::BuiltinFunction::Cos: name = "cos"; arity = 1; break;
         case bng::compile::BuiltinFunction::Tan: name = "tan"; arity = 1; break;
+        case bng::compile::BuiltinFunction::Sinh: name = "sinh"; arity = 1; break;
+        case bng::compile::BuiltinFunction::Cosh: name = "cosh"; arity = 1; break;
+        case bng::compile::BuiltinFunction::Tanh: name = "tanh"; arity = 1; break;
+        case bng::compile::BuiltinFunction::Asin: name = "asin"; arity = 1; break;
+        case bng::compile::BuiltinFunction::Acos: name = "acos"; arity = 1; break;
+        case bng::compile::BuiltinFunction::Atan: name = "atan"; arity = 1; break;
+        case bng::compile::BuiltinFunction::Floor: name = "floor"; arity = 1; break;
+        case bng::compile::BuiltinFunction::Ceil: name = "ceil"; arity = 1; break;
+        case bng::compile::BuiltinFunction::Rint: name = "rint"; arity = 1; break;
         case bng::compile::BuiltinFunction::Abs: name = "abs"; arity = 1; break;
         case bng::compile::BuiltinFunction::Min: name = "min"; arity = 2; break;
         case bng::compile::BuiltinFunction::Max: name = "max"; arity = 2; break;

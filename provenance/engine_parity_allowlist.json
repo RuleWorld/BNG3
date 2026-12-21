@@ -3,6 +3,12 @@
   "description": "Explicitly allowlisted (probe_id, engine) gaps for tests/validation/test_cross_engine_feature_matrix.py. Ratchet: CI fails if a new gap appears OR if an allowlisted gap starts passing.",
   "expected_unsupported": [
     {
+      "probe_id": "rate_law_math_builtins_variadic",
+      "engine": "nfcore",
+      "category": "known_gap",
+      "reason": "Direct NFsim AST lowering does not render variadic sum()/avg() builtins (supported by ODE, SSA, and NFnext)."
+    },
+    {
       "probe_id": "rate_law_arrhenius_barrier",
       "engine": "nfcore",
       "category": "known_gap",

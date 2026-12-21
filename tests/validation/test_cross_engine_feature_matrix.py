@@ -343,7 +343,7 @@ end model
     ),
     FeatureProbe(
         probe_id="rate_law_math_builtins",
-        description="Math builtins (exp, ln, sqrt, sin, cos, abs, min, max, if)",
+        description="Math builtins (exp, ln, sqrt, sin, cos, abs, min, max, if, floor, ceil, tanh)",
         bngl="""begin model
 begin parameters
   k 0.5
@@ -359,7 +359,33 @@ begin observables
   Molecules Ap A(s~p)
 end observables
 begin functions
-  math_rate() = if(Au > 0, k * min(2.0, max(0.1, abs(cos(0.1)) + sqrt(1.0 + ln(1.0 + exp(0.0))))), 0)
+  math_rate() = if(Au > 0, k * min(2.0, max(0.1, abs(cos(0.1)) + tanh(0.2) + 0.01 * floor(Au) + 0.001 * ceil(Ap))), 0)
+end functions
+begin reaction rules
+  A(s~u) -> A(s~p) math_rate()
+end reaction rules
+end model
+""",
+    ),
+    FeatureProbe(
+        probe_id="rate_law_math_builtins_variadic",
+        description="Variadic math builtins (sum, avg, rint)",
+        bngl="""begin model
+begin parameters
+  k 0.5
+end parameters
+begin molecule types
+  A(s~u~p)
+end molecule types
+begin seed species
+  A(s~u) 40
+end seed species
+begin observables
+  Molecules Au A(s~u)
+  Molecules Ap A(s~p)
+end observables
+begin functions
+  math_rate() = k * (0.1 + 0.01 * rint(avg(Au, Ap, 10)) + 0.001 * sum(1.0, 2.0, 3.0))
 end functions
 begin reaction rules
   A(s~u) -> A(s~p) math_rate()

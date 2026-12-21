@@ -171,7 +171,10 @@ struct Bytecode {
 };
 
 inline bool builtin(const std::string& name, std::uint8_t& id) {
-    static const char* names[] = {"exp", "log", "sqrt", "pow", "sin", "cos", "tan", "abs", "min", "max"};
+    static const char* names[] = {
+        "exp", "log", "sqrt", "pow", "sin", "cos", "tan", "abs", "min", "max",
+        "floor", "ceil", "rint", "sinh", "cosh", "tanh", "asin", "acos", "atan", "fmod"
+    };
     for (std::uint8_t i = 0; i < sizeof(names) / sizeof(names[0]); ++i) {
         if (name == names[i]) { id = i; return true; }
     }
@@ -333,10 +336,9 @@ private:
                     require(',');
                 }
             }
-            const bool valid_arity = (function_id <= 2 && argc == 1) ||
-                                     (function_id == 3 && argc == 2) ||
-                                     (function_id >= 4 && function_id <= 7 && argc == 1) ||
-                                     (function_id >= 8 && argc == 2);
+            const bool isBinary = (function_id == 3 || function_id == 8 ||
+                                   function_id == 9 || function_id == 19);
+            const bool valid_arity = isBinary ? (argc == 2) : (argc == 1);
             if (!valid_arity) fail("wrong number of function arguments: " + name);
             bytecode_.code.push_back({Op::Function, 0.0, function_id, argc});
             stack_depth_ -= argc;
@@ -389,6 +391,17 @@ inline double evaluateBuiltin(std::uint8_t id, const double* args) {
             ? std::numeric_limits<double>::quiet_NaN() : std::min(args[0], args[1]);
         case 9: return (std::isnan(args[0]) || std::isnan(args[1]))
             ? std::numeric_limits<double>::quiet_NaN() : std::max(args[0], args[1]);
+        case 10: return std::floor(args[0]);
+        case 11: return std::ceil(args[0]);
+        case 12: return (args[0] >= 0.0) ? std::floor(args[0] + 0.5) : std::ceil(args[0] - 0.5);
+        case 13: return std::sinh(args[0]);
+        case 14: return std::cosh(args[0]);
+        case 15: return std::tanh(args[0]);
+        case 16: return std::asin(args[0]);
+        case 17: return std::acos(args[0]);
+        case 18: return std::atan(args[0]);
+        case 19: return (args[1] == 0.0)
+            ? std::numeric_limits<double>::quiet_NaN() : std::fmod(args[0], args[1]);
         default: throw FunctionEvaluationError("unknown compiled function");
     }
 }

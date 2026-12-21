@@ -195,3 +195,56 @@ TEST_CASE("bng3_nf fails closed on HOST_FS_UNSUPPORTED and unsupported NF option
     })");
     REQUIRE(stopIf.json.find("\"status\":\"unsupported\"") != std::string::npos);
 }
+
+TEST_CASE("bng3_nf executes engine=nfnext and engine=auto with ABI v1 buffers", "[host][nf]") {
+    NfHostClient client;
+
+    // 1. Explicit engine='nfnext' with Sat rate law and equilibration
+    auto nfnextRes = client.call(R"({
+        "op": "nf_run",
+        "engine": "nfnext",
+        "t_start": 0.0,
+        "t_end": 2.0,
+        "n_steps": 4,
+        "seed": 42,
+        "equil": 0.5,
+        "bngl_source": "begin model\nbegin parameters\n  kcat 2.0\n  Km 25.0\nend parameters\nbegin molecule types\n  S()\n  P()\nend molecule types\nbegin seed species\n  S() 100\n  P() 0\nend seed species\nbegin observables\n  Molecules St S()\n  Molecules Pt P()\nend observables\nbegin reaction rules\n  S() -> P() Sat(kcat, Km)\nend reaction rules\nend model\n"
+    })");
+    REQUIRE(nfnextRes.json.find("\"ok\":true") != std::string::npos);
+    REQUIRE(nfnextRes.json.find("\"engine_core\":\"nfnext\"") != std::string::npos);
+    REQUIRE(nfnextRes.json.find("\"sample_count\":5") != std::string::npos);
+    REQUIRE(nfnextRes.rawBuffers.size() == 2);
+    const auto times = NfHostClient::asDoubles(nfnextRes.rawBuffers[0]);
+    const auto obs = NfHostClient::asDoubles(nfnextRes.rawBuffers[1]);
+    REQUIRE(times.size() == 5);
+    REQUIRE(obs.size() == 10);
+    // Conservation: S + P == 100 at all time points
+    for (std::size_t i = 0; i < 5; ++i) {
+        REQUIRE(obs[i] + obs[5 + i] == 100.0);
+    }
+
+    // 2. engine='auto' dispatches clean models to nfnext
+    auto autoRes = client.call(R"({
+        "op": "nf_run",
+        "engine": "auto",
+        "t_start": 0.0,
+        "t_end": 1.0,
+        "n_steps": 2,
+        "seed": 7,
+        "bngl_source": "begin model\nbegin parameters\n  k 0.5\nend parameters\nbegin molecule types\n  A(s~u~p)\nend molecule types\nbegin seed species\n  A(s~u) 40\nend seed species\nbegin observables\n  Molecules Ap A(s~p)\nend observables\nbegin reaction rules\n  A(s~u) -> A(s~p) k\nend reaction rules\nend model\n"
+    })");
+    REQUIRE(autoRes.json.find("\"ok\":true") != std::string::npos);
+    REQUIRE(autoRes.json.find("\"engine_core\":\"nfnext\"") != std::string::npos);
+
+    // 3. Explicit engine='nfnext' rejects NFcore-only utl without silent fallback
+    auto utlRes = client.call(R"({
+        "op": "nf_run",
+        "engine": "nfnext",
+        "t_end": 1.0,
+        "n_steps": 2,
+        "utl": 3,
+        "bngl_source": "begin model\nbegin parameters\n  k 0.5\nend parameters\nbegin molecule types\n  A()\nend molecule types\nbegin seed species\n  A() 10\nend seed species\nbegin reaction rules\n  A() -> 0 k\nend reaction rules\nend model\n"
+    })");
+    REQUIRE(utlRes.json.find("\"ok\":false") != std::string::npos);
+    REQUIRE(utlRes.json.find("\"status\":\"unsupported\"") != std::string::npos);
+}

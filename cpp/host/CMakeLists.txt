@@ -88,6 +88,7 @@ if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/host_nf.cpp")
     if(BNG3_BUILD_HOSTED)
         target_link_libraries(bng3_nf_lib PUBLIC
             nfsim_hosted_core
+            bng_nfnext
             bng_parser
             bng_compile
             bng_ast
@@ -97,6 +98,7 @@ if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/host_nf.cpp")
     else()
         target_link_libraries(bng3_nf_lib PUBLIC
             nfsim_core
+            bng_nfnext
             bng_parser
             bng_compile
             bng_ast
