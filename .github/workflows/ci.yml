@@ -9,9 +9,9 @@ on:
   workflow_dispatch:
 
 concurrency:
-  # Replace superseded PR work; isolate every manual/scheduled/main run.
-  group: ${{ github.workflow }}-${{ github.event_name }}-${{ github.event.pull_request.number || github.run_id }}
-  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+  # Replace superseded PR and branch-push work; isolate manual/scheduled runs.
+  group: ${{ github.workflow }}-${{ github.event_name }}-${{ github.event.pull_request.number || (github.event_name == 'push' && github.ref) || github.run_id }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' || github.event_name == 'push' }}
 
 env:
   CMAKE_BUILD_TYPE: Release
@@ -737,6 +737,13 @@ jobs:
     name: Validation (full corpus, ${{ matrix.os }})
     needs: cpp-build
     runs-on: ${{ matrix.os }}
+    # On PRs, run full corpus validation on Linux only to avoid starving the
+    # shared org macOS/Windows runner pools; run all OSes on main, dispatch,
+    # or PRs labeled `full-matrix`.
+    if: >-
+      matrix.os == 'ubuntu-22.04' ||
+      github.event_name != 'pull_request' ||
+      contains(github.event.pull_request.labels.*.name, 'full-matrix')
     timeout-minutes: 15
     strategy:
       fail-fast: ${{ github.event_name == 'pull_request' }}
@@ -929,6 +936,14 @@ jobs:
     name: Python ${{ matrix.python-version }} (${{ matrix.os }})
     needs: [cpp-build, python-integration]
     runs-on: ${{ matrix.os }}
+    # On PRs, run all Python versions on Linux and a single Python 3.12 smoke
+    # job on macOS/Windows to conserve shared org runners; run the full
+    # 3-OS x 6-Python matrix on main, dispatch, or PRs labeled `full-matrix`.
+    if: >-
+      matrix.os == 'ubuntu-22.04' ||
+      matrix.python-version == '3.12' ||
+      github.event_name != 'pull_request' ||
+      contains(github.event.pull_request.labels.*.name, 'full-matrix')
     timeout-minutes: 60
     env:
       BNG3_PYTHON_TEST_MODE: installed

@@ -232,10 +232,11 @@ def test_ssts_workflow_bounds_execution_and_preserves_failure_artifacts():
     )
     assert workflow["concurrency"]["group"] == (
         "${{ github.workflow }}-${{ github.event_name }}-"
-        "${{ github.event.pull_request.number || github.run_id }}"
+        "${{ github.event.pull_request.number || "
+        "(github.event_name == 'push' && github.ref) || github.run_id }}"
     )
     assert workflow["concurrency"]["cancel-in-progress"] == (
-        "${{ github.event_name == 'pull_request' }}"
+        "${{ github.event_name == 'pull_request' || github.event_name == 'push' }}"
     )
     job = workflow["jobs"]["conformance"]
     assert job["timeout-minutes"] <= 360
