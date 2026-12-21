@@ -102,6 +102,28 @@ std::optional<double> parseMaxAgg(const compile::SimulationProtocol& protocol) {
     return std::nullopt;
 }
 
+std::optional<std::size_t> parseOptionalSizeLimit(
+    const compile::SimulationProtocol& protocol,
+    const std::string& key) {
+    for (const auto& action : protocol.actions) {
+        if (action.name != "generate_network") {
+            continue;
+        }
+        const auto found = action.arguments.find(key);
+        if (found == action.arguments.end()) {
+            continue;
+        }
+        try {
+            const long long parsed = std::stoll(found->second);
+            if (parsed > 0) {
+                return static_cast<std::size_t>(parsed);
+            }
+        } catch (...) {
+        }
+    }
+    return std::nullopt;
+}
+
 bool parsePrintIter(const compile::SimulationProtocol& protocol) {
     const char* envFlag = std::getenv("BNG_CPP_PROGRESS");
     if (envFlag != nullptr && *envFlag != '\0') {
@@ -453,6 +475,12 @@ GeneratedNetwork NetworkGenerator::generateNative(
     const auto maxAgg = options.maxAgg.has_value()
         ? options.maxAgg
         : parseMaxAgg(document_.protocol());
+    const auto maxSpecies = options.maxSpecies.has_value()
+        ? options.maxSpecies
+        : parseOptionalSizeLimit(document_.protocol(), "max_species");
+    const auto maxReactions = options.maxReactions.has_value()
+        ? options.maxReactions
+        : parseOptionalSizeLimit(document_.protocol(), "max_reactions");
     const bool logProgress = parsePrintIter(document_.protocol());
     const bool logRules = parsePrintRules(document_.protocol());
     const bool checkIso = parseCheckIso(document_.protocol());
@@ -530,19 +558,19 @@ GeneratedNetwork NetworkGenerator::generateNative(
     // TEMP timing: end of phase 3 (seed lowering)
     if (ngTiming) { const auto m = clock::now(); tSeeds = us(ngMark, m); ngMark = m; }
 
-    if (options.maxSpecies.has_value() &&
-        network.species.size() > *options.maxSpecies) {
+    if (maxSpecies.has_value() &&
+        network.species.size() > *maxSpecies) {
         throw std::runtime_error(
             "Generated network exceeded max_species budget (" +
             std::to_string(network.species.size()) + " > " +
-            std::to_string(*options.maxSpecies) + ")");
+            std::to_string(*maxSpecies) + ")");
     }
-    if (options.maxReactions.has_value() &&
-        network.reactions.size() > *options.maxReactions) {
+    if (maxReactions.has_value() &&
+        network.reactions.size() > *maxReactions) {
         throw std::runtime_error(
             "Generated network exceeded max_reactions budget (" +
             std::to_string(network.reactions.size()) + " > " +
-            std::to_string(*options.maxReactions) + ")");
+            std::to_string(*maxReactions) + ")");
     }
 
     if (logProgress) {
@@ -553,9 +581,12 @@ GeneratedNetwork NetworkGenerator::generateNative(
 
     const bool hasAnyProductFilter =
         !maxStoich.empty() || maxAgg.has_value() ||
-        options.maxSpecies.has_value() || options.maxReactions.has_value();
+        maxSpecies.has_value() || maxReactions.has_value();
 
+    std::size_t currentIter = 0;
+    try {
     for (std::size_t iter = 0; iter < maxIter; ++iter) {
+        currentIter = iter + 1;
         const std::size_t previousSpecies = network.species.size();
         const std::size_t previousReactions = network.reactions.size();
         const std::size_t speciesAtIterStart = network.species.size();
@@ -575,18 +606,18 @@ GeneratedNetwork NetworkGenerator::generateNative(
                     } else if (maxAgg.has_value() && !withinAggLimit(graph, *maxAgg)) {
                         network.generationPrunedSpecies = true;
                         ok = false;
-                    } else if (options.maxSpecies.has_value() &&
-                               network.species.size() > *options.maxSpecies) {
+                    } else if (maxSpecies.has_value() &&
+                               network.species.size() > *maxSpecies) {
                         throw std::runtime_error(
                             "Generated network exceeded max_species budget (" +
                             std::to_string(network.species.size()) + " > " +
-                            std::to_string(*options.maxSpecies) + ")");
-                    } else if (options.maxReactions.has_value() &&
-                               network.reactions.size() > *options.maxReactions) {
+                            std::to_string(*maxSpecies) + ")");
+                    } else if (maxReactions.has_value() &&
+                               network.reactions.size() > *maxReactions) {
                         throw std::runtime_error(
                             "Generated network exceeded max_reactions budget (" +
                             std::to_string(network.reactions.size()) + " > " +
-                            std::to_string(*options.maxReactions) + ")");
+                            std::to_string(*maxReactions) + ")");
                     }
                     if (ngTiming) { tFilter += us(ngF0, clock::now()); ++filterCalls; }
                     return ok;
@@ -598,19 +629,19 @@ GeneratedNetwork NetworkGenerator::generateNative(
                 speciesAtIterStart,
                 &speciesIndex);
             if (ngTiming) tExpand += us(ngE0, clock::now());
-            if (options.maxSpecies.has_value() &&
-                network.species.size() > *options.maxSpecies) {
+            if (maxSpecies.has_value() &&
+                network.species.size() > *maxSpecies) {
                 throw std::runtime_error(
                     "Generated network exceeded max_species budget (" +
                     std::to_string(network.species.size()) + " > " +
-                    std::to_string(*options.maxSpecies) + ")");
+                    std::to_string(*maxSpecies) + ")");
             }
-            if (options.maxReactions.has_value() &&
-                network.reactions.size() > *options.maxReactions) {
+            if (maxReactions.has_value() &&
+                network.reactions.size() > *maxReactions) {
                 throw std::runtime_error(
                     "Generated network exceeded max_reactions budget (" +
                     std::to_string(network.reactions.size()) + " > " +
-                    std::to_string(*options.maxReactions) + ")");
+                    std::to_string(*maxReactions) + ")");
             }
 
             const bool debugRules = std::getenv("BNG_DEBUG_RULES") != nullptr;
@@ -653,6 +684,16 @@ GeneratedNetwork NetworkGenerator::generateNative(
                 std::cerr << "[generate_network] converged at iter=" << (iter + 1) << '\n';
             break;
         }
+    }
+    } catch (const std::bad_alloc&) {
+        throw std::runtime_error(
+            "Network generation exhausted memory (std::bad_alloc) at iter=" +
+            std::to_string(currentIter) + " with " +
+            std::to_string(network.species.size()) + " species and " +
+            std::to_string(network.reactions.size()) +
+            " reactions. Consider setting max_iter, max_agg, max_stoich, max_species, "
+            "or max_reactions, or use network-free simulation (simulate_nf / simulate_nfnext) "
+            "for unbounded polymerization models.");
     }
 
     // TEMP instrumentation output, removed before commit.

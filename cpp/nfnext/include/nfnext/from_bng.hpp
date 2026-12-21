@@ -42,7 +42,8 @@ struct BngExecutionRequest {
     std::vector<double> sample_times;
     std::uint64_t seed{0};
     std::uint64_t max_events{1'000'000};
-    std::size_t max_particles{1'000'000};
+    // 0 = auto-size from seeds (at least 1,000,000 or 2x initial seed particles).
+    std::size_t max_particles{0};
     double start_time{0.0};
     std::shared_ptr<const BngExecutionState> continuation;
     bool retain_state{false};

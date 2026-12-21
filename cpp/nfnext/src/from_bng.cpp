@@ -2,6 +2,7 @@
 
 #include "ternary_match_count.hpp"
 
+#include "ast/ExpressionBuiltins.hpp"
 #include "compile/CompiledModel.hpp"
 #include "compile/DelaySupport.hpp"
 #include "compile/RuleUnitConversion.hpp"
@@ -2696,10 +2697,56 @@ void addDirection(const bng::compile::CompiledRule& rule,
         const double phiEff = reverseDirection ? (1.0 - *phi) : *phi;
         const double exponent = eaVal + (reverseDirection ? phiEff * (*drivingWorkValue) : -phiEff * (*drivingWorkValue));
         constant = std::exp(-exponent);
+    }
+    const bool isBuiltinTotalRate =
+        direction.rateLaw->kind == bng::compile::RateLawKind::MichaelisMenten ||
+        direction.rateLaw->kind == bng::compile::RateLawKind::Saturation ||
+        direction.rateLaw->kind == bng::compile::RateLawKind::Hill;
+    if (!isArrheniusRate && isBuiltinTotalRate) {
+        if (expandedRate->kind != bng::compile::ResolvedExpressionKind::BuiltinCall) {
+            issue(result, BngLoweringSeverity::Error, entity,
+                  "built-in Sat/MM/Hill rate law must be a direct call");
+            return;
+        }
+        const auto& args = expandedRate->arguments;
+        BuiltinTotalRateIR br;
+        if (direction.rateLaw->kind == bng::compile::RateLawKind::MichaelisMenten) {
+            if (args.size() != 2) {
+                issue(result, BngLoweringSeverity::Error, entity, "MM requires 2 arguments (kcat, Km)");
+                return;
+            }
+            br.kind = BuiltinRateKind::MichaelisMenten;
+        } else if (direction.rateLaw->kind == bng::compile::RateLawKind::Saturation) {
+            if (args.size() < 2) {
+                issue(result, BngLoweringSeverity::Error, entity, "Sat requires at least 2 arguments");
+                return;
+            }
+            br.kind = BuiltinRateKind::Saturation;
+        } else {
+            if (args.size() != 3) {
+                issue(result, BngLoweringSeverity::Error, entity, "Hill requires 3 arguments (Vmax, Kh, n)");
+                return;
+            }
+            br.kind = BuiltinRateKind::Hill;
+        }
+        br.constants.reserve(args.size());
+        for (const auto& arg : args) {
+            const auto val = constantExpression(arg, source);
+            if (!val || !std::isfinite(*val) || *val < 0.0) {
+                issue(result, BngLoweringSeverity::Error, entity,
+                      "Sat/MM/Hill rate law constants must be finite and nonnegative");
+                return;
+            }
+            br.constants.push_back(*val);
+        }
+        lowered.builtin_total_rate = std::move(br);
+        lowered.rate = 0.0;
+        lowered.rate_law.kind = RateLawKind::Elementary;
+        lowered.rate_law.expression = "0";
     } else if (!energyModulatedArrhenius) {
         constant = constantExpression(*expandedRate, source);
     }
-    if (constant) {
+    if (!isBuiltinTotalRate && constant) {
         if (!std::isfinite(*constant) || *constant < 0.0) {
             issue(result, BngLoweringSeverity::Error, entity,
                   "elementary BioNetGen rate must be finite and non-negative");
@@ -2711,7 +2758,7 @@ void addDirection(const bng::compile::CompiledRule& rule,
         rateText.precision(17);
         rateText << *constant;
         lowered.rate_law.expression = rateText.str();
-    } else if (!energyModulatedArrhenius) {
+    } else if (!isBuiltinTotalRate && !energyModulatedArrhenius) {
         if (!direction.rateLaw->dependencies().function &&
             !direction.rateLaw->dependencies().observable &&
             !direction.rateLaw->dependencies().parameter &&
@@ -4594,6 +4641,9 @@ BngExecutionResult executeFromBioNetGen(const bng::compile::CompiledModel& sourc
             switch (direction.rateLaw->kind) {
             case Kind::Expression:
             case Kind::ArrheniusEnergy:
+            case Kind::MichaelisMenten:
+            case Kind::Saturation:
+            case Kind::Hill:
                 break;
             default:
                 refuse("unsupported NFnext rate law kind");
@@ -4700,7 +4750,11 @@ BngExecutionResult executeFromBioNetGen(const bng::compile::CompiledModel& sourc
     }
     if (!source.barrierFactors().empty() && !has_energy_modulated_rate)
         refuse("barrier rate modulation not yet implemented in NFnext execution");
-    if (request.max_particles > std::numeric_limits<std::uint32_t>::max())
+    const bool autoParticleBudget = (request.max_particles == 0);
+    std::size_t effectiveMaxParticles = autoParticleBudget
+        ? static_cast<std::size_t>(std::numeric_limits<std::uint32_t>::max())
+        : request.max_particles;
+    if (effectiveMaxParticles > std::numeric_limits<std::uint32_t>::max())
         refuse("particle budget exceeds native index capacity");
     GenericGraphState state = continuation
         ? GenericGraphState(model, continuation->graph)
@@ -4709,7 +4763,7 @@ BngExecutionResult executeFromBioNetGen(const bng::compile::CompiledModel& sourc
         ? continuation->populations : PopulationCounts{};
     auto compartmentalized_populations = continuation
         ? continuation->compartmentalized_populations : std::unordered_set<TypeId>{};
-    if (state.liveCount() > request.max_particles)
+    if (state.liveCount() > effectiveMaxParticles)
         refuse("particle budget exceeded by the previous stage");
     const auto location = [](const PatternIR::Node& node) -> PopulationLocation {
         return {node.molecule_type, node.compartment};
@@ -4934,7 +4988,7 @@ BngExecutionResult executeFromBioNetGen(const bng::compile::CompiledModel& sourc
         std::size_t copy_count = 0;
         if (!continuation) {
             const std::size_t available_particles =
-                request.max_particles - state.liveCount();
+                effectiveMaxParticles - state.liveCount();
             if (*amount > static_cast<double>(available_particles))
                 refuse("particle budget exceeded by seeds");
             copy_count = static_cast<std::size_t>(*amount);
@@ -5905,7 +5959,7 @@ BngExecutionResult executeFromBioNetGen(const bng::compile::CompiledModel& sourc
                 const std::size_t missing = spec.target_count - current;
                 const auto& pat = spec.pattern;
                 if (pat.nodes.empty()) continue;
-                if (state.liveCount() + missing * pat.nodes.size() > request.max_particles) {
+                if (state.liveCount() + missing * pat.nodes.size() > effectiveMaxParticles) {
                     refuse("particle budget exhausted");
                 }
                 for (std::size_t c = 0; c < missing; ++c) {
@@ -7743,7 +7797,9 @@ BngExecutionResult executeFromBioNetGen(const bng::compile::CompiledModel& sourc
             rule.surface_transports);
         ruleRelevantNodes[ri] = std::move(center.relevantNodes);
         ruleRelevantSites[ri] = std::move(center.relevantSites);
-        if (center.hasContextNode) {
+        const bool anyRelevantNode = std::any_of(
+            ruleRelevantNodes[ri].begin(), ruleRelevantNodes[ri].end(), [](bool v) { return v; });
+        if (anyRelevantNode && center.hasContextNode) {
             ruleNeedsUnmodDedup[ri] = true;
         }
         for (std::size_t u = 0; u < n; ++u) {
@@ -8100,6 +8156,14 @@ BngExecutionResult executeFromBioNetGen(const bng::compile::CompiledModel& sourc
         bool collapse0{false};
         double extraVolFactor{1.0};
     };
+    if (autoParticleBudget) {
+        const std::size_t liveNow = state.liveCount();
+        const std::size_t doubled = (liveNow <= std::numeric_limits<std::uint32_t>::max() / 2)
+            ? (liveNow * 2)
+            : static_cast<std::size_t>(std::numeric_limits<std::uint32_t>::max());
+        effectiveMaxParticles = std::max<std::size_t>(1'000'000, doubled);
+    }
+
     const bool trivialCompartments = model.compartments.size() <= 1;
     auto singleCompUnqualFactor = [&](const ExpandedRuleIR& rule) -> double {
         if (!rule.has_unqualified_compartments || rule.total_rate ||
@@ -8142,24 +8206,305 @@ BngExecutionResult executeFromBioNetGen(const bng::compile::CompiledModel& sourc
         return false;
     };
 
+    // Count how many 2D surface compartments exist and how many 2D surfaces are adjacent to each compartment.
+    std::size_t num2DCompartments = 0;
+    std::vector<std::size_t> adj2DCount(model.compartments.size(), 0);
+    for (std::size_t ci = 0; ci < model.compartments.size(); ++ci) {
+        if (model.compartments[ci].dimensions == 2) {
+            ++num2DCompartments;
+            for (std::size_t cj = 0; cj < model.compartments.size(); ++cj) {
+                if (ci != cj && isSurfaceAdjacentTo(static_cast<CompartmentId>(ci), static_cast<CompartmentId>(cj))) {
+                    ++adj2DCount[cj];
+                }
+            }
+        }
+    }
+
+    // Precompute whether each molecule type can ONLY ever exist in a single static compartment
+    // across all initial particles, Create actions, and SetCompartment actions.
+    constexpr std::int64_t kCompUnseen = -1;
+    constexpr std::int64_t kCompMulti = -2;
+    std::vector<std::int64_t> typeCompTrack(model.molecule_types.size(), kCompUnseen);
+    auto noteTypeComp = [&](TypeId tid, CompartmentId cid) {
+        if (tid >= typeCompTrack.size()) return;
+        if (typeCompTrack[tid] == kCompUnseen) typeCompTrack[tid] = static_cast<std::int64_t>(cid);
+        else if (typeCompTrack[tid] != static_cast<std::int64_t>(cid)) typeCompTrack[tid] = kCompMulti;
+    };
+    if (!model.compartments.empty()) {
+        for (std::uint32_t slot = 0; slot < state.capacity(); ++slot) {
+            if (!state.slotAlive(slot)) continue;
+            noteTypeComp(state.typeAtSlot(slot), state.compartmentAtSlot(slot));
+        }
+        for (const auto& r : model.expanded_rules) {
+            if (!r.surface_transports.empty() || !r.created_compartment_inherit.empty()) {
+                for (const auto& nd : r.pattern.nodes) {
+                    if (nd.molecule_type < typeCompTrack.size()) typeCompTrack[nd.molecule_type] = kCompMulti;
+                }
+            }
+            std::unordered_map<PatternNodeId, TypeId> createdNodeTypes;
+            for (const auto& act : r.actions) {
+                if (act.kind == ActionKind::Create) {
+                    createdNodeTypes[act.target_node] = act.molecule_type;
+                }
+            }
+            for (const auto& act : r.actions) {
+                if (act.kind == ActionKind::SetCompartment) {
+                    const auto dst = static_cast<CompartmentId>(act.value);
+                    if (act.target_node < r.pattern.nodes.size()) {
+                        noteTypeComp(r.pattern.nodes[act.target_node].molecule_type, dst);
+                    } else if (auto it = createdNodeTypes.find(act.target_node); it != createdNodeTypes.end()) {
+                        noteTypeComp(it->second, dst);
+                    }
+                }
+            }
+            for (const auto& [cn, ctype] : createdNodeTypes) {
+                bool hasExplicitSet = false;
+                for (const auto& act : r.actions) {
+                    if (act.kind == ActionKind::SetCompartment && act.target_node == cn) {
+                        hasExplicitSet = true;
+                        break;
+                    }
+                }
+                if (!hasExplicitSet) {
+                    noteTypeComp(ctype, 0);
+                }
+            }
+        }
+    }
+    auto staticCompOfNode = [&](const PatternIR::Node& nd) -> std::optional<CompartmentId> {
+        if (nd.compartment.has_value()) return nd.compartment;
+        if (nd.molecule_type < typeCompTrack.size() && typeCompTrack[nd.molecule_type] >= 0) {
+            return static_cast<CompartmentId>(typeCompTrack[nd.molecule_type]);
+        }
+        return std::nullopt;
+    };
+
+    // True when a node's only bindable sites are either free-constrained or explicitly unbound by this rule,
+    // meaning the particle has zero remaining bonds after the rule's Unbind actions.
+    auto nodeUnboundAfterRule = [&](const ExpandedRuleIR& rule, PatternNodeId ni) -> bool {
+        if (ni >= rule.pattern.nodes.size()) return false;
+        const auto& node = rule.pattern.nodes[ni];
+        if (!nodeCanEverBeBound(node)) return true;
+        if (node.molecule_type >= model.molecule_types.size() ||
+            node.molecule_type >= siteCanBeBound.size()) return false;
+        const auto& mt = model.molecule_types[node.molecule_type];
+        const auto& bindable = siteCanBeBound[node.molecule_type];
+        std::vector<std::uint8_t> siteFreeOrUnbound(mt.sites.size(), 0);
+        for (const auto& c : node.constraints) {
+            if (c.kind == PatternIR::SiteConstraintKind::Free && c.site < mt.sites.size()) {
+                siteFreeOrUnbound[c.site] = 1;
+            }
+        }
+        for (const auto& act : rule.actions) {
+            if (act.kind == ActionKind::Unbind) {
+                if (act.target_node == ni && act.site < mt.sites.size()) siteFreeOrUnbound[act.site] = 1;
+                if (act.partner_node == ni && act.partner_site < mt.sites.size()) siteFreeOrUnbound[act.partner_site] = 1;
+            }
+        }
+        for (std::size_t s = 0; s < mt.sites.size(); ++s) {
+            if (!bindable[s]) continue;
+            const auto& sname = mt.sites[s].name;
+            std::size_t totalWithName = 0, okWithName = 0;
+            for (std::size_t j = 0; j < mt.sites.size(); ++j) {
+                if (mt.sites[j].name == sname) {
+                    ++totalWithName;
+                    if (siteFreeOrUnbound[j]) ++okWithName;
+                }
+            }
+            if (okWithName < totalWithName) return false;
+        }
+        return true;
+    };
+
+    // Static proof that cBNGL interacting-set compartment checks are always satisfied for this rule.
+    auto ruleCompartmentsStaticallyValid = [&](const ExpandedRuleIR& rule) -> bool {
+        if (trivialCompartments) return true;
+        if (rule.has_unqualified_compartments) return false;
+        if (rule.reactant_pattern_offsets.size() <= 1) return true;
+        if (rule.reactant_pattern_offsets.size() != 2) return false;
+        const std::size_t off0 = rule.reactant_pattern_offsets[0];
+        const std::size_t off1 = rule.reactant_pattern_offsets[1];
+        if (off0 >= rule.pattern.nodes.size() || off1 >= rule.pattern.nodes.size()) return false;
+        auto reactantStaticComp = [&](std::size_t beginIdx, std::size_t endIdx,
+                                      bool& exactKnown, bool& canPromoteToSingleAdj2D) -> std::optional<CompartmentId> {
+            exactKnown = false;
+            canPromoteToSingleAdj2D = false;
+            std::optional<CompartmentId> surfComp;
+            std::optional<CompartmentId> firstComp;
+            bool allUnbound = true;
+            for (std::size_t ni = beginIdx; ni < endIdx; ++ni) {
+                const auto& nd = rule.pattern.nodes[ni];
+                const auto cidOpt = staticCompOfNode(nd);
+                if (!cidOpt.has_value()) return std::nullopt;
+                const auto cid = *cidOpt;
+                if (cid >= model.compartments.size()) return std::nullopt;
+                if (!firstComp.has_value()) firstComp = cid;
+                if (model.compartments[cid].dimensions == 2) surfComp = cid;
+                if (nodeCanEverBeBound(nd)) allUnbound = false;
+            }
+            if (surfComp.has_value()) { exactKnown = true; return surfComp; }
+            if (!firstComp.has_value()) return std::nullopt;
+            if (allUnbound || num2DCompartments == 0) { exactKnown = true; return firstComp; }
+            if (adj2DCount[*firstComp] == 0) { exactKnown = true; return firstComp; }
+            if (adj2DCount[*firstComp] == 1) { canPromoteToSingleAdj2D = true; return firstComp; }
+            return std::nullopt;
+        };
+        bool ex0 = false, prom0 = false, ex1 = false, prom1 = false;
+        const auto c0 = reactantStaticComp(off0, off1, ex0, prom0);
+        const auto c1 = reactantStaticComp(off1, rule.pattern.nodes.size(), ex1, prom1);
+        if (!c0.has_value() || !c1.has_value()) return false;
+        if (!compartmentsFormInteractingSetLocal({*c0, *c1})) return false;
+        if (ex0 && ex1) return true;
+        // If one reactant is a 2D surface S and the other is a 3D volume adjacent only to S,
+        // the 3D reactant's complex compartment is either *c_vol or S — both form a valid interacting set with S.
+        if (ex0 && model.compartments[*c0].dimensions == 2 && prom1 &&
+            isSurfaceAdjacentTo(*c0, *c1)) return true;
+        if (ex1 && model.compartments[*c1].dimensions == 2 && prom0 &&
+            isSurfaceAdjacentTo(*c1, *c0)) return true;
+        return false;
+    };
+
+    // Static proof that violatesTransportHierarchy(rule, match) is guaranteed false for all matches.
+    auto ruleTransportStaticallySafe = [&](const ExpandedRuleIR& rule) -> bool {
+        if (model.compartments.empty()) return true;
+        if (!rule.surface_transports.empty()) return false;
+        std::vector<std::optional<CompartmentId>> postNodeComp(rule.pattern.nodes.size());
+        for (std::size_t ni = 0; ni < rule.pattern.nodes.size(); ++ni) {
+            postNodeComp[ni] = staticCompOfNode(rule.pattern.nodes[ni]);
+        }
+        bool hasAnySetComp = false;
+        for (const auto& act : rule.actions) {
+            if (act.kind == ActionKind::SetCompartment && act.target_node < rule.pattern.nodes.size()) {
+                hasAnySetComp = true;
+                const auto dst = static_cast<CompartmentId>(act.value);
+                if (dst >= model.compartments.size()) return false;
+                if (!nodeUnboundAfterRule(rule, act.target_node)) return false;
+                postNodeComp[act.target_node] = dst;
+            }
+        }
+        for (const auto& act : rule.actions) {
+            if (act.kind == ActionKind::Bind &&
+                act.target_node < rule.pattern.nodes.size() &&
+                act.partner_node < rule.pattern.nodes.size()) {
+                const auto c1 = postNodeComp[act.target_node];
+                const auto c2 = postNodeComp[act.partner_node];
+                if (!c1.has_value() || !c2.has_value()) return false;
+                if (*c1 != *c2) {
+                    if (is3DSeparatedByHierarchy(*c1, *c2)) return false;
+                    if (model.compartments[*c1].dimensions == 2 && !isSurfaceAdjacentTo(*c1, *c2)) return false;
+                    if (model.compartments[*c2].dimensions == 2 && !isSurfaceAdjacentTo(*c2, *c1)) return false;
+                }
+            }
+        }
+        (void)hasAnySetComp;
+        return true;
+    };
+
+    // True when every pattern.species_compartments entry is statically guaranteed by node/connected-component compartments.
+    auto speciesCompartmentsStaticallyRedundant = [&](const ExpandedRuleIR& rule) -> bool {
+        if (rule.pattern.species_compartments.empty()) return true;
+        const std::size_t n = rule.pattern.nodes.size();
+        for (const auto& [ni, cid] : rule.pattern.species_compartments) {
+            if (ni >= n || cid >= model.compartments.size()) return false;
+            const auto& nd = rule.pattern.nodes[ni];
+            const auto nodeComp = staticCompOfNode(nd);
+            if (model.compartments[cid].dimensions == 2) {
+                if (nodeComp.has_value() && *nodeComp == cid) continue;
+                // Check if any node connected to ni in rule.pattern has static compartment == cid (2D surface).
+                bool foundSurf = false;
+                std::vector<bool> vis(n, false);
+                std::vector<std::size_t> q{ni};
+                vis[ni] = true;
+                for (std::size_t h = 0; h < q.size(); ++h) {
+                    const std::size_t cur = q[h];
+                    const auto cc = staticCompOfNode(rule.pattern.nodes[cur]);
+                    if (cc.has_value() && *cc == cid) { foundSurf = true; break; }
+                    for (const auto& b : rule.pattern.bonds) {
+                        std::size_t nb = n;
+                        if (b.first == cur) nb = b.second;
+                        else if (b.second == cur) nb = b.first;
+                        if (nb < n && !vis[nb]) { vis[nb] = true; q.push_back(nb); }
+                    }
+                }
+                if (foundSurf) continue;
+                return false;
+            }
+            if (!nodeComp.has_value() || *nodeComp != cid) return false;
+            if (!nodeCanEverBeBound(nd)) continue;
+            if (adj2DCount[cid] == 0) continue;
+            return false;
+        }
+        return true;
+    };
+
+    auto evalBuiltinTotalRate = [](const ExpandedRuleIR& rule, double s0, double s1, std::size_t nReact) -> double {
+        const auto& br = rule.builtin_total_rate;
+        double prop = 0.0;
+        if (br.kind == BuiltinRateKind::MichaelisMenten) {
+            const double kcat = br.constants[0];
+            const double km = br.constants[1];
+            if (nReact >= 2) {
+                prop = bng::ast::builtins::evaluateMichaelisMenten4(kcat, km, s0, s1);
+            } else {
+                prop = (s0 > 0.0) ? (kcat * s0 / (km + s0)) : 0.0;
+            }
+        } else if (br.kind == BuiltinRateKind::Saturation) {
+            const double k0 = br.constants[0];
+            const std::size_t nDenom = br.constants.size() - 1;
+            if (nReact == 1) {
+                prop = (s0 > 0.0) ? (k0 * s0 / (br.constants[1] + s0)) : 0.0;
+            } else {
+                const double num = k0 * s0 * s1;
+                double den = br.constants[1] + s0;
+                if (nDenom >= 2) den *= (br.constants[2] + s1);
+                prop = (den > 0.0) ? (num / den) : 0.0;
+            }
+        } else if (br.kind == BuiltinRateKind::Hill) {
+            const double vmax = br.constants[0];
+            const double kh = br.constants[1];
+            const double nExp = br.constants[2];
+            double hillVal = 0.0;
+            if (s0 > 0.0 && std::isfinite(s0)) {
+                if (kh > 0.0) {
+                    if (nExp == 0.0) {
+                        hillVal = 0.5 * vmax;
+                    } else {
+                        const double lr = nExp * (std::log(s0) - std::log(kh));
+                        if (std::isfinite(lr)) {
+                            hillVal = (lr >= 0.0)
+                                ? (vmax / (1.0 + std::exp(-lr)))
+                                : (vmax * (std::exp(lr) / (1.0 + std::exp(lr))));
+                        }
+                    }
+                } else if (kh == 0.0) {
+                    hillVal = (nExp > 0.0) ? vmax : ((nExp == 0.0) ? 0.5 * vmax : 0.0);
+                }
+            }
+            prop = (nReact >= 2) ? (hillVal * s1) : hillVal;
+        }
+        prop *= rule.volume_factor;
+        return (std::isfinite(prop) && prop >= 0.0) ? prop : 0.0;
+    };
+
     std::vector<RuleIncPlan> ruleIncPlans(nExpandedRules);
     std::vector<std::uint32_t> ruleFallbackConnList(nExpandedRules, IncrementalRuleIndex::kNone);
     for (std::size_t index = 0; index < nExpandedRules; ++index) {
         const auto& rule = model.expanded_rules[index];
-        if (populationOnlyReactants(rule) || mixedLumped[index].enabled) continue;
+        if (populationOnlyReactants(rule) || mixedLumped[index].enabled ||
+            rule.builtin_total_rate.kind != BuiltinRateKind::None) continue;
         const bool hasLocalFuncs = !rule.local_observable_bindings.empty();
         const bool populationMap = rule.annotations.count("bng.population_map_index") != 0;
-        bool hasHierarchyCheckedTransport =
-            !model.compartments.empty() && !rule.surface_transports.empty();
-        if (!model.compartments.empty() && !hasHierarchyCheckedTransport) {
-            for (const auto& action : rule.actions) {
-                if (action.kind == ActionKind::SetCompartment &&
-                    action.target_node < rule.pattern.nodes.size()) {
-                    hasHierarchyCheckedTransport = true;
-                    break;
-                }
-            }
+        const bool compStaticOk = ruleCompartmentsStaticallyValid(rule);
+        const bool speciesCompOk = speciesCompartmentsStaticallyRedundant(rule);
+        const bool hasHierarchyCheckedTransport = !ruleTransportStaticallySafe(rule);
+        PatternIR incPatStorage;
+        const PatternIR* incPatPtr = &rule.pattern;
+        if (speciesCompOk && !rule.pattern.species_compartments.empty()) {
+            incPatStorage = rule.pattern;
+            incPatStorage.species_compartments.clear();
+            incPatPtr = &incPatStorage;
         }
+        const PatternIR& incPat = *incPatPtr;
         auto relPtrFor = [&](std::size_t ni) -> const std::vector<std::uint16_t>* {
             return (ruleNeedsUnmodDedup[index] && ni < ruleRelevantSites[index].size())
                 ? &ruleRelevantSites[index][ni]
@@ -8174,9 +8519,9 @@ BngExecutionResult executeFromBioNetGen(const bng::compile::CompiledModel& sourc
             rule.destroy_complex_patterns.empty() && !hasLocalFuncs &&
             !rule.runtime_arrhenius.enabled && !hasHierarchyCheckedTransport &&
             nNodes >= 1 && nNodes <= 2 &&
-            (trivialCompartments || nNodes <= 1) &&
+            (compStaticOk || nNodes <= 1) &&
             rule.pattern.bonds.empty() && rule.pattern.aliases.empty() &&
-            rule.pattern.connected_to.empty() && rule.pattern.species_compartments.empty();
+            rule.pattern.connected_to.empty() && speciesCompOk;
         bool allMolDiff = true;
         bool allMolSame = !rule.pattern.molecularity.empty();
         for (const auto& mc : rule.pattern.molecularity) {
@@ -8283,7 +8628,7 @@ BngExecutionResult executeFromBioNetGen(const bng::compile::CompiledModel& sourc
                     p.collapse0 = rule.match_once || !rule.destroy_complex_patterns.empty();
                     continue;
                 }
-            } else if (nNodes == 2 && trivialCompartments &&
+            } else if (nNodes == 2 && compStaticOk &&
                        (!rule.has_unqualified_compartments || trivialCompartments) &&
                        rule.pattern.nodes[0].molecule_type != rule.pattern.nodes[1].molecule_type) {
                 const bool hasDiff = !rule.pattern.molecularity.empty();
@@ -8321,10 +8666,10 @@ BngExecutionResult executeFromBioNetGen(const bng::compile::CompiledModel& sourc
             (!rule.has_unqualified_compartments || trivialCompartments) &&
             rule.destroy_complex_patterns.empty() &&
             !hasLocalFuncs && !rule.runtime_arrhenius.enabled &&
-            !hasHierarchyCheckedTransport && trivialCompartments &&
+            !hasHierarchyCheckedTransport && compStaticOk && speciesCompOk &&
             simpleBondBothRelevant) {
             if (singleUnbindProdMolGuaranteed(rule)) {
-                const auto blId = incIndex.registerSimpleBond(rule.pattern);
+                const auto blId = incIndex.registerSimpleBond(incPat);
                 if (blId != IncrementalRuleIndex::kNone) {
                     ruleIncPlans[index].kind = RuleIncPlan::Kind::SimpleBond;
                     ruleIncPlans[index].bondList = blId;
@@ -8339,14 +8684,14 @@ BngExecutionResult executeFromBioNetGen(const bng::compile::CompiledModel& sourc
             (!rule.has_unqualified_compartments || trivialCompartments) &&
             rule.destroy_complex_patterns.empty() &&
             !hasLocalFuncs && !rule.runtime_arrhenius.enabled &&
-            !hasHierarchyCheckedTransport && trivialCompartments &&
+            !hasHierarchyCheckedTransport && compStaticOk && speciesCompOk &&
             nNodes >= 2 && !rule.pattern.bonds.empty()) {
             if (singleUnbindProdMolGuaranteed(rule)) {
                 const std::vector<bool>* rnPtr =
                     ruleNeedsUnmodDedup[index] ? &ruleRelevantNodes[index] : nullptr;
                 const std::vector<std::vector<std::uint16_t>>* rsPtr =
                     ruleNeedsUnmodDedup[index] ? &ruleRelevantSites[index] : nullptr;
-                const auto clId = incIndex.registerConnectedPattern(rule.pattern, rnPtr, rsPtr);
+                const auto clId = incIndex.registerConnectedPattern(incPat, rnPtr, rsPtr);
                 if (clId != IncrementalRuleIndex::kNone) {
                     ruleIncPlans[index].kind = RuleIncPlan::Kind::ConnectedPattern;
                     ruleIncPlans[index].connList = clId;
@@ -8362,7 +8707,7 @@ BngExecutionResult executeFromBioNetGen(const bng::compile::CompiledModel& sourc
             (!rule.has_unqualified_compartments || trivialCompartments) &&
             rule.destroy_complex_patterns.empty() &&
             !hasLocalFuncs && !rule.runtime_arrhenius.enabled &&
-            !hasHierarchyCheckedTransport && trivialCompartments &&
+            !hasHierarchyCheckedTransport && compStaticOk &&
             rule.reactant_pattern_offsets.size() == 2 &&
             rule.pattern.aliases.empty() && rule.pattern.connected_to.empty() &&
             rule.pattern.species_compartments.empty() && rule.pattern.interchangeable.empty()) {
@@ -8560,7 +8905,8 @@ BngExecutionResult executeFromBioNetGen(const bng::compile::CompiledModel& sourc
             const auto& plan = ruleIncPlans[index];
             if (prep.isDynamic || !rule.local_observable_bindings.empty() ||
                 rule.runtime_arrhenius.enabled || !rule.surface_transports.empty() ||
-                rule.move_connected || rule.species_level_transport) {
+                rule.move_connected ||
+                (rule.species_level_transport && !ruleTransportStaticallySafe(rule))) {
                 allRulesStaticInc = false;
                 break;
             }
@@ -8925,7 +9271,7 @@ BngExecutionResult executeFromBioNetGen(const bng::compile::CompiledModel& sourc
                 }
             }
             enforceConstantSeeds();
-            if (state.liveCount() > request.max_particles) refuse("particle budget exhausted");
+            if (state.liveCount() > effectiveMaxParticles) refuse("particle budget exhausted");
             return;
         }
         // Recreate sequestered complexes (if any) with all spectator states & bonds intact.
@@ -8977,7 +9323,7 @@ BngExecutionResult executeFromBioNetGen(const bng::compile::CompiledModel& sourc
             applySurfaceAndConnectedTransport(crule, match_embedding, beforeComps, explicitParticles);
         }
         enforceConstantSeeds();
-        if (state.liveCount() > request.max_particles) refuse("particle budget exhausted");
+        if (state.liveCount() > effectiveMaxParticles) refuse("particle budget exhausted");
     };
 
     // Track reaction waiting times and sample comparisons in elapsed
@@ -9515,7 +9861,7 @@ BngExecutionResult executeFromBioNetGen(const bng::compile::CompiledModel& sourc
                             if (state.alive(p)) state.setCompartment(p, static_cast<CompartmentId>(action.value));
                         }
                     }
-                    if (state.liveCount() > request.max_particles) refuse("particle budget exhausted");
+                    if (state.liveCount() > effectiveMaxParticles) refuse("particle budget exhausted");
                 }
                 lastEventChangedTopo = (ruleChangesTopology[selected_rule] != 0);
                 ++output.event_count;
@@ -9750,10 +10096,22 @@ BngExecutionResult executeFromBioNetGen(const bng::compile::CompiledModel& sourc
                             }
                         }
                         populationFactors[index] = popFactor;
-                        const double effRate = (popFactor > 0.0) ? evalGlobalRate() : 0.0;
-                        const double prop = rule.total_rate
-                            ? (popFactor > 0.0 ? effRate : 0.0)
-                            : effRate * popFactor;
+                        double prop = 0.0;
+                        if (popFactor > 0.0) {
+                            if (rule.builtin_total_rate.kind != BuiltinRateKind::None) {
+                                const std::size_t nReact = rule.pattern.nodes.size();
+                                const double s0 = (nReact >= 1)
+                                    ? static_cast<double>(populationCount(location(rule.pattern.nodes[0])))
+                                    : 0.0;
+                                const double s1 = (nReact >= 2)
+                                    ? static_cast<double>(populationCount(location(rule.pattern.nodes[1])))
+                                    : 1.0;
+                                prop = evalBuiltinTotalRate(rule, s0, s1, nReact);
+                            } else {
+                                const double effRate = evalGlobalRate();
+                                prop = rule.total_rate ? effRate : (effRate * popFactor);
+                            }
+                        }
                         rulePropensities[index] = prop;
                         total += prop;
                         continue;
@@ -10422,6 +10780,7 @@ BngExecutionResult executeFromBioNetGen(const bng::compile::CompiledModel& sourc
                         }
                     }
                     const bool tryFactoredDisconnected =
+                        rule.builtin_total_rate.kind == BuiltinRateKind::None &&
                         !populationMap && !hasLocalFuncs && !hasProductFiltersForFast &&
                         !hasHierarchyCheckedTransport && prodMolTrivialForFast && allMolDiffComplex &&
                         ((nReactNodes == 1 && !rule.runtime_arrhenius.enabled) ||
@@ -11338,6 +11697,7 @@ BngExecutionResult executeFromBioNetGen(const bng::compile::CompiledModel& sourc
                             ruleRelevantSites[index][rule.pattern.bonds[0].second].end(),
                             static_cast<std::uint16_t>(rule.pattern.bonds[0].second_site));
                     if (!populationMap && !rule.match_once && rule.filters.empty() &&
+                        rule.builtin_total_rate.kind == BuiltinRateKind::None &&
                         !rule.has_unqualified_compartments && rule.destroy_complex_patterns.empty() &&
                         !hasLocalFuncs && !rule.runtime_arrhenius.enabled &&
                         !hasHierarchyCheckedTransport && model.compartments.empty() &&
@@ -11390,6 +11750,7 @@ BngExecutionResult executeFromBioNetGen(const bng::compile::CompiledModel& sourc
                     // evaluates filtering & scoped rates directly over cl.flat_particles
                     // and materializes at most 1 sampled Embedding per active rule.
                     if (ruleFallbackConnList[index] != IncrementalRuleIndex::kNone &&
+                        rule.builtin_total_rate.kind == BuiltinRateKind::None &&
                         !populationMap && !rule.match_once && rule.filters.empty() &&
                         rule.destroy_complex_patterns.empty() && !rule.runtime_arrhenius.enabled &&
                         trivialCompartments && !hasHierarchyCheckedTransport &&
@@ -11804,11 +12165,35 @@ BngExecutionResult executeFromBioNetGen(const bng::compile::CompiledModel& sourc
                         matches.push_back(std::move(rawMatches));
                         double prop = 0.0;
                         if (!matches.back().empty()) {
-                            const double effRate = evalGlobalRate();
-                            if (rule.total_rate) {
-                                prop = effRate;
+                            if (rule.builtin_total_rate.kind != BuiltinRateKind::None) {
+                                const auto& br = rule.builtin_total_rate;
+                                const std::size_t nReact = std::max<std::size_t>(1, rule.reactant_pattern_offsets.size());
+                                const std::size_t validCount = matches.back().size();
+                                double s0 = static_cast<double>(validCount) / effectiveDiv;
+                                double s1 = 1.0;
+                                if (nReact >= 2 && rule.reactant_pattern_offsets.size() >= 2) {
+                                    const std::size_t off1 = rule.reactant_pattern_offsets[1];
+                                    std::set<std::vector<std::uint32_t>> uniqueR0;
+                                    for (const auto& m : matches.back()) {
+                                        std::vector<std::uint32_t> k0;
+                                        k0.reserve(off1);
+                                        for (std::size_t ni = 0; ni < off1 && ni < m.particles().size(); ++ni) {
+                                            k0.push_back(m.particle(ni).index);
+                                        }
+                                        uniqueR0.insert(std::move(k0));
+                                    }
+                                    const double rawS0 = static_cast<double>(uniqueR0.size());
+                                    s0 = rawS0 / effectiveDiv;
+                                    s1 = (rawS0 > 0.0) ? (static_cast<double>(validCount) / rawS0) : 0.0;
+                                }
+                                prop = evalBuiltinTotalRate(rule, s0, s1, nReact);
                             } else {
-                                prop = effRate * static_cast<double>(matches.back().size()) / effectiveDiv;
+                                const double effRate = evalGlobalRate();
+                                if (rule.total_rate) {
+                                    prop = effRate;
+                                } else {
+                                    prop = effRate * static_cast<double>(matches.back().size()) / effectiveDiv;
+                                }
                             }
                         }
                         rulePropensities[index] = prop;
@@ -12109,7 +12494,7 @@ BngExecutionResult executeFromBioNetGen(const bng::compile::CompiledModel& sourc
                 }
                 restoreRetainedPopulations(rule);
                 enforceConstantSeeds();
-                if (state.liveCount() > request.max_particles) refuse("particle budget exhausted");
+                if (state.liveCount() > effectiveMaxParticles) refuse("particle budget exhausted");
                 if (hasExpressionDelays) {
                     recordDelayHistory(request.start_time + elapsed);
                 }
@@ -12321,7 +12706,7 @@ BngExecutionResult executeFromBioNetGen(const bng::compile::CompiledModel& sourc
 
                 restoreRetainedPopulations(rule);
                 enforceConstantSeeds();
-                if (state.liveCount() > request.max_particles) refuse("particle budget exhausted");
+                if (state.liveCount() > effectiveMaxParticles) refuse("particle budget exhausted");
                 if (hasExpressionDelays) {
                     recordDelayHistory(request.start_time + elapsed);
                 }
@@ -12538,7 +12923,7 @@ BngExecutionResult executeFromBioNetGen(const bng::compile::CompiledModel& sourc
                 }
 
                 enforceConstantSeeds();
-                if (state.liveCount() > request.max_particles) refuse("particle budget exhausted");
+                if (state.liveCount() > effectiveMaxParticles) refuse("particle budget exhausted");
                 if (hasExpressionDelays) {
                     recordDelayHistory(request.start_time + elapsed);
                 }
@@ -12618,7 +13003,7 @@ BngExecutionResult executeFromBioNetGen(const bng::compile::CompiledModel& sourc
             }
 
             enforceConstantSeeds();
-            if (state.liveCount() > request.max_particles) refuse("particle budget exhausted");
+            if (state.liveCount() > effectiveMaxParticles) refuse("particle budget exhausted");
             if (hasExpressionDelays) {
                 recordDelayHistory(request.start_time + elapsed);
             }
