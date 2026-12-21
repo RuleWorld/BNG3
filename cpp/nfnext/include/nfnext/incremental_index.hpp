@@ -62,6 +62,7 @@ public:
         std::uint16_t single_mentioned_site{0xFFFFu};
 
         std::vector<std::uint32_t> slot_head;
+        std::vector<std::uint16_t> slot_count;
         std::vector<std::uint32_t> entry_slot;
         std::vector<std::uint32_t> entry_prev;
         std::vector<std::uint32_t> entry_next;
@@ -69,13 +70,20 @@ public:
         std::size_t size() const noexcept { return particles.size(); }
         bool empty() const noexcept { return particles.empty(); }
         bool hasFlatSiteMaps() const noexcept { return site_map_stride != 0 && !flat_site_maps.empty(); }
+        std::uint16_t countForSlot(std::uint32_t slot) const noexcept {
+            return (slot < slot_count.size()) ? slot_count[slot] : 0;
+        }
 
         void ensureSlotCapacity(std::size_t cap) {
-            if (slot_head.size() < cap) slot_head.resize(cap, kNone);
+            if (slot_head.size() < cap) {
+                slot_head.resize(cap, kNone);
+                slot_count.resize(cap, 0);
+            }
         }
 
         void removeEntryAt(std::uint32_t idx) {
             const std::uint32_t s_idx = entry_slot[idx];
+            if (s_idx < slot_count.size() && slot_count[s_idx] > 0) --slot_count[s_idx];
             const std::uint32_t p_idx = entry_prev[idx];
             const std::uint32_t n_idx = entry_next[idx];
             if (p_idx != kNone) entry_next[p_idx] = n_idx;
@@ -128,6 +136,7 @@ public:
             entry_next.push_back(oldHead);
             if (oldHead != kNone) entry_prev[oldHead] = idx;
             slot_head[slot] = idx;
+            ++slot_count[slot];
         }
 
         void addConcreteSite(std::uint32_t slot, ParticleId p, std::uint16_t concSite) {
@@ -160,6 +169,30 @@ public:
         // Dup-site path (0..k entries per slot).
         IntrusiveSlotPool dup_pool;
         IntrusiveSlotPool dup_bound;
+
+        // Opt-in incremental per-complex multiplicity tracking (for O(1) DifferentComplex / SameComplex counts).
+        bool track_complex{false};
+        std::vector<std::uint16_t> slot_mult;
+        std::vector<std::uint32_t> cid_count;
+        std::vector<std::uint32_t> pair_ids;
+
+        std::uint16_t currentSlotMult(std::uint32_t slot) const noexcept {
+            if (!dup_sites) {
+                return (slot < fast_pos.size() && fast_pos[slot] != kNone) ? 1u : 0u;
+            }
+            return dup_pool.countForSlot(slot);
+        }
+        std::uint32_t nthEntryForSlot(std::uint32_t slot, std::uint32_t n) const noexcept {
+            if (!dup_sites) {
+                return (slot < fast_pos.size()) ? fast_pos[slot] : kNone;
+            }
+            std::uint32_t cur = (slot < dup_pool.slot_head.size()) ? dup_pool.slot_head[slot] : kNone;
+            while (cur != kNone && n > 0) {
+                cur = dup_pool.entry_next[cur];
+                --n;
+            }
+            return cur;
+        }
 
         const std::vector<ParticleId>& particles() const noexcept {
             return dup_sites ? dup_pool.particles : fast_particles;
@@ -197,6 +230,16 @@ public:
         ParticleId pB;
         std::uint16_t sA{0};
         std::uint16_t sB{0};
+    };
+
+    struct ComplexPair {
+        std::uint32_t list0{kNone};
+        std::uint32_t list1{kNone};
+        bool same_list{false};
+        bool track_active{false};
+        std::uint64_t pair_sum{0};
+        std::vector<std::uint32_t> active_cids;
+        std::vector<std::uint32_t> active_pos;
     };
 
     struct SimpleBondList {
@@ -796,6 +839,89 @@ public:
         else lst.watched_mask &= ~GenericGraphState::kDirtyBoundMask;
     }
 
+    std::uint32_t registerComplexPair(std::uint32_t list0, std::uint32_t list1, bool trackActive) {
+        if (list0 >= single_lists_.size() || list1 >= single_lists_.size()) return kNone;
+        const std::uint32_t a = (list0 <= list1) ? list0 : list1;
+        const std::uint32_t b = (list0 <= list1) ? list1 : list0;
+        for (std::uint32_t id = 0; id < complex_pairs_.size(); ++id) {
+            auto& cp = complex_pairs_[id];
+            const std::uint32_t ca = (cp.list0 <= cp.list1) ? cp.list0 : cp.list1;
+            const std::uint32_t cb = (cp.list0 <= cp.list1) ? cp.list1 : cp.list0;
+            if (ca == a && cb == b) {
+                if (trackActive) cp.track_active = true;
+                return id;
+            }
+        }
+        const std::uint32_t id = static_cast<std::uint32_t>(complex_pairs_.size());
+        ComplexPair cp;
+        cp.list0 = list0;
+        cp.list1 = list1;
+        cp.same_list = (list0 == list1);
+        cp.track_active = trackActive;
+        complex_pairs_.push_back(std::move(cp));
+        single_lists_[list0].track_complex = true;
+        single_lists_[list0].pair_ids.push_back(id);
+        if (list1 != list0) {
+            single_lists_[list1].track_complex = true;
+            single_lists_[list1].pair_ids.push_back(id);
+        }
+        return id;
+    }
+
+    std::uint64_t complexPairSum(std::uint32_t pairId) const noexcept {
+        return complex_pairs_[pairId].pair_sum;
+    }
+
+    // Sample the target-th ordered (entry0, entry1) pair in the same complex for pairId.
+    // Returns {entryIndexInList0, entryIndexInList1} matching (list0, list1) passed to registerComplexPair
+    // (or swapped if caller passes reverse order; caller should pass list0/list1 to disambiguate).
+    std::pair<std::uint32_t, std::uint32_t> sampleComplexPair(
+        std::uint32_t pairId, std::uint32_t list0, std::uint32_t list1,
+        std::uint64_t target, const GenericGraphState& state) const noexcept {
+        const auto& cp = complex_pairs_[pairId];
+        const auto& l0 = single_lists_[list0];
+        const auto& l1 = single_lists_[list1];
+        std::uint32_t chosenCid = kNone;
+        std::uint64_t rem = target;
+        for (const std::uint32_t cid : cp.active_cids) {
+            const std::uint64_t c0 = l0.cid_count[cid];
+            const std::uint64_t c1 = l1.cid_count[cid];
+            const std::uint64_t w = c0 * c1;
+            if (rem < w) {
+                chosenCid = cid;
+                break;
+            }
+            rem -= w;
+        }
+        if (chosenCid == kNone) return {kNone, kNone};
+        const std::uint64_t c1 = l1.cid_count[chosenCid];
+        std::uint64_t idx0 = rem / c1;
+        std::uint64_t idx1 = rem % c1;
+        std::uint32_t e0 = kNone;
+        std::uint32_t e1 = kNone;
+        const std::uint32_t head = state.complexHead(chosenCid);
+        std::uint32_t cur = head;
+        do {
+            if (e0 == kNone) {
+                const std::uint16_t m0 = l0.currentSlotMult(cur);
+                if (m0 > 0) {
+                    if (idx0 < m0) e0 = l0.nthEntryForSlot(cur, static_cast<std::uint32_t>(idx0));
+                    else idx0 -= m0;
+                }
+            }
+            if (e1 == kNone) {
+                const std::uint16_t m1 = l1.currentSlotMult(cur);
+                if (m1 > 0) {
+                    if (idx1 < m1) e1 = l1.nthEntryForSlot(cur, static_cast<std::uint32_t>(idx1));
+                    else idx1 -= m1;
+                }
+            }
+            if (e0 != kNone && e1 != kNone) break;
+            cur = state.complexNext(cur);
+        } while (cur != head);
+        return {e0, e1};
+    }
+
     // Build initial index from full state and activate dirty-slot tracking on state.
     void initialize(GenericGraphState& state) {
         stride_ = state.stride();
@@ -805,10 +931,19 @@ public:
         bond_dirty_stamp_.assign(bond_lists_.size(), 0);
         conn_dirty_stamp_.assign(connected_lists_.size(), 0);
         single_bound_by_type_.assign(types_by_id_.size(), {});
+        complex_lists_by_type_.assign(types_by_id_.size(), {});
         for (std::uint32_t lid = 0; lid < single_lists_.size(); ++lid) {
             if (single_lists_[lid].track_bound) {
                 single_bound_by_type_[single_lists_[lid].node.molecule_type].push_back(lid);
             }
+            if (single_lists_[lid].track_complex) {
+                complex_lists_by_type_[single_lists_[lid].node.molecule_type].push_back(lid);
+            }
+        }
+        const bool hasComplexPairs = !complex_pairs_.empty();
+        if (hasComplexPairs) {
+            state.enableComplexMoveTracking(true);
+            slot_cid_.assign(cap, kNone);
         }
         for (TypeId t = 0; t < static_cast<TypeId>(types_by_id_.size()); ++t) {
             if (!types_by_id_[t]) continue;
@@ -822,6 +957,21 @@ public:
                 if (hasSingle) {
                     for (const auto listId : single_by_type_[t]) {
                         syncSingleSlot(single_lists_[listId], slot, state, true);
+                    }
+                }
+                if (hasComplexPairs && state.anySiteBoundAtSlot(slot)) {
+                    const std::uint32_t cid = state.complexIdAtSlot(slot);
+                    slot_cid_[slot] = cid;
+                    if (t < complex_lists_by_type_.size()) {
+                        for (const auto listId : complex_lists_by_type_[t]) {
+                            auto& lst = single_lists_[listId];
+                            const std::uint16_t m = lst.currentSlotMult(slot);
+                            if (m > 0) {
+                                if (lst.slot_mult.size() <= slot) lst.slot_mult.resize(cap, 0);
+                                lst.slot_mult[slot] = m;
+                                applyComplexDelta(listId, cid, static_cast<std::int32_t>(m));
+                            }
+                        }
                     }
                 }
                 if ((hasBondA || hasConn) && state.anySiteBoundAtSlot(slot)) {
@@ -849,7 +999,8 @@ public:
     void sync(GenericGraphState& state) {
         if (!initialized_) return;
         const auto& dirty = state.dirtySlots();
-        if (dirty.empty()) return;
+        const bool hasComplexPairs = !complex_pairs_.empty();
+        if (dirty.empty() && (!hasComplexPairs || state.complexMovedSlots().empty())) return;
 
         if (++sync_epoch_ == 0) {
             std::fill(single_dirty_stamp_.begin(), single_dirty_stamp_.end(), 0);
@@ -863,6 +1014,7 @@ public:
 
         const std::size_t cap = state.capacity();
         if (slot_type_.size() < cap) slot_type_.resize(cap, kNoType);
+        if (hasComplexPairs && slot_cid_.size() < cap) slot_cid_.resize(cap, kNone);
 
         const bool hasConnected = !connected_lists_.empty();
         std::uint64_t affectedConnMask = 0ULL;
@@ -944,6 +1096,47 @@ public:
                         }
                     }
                 }
+            }
+
+            if (hasComplexPairs) {
+                const std::uint32_t oldCid = slot_cid_[slot];
+                const std::uint32_t newCid = (alive && state.anySiteBoundAtSlot(slot))
+                    ? state.complexIdAtSlot(slot) : kNone;
+                if (oldType != kNoType && oldType != newType && oldType < complex_lists_by_type_.size()) {
+                    for (const auto listId : complex_lists_by_type_[oldType]) {
+                        auto& lst = single_lists_[listId];
+                        const std::uint16_t oldM = (slot < lst.slot_mult.size()) ? lst.slot_mult[slot] : 0;
+                        if (oldM != 0) {
+                            if (oldCid != kNone) applyComplexDelta(listId, oldCid, -static_cast<std::int32_t>(oldM));
+                            lst.slot_mult[slot] = 0;
+                        }
+                    }
+                }
+                if (newType != kNoType && newType < complex_lists_by_type_.size()) {
+                    for (const auto listId : complex_lists_by_type_[newType]) {
+                        auto& lst = single_lists_[listId];
+                        const std::uint16_t oldM = (slot < lst.slot_mult.size()) ? lst.slot_mult[slot] : 0;
+                        const std::uint16_t newM = (newCid != kNone) ? lst.currentSlotMult(slot) : 0;
+                        if (oldCid == newCid) {
+                            if (newCid != kNone && newM != oldM) {
+                                applyComplexDelta(listId, newCid,
+                                    static_cast<std::int32_t>(newM) - static_cast<std::int32_t>(oldM));
+                            }
+                        } else {
+                            if (oldCid != kNone && oldM != 0) {
+                                applyComplexDelta(listId, oldCid, -static_cast<std::int32_t>(oldM));
+                            }
+                            if (newCid != kNone && newM != 0) {
+                                applyComplexDelta(listId, newCid, static_cast<std::int32_t>(newM));
+                            }
+                        }
+                        if (newM != oldM) {
+                            if (lst.slot_mult.size() <= slot) lst.slot_mult.resize(cap, 0);
+                            lst.slot_mult[slot] = newM;
+                        }
+                    }
+                }
+                slot_cid_[slot] = newCid;
             }
 
             // 2. Update SimpleBondLists.
@@ -1098,6 +1291,30 @@ public:
                     }
                 }
             }
+        }
+        if (hasComplexPairs) {
+            for (const std::uint32_t slot : state.complexMovedSlots()) {
+                if (slot >= slot_cid_.size()) continue;
+                const std::uint32_t oldCid = slot_cid_[slot];
+                const bool alive = state.slotAlive(slot);
+                const std::uint32_t newCid = (alive && state.anySiteBoundAtSlot(slot))
+                    ? state.complexIdAtSlot(slot) : kNone;
+                if (oldCid == newCid) continue;
+                const TypeId t = slot_type_[slot];
+                if (t != kNoType && t < complex_lists_by_type_.size()) {
+                    for (const auto listId : complex_lists_by_type_[t]) {
+                        auto& lst = single_lists_[listId];
+                        const std::uint16_t m = (slot < lst.slot_mult.size()) ? lst.slot_mult[slot] : 0;
+                        if (m != 0) {
+                            if (oldCid != kNone) applyComplexDelta(listId, oldCid, -static_cast<std::int32_t>(m));
+                            if (newCid != kNone) applyComplexDelta(listId, newCid, static_cast<std::int32_t>(m));
+                            else lst.slot_mult[slot] = 0;
+                        }
+                    }
+                }
+                slot_cid_[slot] = newCid;
+            }
+            state.clearComplexMovedSlots();
         }
         state.clearDirtySlots();
     }
@@ -1745,6 +1962,48 @@ private:
         dfs(dfs, 0);
     }
 
+    void applyComplexDelta(std::uint32_t listId, std::uint32_t cid, std::int32_t delta) {
+        auto& lst = single_lists_[listId];
+        if (lst.cid_count.size() <= cid) lst.cid_count.resize(static_cast<std::size_t>(cid) + 1, 0);
+        const std::uint32_t oldC = lst.cid_count[cid];
+        const std::uint32_t newC = static_cast<std::uint32_t>(static_cast<std::int64_t>(oldC) + delta);
+        lst.cid_count[cid] = newC;
+        for (const std::uint32_t pairId : lst.pair_ids) {
+            auto& cp = complex_pairs_[pairId];
+            if (cp.same_list) {
+                cp.pair_sum = cp.pair_sum - static_cast<std::uint64_t>(oldC) * oldC
+                                          + static_cast<std::uint64_t>(newC) * newC;
+            } else {
+                const std::uint32_t otherList = (cp.list0 == listId) ? cp.list1 : cp.list0;
+                const auto& ol = single_lists_[otherList];
+                const std::uint64_t otherC = (cid < ol.cid_count.size()) ? ol.cid_count[cid] : 0;
+                if (otherC != 0) {
+                    cp.pair_sum = static_cast<std::uint64_t>(
+                        static_cast<std::int64_t>(cp.pair_sum) +
+                        static_cast<std::int64_t>(delta) * static_cast<std::int64_t>(otherC));
+                    if (cp.track_active) {
+                        if (oldC == 0 && newC > 0) {
+                            if (cp.active_pos.size() <= cid) cp.active_pos.resize(static_cast<std::size_t>(cid) + 1, kNone);
+                            if (cp.active_pos[cid] == kNone) {
+                                cp.active_pos[cid] = static_cast<std::uint32_t>(cp.active_cids.size());
+                                cp.active_cids.push_back(cid);
+                            }
+                        } else if (oldC > 0 && newC == 0) {
+                            if (cid < cp.active_pos.size() && cp.active_pos[cid] != kNone) {
+                                const std::uint32_t pos = cp.active_pos[cid];
+                                const std::uint32_t backCid = cp.active_cids.back();
+                                cp.active_cids[pos] = backCid;
+                                cp.active_pos[backCid] = pos;
+                                cp.active_cids.pop_back();
+                                cp.active_pos[cid] = kNone;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
     void markSingleListDirty(std::uint32_t listId) {
         if (single_dirty_stamp_[listId] != sync_epoch_) {
             single_dirty_stamp_[listId] = sync_epoch_;
@@ -1774,6 +2033,9 @@ private:
     std::vector<SingleNodeList> single_lists_;
     std::vector<SimpleBondList> bond_lists_;
     std::vector<ConnectedPatternList> connected_lists_;
+    std::vector<ComplexPair> complex_pairs_;
+    std::vector<std::uint32_t> slot_cid_;
+    std::vector<std::vector<std::uint32_t>> complex_lists_by_type_;
     std::vector<std::vector<std::uint32_t>> single_by_type_;
     std::vector<std::vector<std::uint32_t>> single_bound_by_type_;
     std::vector<std::vector<std::vector<std::uint32_t>>> single_by_type_site_;

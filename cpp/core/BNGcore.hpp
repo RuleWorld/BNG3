@@ -11,6 +11,7 @@
 #ifndef BNGCORE_HPP_
 #define BNGCORE_HPP_
 
+#include <atomic>
 #include <cstdint>
 #include <cstring>
 #include <string>
@@ -38,6 +39,7 @@ namespace BNGcore
     // forward declarations for cyclic dependencies
     class State;
     class LabelState;
+    class LabelStateType;
     class NodeType;
     class Node;  
     class PatternGraph;
@@ -162,6 +164,7 @@ namespace BNGcore
 
             // RTTI-free downcast to LabelStateType
             virtual const LabelStateType* asLabelStateType() const noexcept { return nullptr; }
+            virtual const LabelStateType * asExactLabelStateType ( ) const noexcept { return nullptr; }
 
         protected:
             const std::string  type_name;
@@ -194,11 +197,13 @@ namespace BNGcore
             virtual ~LabelStateType ( ) { };            
             // get new state object
             virtual State *  get_state_object ( ) const;
+            virtual const LabelStateType * asExactLabelStateType ( ) const noexcept { return this; }
             // add an allowed label_state to this type  
             bool  add_state ( const std::string & state );
             // check a label_state is valid
             virtual bool  check_state ( const std::string & state ) const;
             virtual const LabelStateType* asLabelStateType() const noexcept { return this; }
+            const std::string & get_default_state ( ) const noexcept { return default_state; }
             
         protected:
             const std::string            default_state;
@@ -213,6 +218,7 @@ namespace BNGcore
         
             // get new state object
             virtual State *  get_state_object ( ) const;
+            virtual const LabelStateType * asExactLabelStateType ( ) const noexcept { return nullptr; }
             State *  get_state_object ( bool bound ) const;              
     };
 
@@ -249,6 +255,7 @@ namespace BNGcore
             // get type
             const StateType &  get_type ( ) const { return *state_type; };
             virtual const LabelState* asLabelState() const noexcept { return nullptr; }
+            virtual bool isExactLabelState() const noexcept { return false; }
             virtual bool isNullState() const noexcept { return false; }
             // modify state
             virtual bool set_state ( const std::string & ) {  return false;  };
@@ -291,6 +298,7 @@ namespace BNGcore
             virtual LabelState * clone ( ) const { return new LabelState(*this); };
             virtual ~LabelState ( ) {};
             const LabelState* asLabelState() const noexcept override { return this; }
+            virtual bool isExactLabelState() const noexcept { return true; }
             // set/modify state
             virtual bool  set_state ( const std::string & _state );   
             // get labels, BNG2 string
@@ -302,6 +310,7 @@ namespace BNGcore
             virtual bool  operator== ( const State & state2 ) const;
             virtual bool  less ( const State & state2 ) const;
             virtual bool  is_wildcard ( ) const;
+            inline const std::string & raw_value ( ) const noexcept { return state; }
             inline bool   equals_same_type ( const LabelState & other ) const
             {
                 if ( is_wildcard_ || other.is_wildcard_ ) return true;
@@ -325,6 +334,7 @@ namespace BNGcore
             BondState ( const BondState & x );
             virtual BondState * clone ( ) const { return new BondState(*this); };
             virtual ~BondState ( ) {};
+            virtual bool isExactLabelState() const noexcept { return false; }
             // get labels, BNG2 string
             virtual std::string  get_label ( ) const;
             virtual std::string  get_BNG2_string ( ) const;
@@ -477,6 +487,72 @@ namespace BNGcore
     ////    
     
     
+    // Compact 24-byte inline-capacity pointer vector (same sizeof as std::vector)
+    // for Node adjacency lists. Stores up to 2 pointers inline with zero heap
+    // allocation (covering 100% of edges_in and ~95% of edges_out: all bonds,
+    // all components, and <=2-site molecules) and spills cleanly to heap.
+    class SmallNodeVector
+    {
+        public:
+            static constexpr uint32_t kInlineCap = 2;
+            using value_type = Node*;
+            using iterator = Node**;
+            using const_iterator = Node* const*;
+
+            SmallNodeVector ( ) noexcept
+              : size_( 0 ), cap_( kInlineCap ) {}
+            ~SmallNodeVector ( )
+            {
+                if ( cap_ > kInlineCap ) delete[] storage_.heap;
+            }
+            SmallNodeVector ( const SmallNodeVector & ) = delete;
+            SmallNodeVector & operator= ( const SmallNodeVector & ) = delete;
+
+            Node **        data  ( ) noexcept       { return cap_ <= kInlineCap ? storage_.inline_buf : storage_.heap; }
+            Node * const * data  ( ) const noexcept { return cap_ <= kInlineCap ? storage_.inline_buf : storage_.heap; }
+            size_t         size  ( ) const noexcept { return size_; }
+            bool           empty ( ) const noexcept { return size_ == 0; }
+            iterator       begin ( ) noexcept       { return data(); }
+            iterator       end   ( ) noexcept       { return data() + size_; }
+            const_iterator begin ( ) const noexcept { return data(); }
+            const_iterator end   ( ) const noexcept { return data() + size_; }
+            Node *&        back  ( ) noexcept       { return data()[size_ - 1]; }
+            Node * const & back  ( ) const noexcept { return data()[size_ - 1]; }
+            Node *&        operator[] ( size_t i ) noexcept       { return data()[i]; }
+            Node * const & operator[] ( size_t i ) const noexcept { return data()[i]; }
+
+            void reserve ( size_t n )
+            {
+                if ( n <= cap_ ) return;
+                grow( n );
+            }
+            void push_back ( Node * v )
+            {
+                if ( size_ == cap_ ) grow( static_cast<size_t>(cap_) * 2 );
+                data()[size_++] = v;
+            }
+            void pop_back ( ) noexcept { --size_; }
+
+        private:
+            void grow ( size_t new_cap )
+            {
+                Node ** nb = new Node*[new_cap];
+                if ( size_ > 0 ) std::memcpy( nb, data(), size_ * sizeof(Node*) );
+                if ( cap_ > kInlineCap ) delete[] storage_.heap;
+                storage_.heap = nb;
+                cap_ = static_cast<uint32_t>(new_cap);
+            }
+
+            uint32_t size_;
+            uint32_t cap_;
+            union Storage {
+                Node *  inline_buf[kInlineCap];
+                Node ** heap;
+            } storage_;
+    };
+
+    using edge_const_iter_t = Node * const *;
+
     // A class that defines graph nodes (i.e. vertices).
     //  Each node contains knows its neighbors, which are stored in an adjacency lists (implemented as sets)s.
 	class Node
@@ -490,7 +566,6 @@ namespace BNGcore
 
 		    // get methods
             const NodeType &  get_type  ( ) const {  return *type;   };
-            State &           get_state ( )       {  return *state;  };
             const State &     get_state ( ) const {  return *state;  };
             int               get_index ( ) const {  return index;   };
             const std::string & get_compartment ( ) const { return compartment_; };
@@ -509,11 +584,11 @@ namespace BNGcore
             size_t  out_degree  ( ) const { return edges_out.size(); };
             // add and delete edges
             void  reserve_edges   ( size_t in_cap, size_t out_cap ) {
-                if ( in_cap > 0 ) edges_in.reserve( in_cap );
-                if ( out_cap > 0 ) edges_out.reserve( out_cap );
+                if ( in_cap > SmallNodeVector::kInlineCap ) edges_in.reserve( in_cap );
+                if ( out_cap > SmallNodeVector::kInlineCap ) edges_out.reserve( out_cap );
             };
-            void  add_edge_in     ( Node * node );
-            void  add_edge_out    ( Node * node );
+            void  add_edge_in     ( Node * node ) { edges_in.push_back( node ); };
+            void  add_edge_out    ( Node * node ) { edges_out.push_back( node ); };
             bool  delete_edge_in  ( Node * node );
             bool  delete_edge_out ( Node * node );
             
@@ -526,6 +601,8 @@ namespace BNGcore
 
             // compare nodes for canonical sorting (compares type, state, and index)
             static bool  less ( const Node * node1, const Node * node2 );
+            // compare nodes by type and state only (for find_canonical_order(false))
+            static bool  less_ignoring_index ( const Node * node1, const Node * node2 );
             // compare nodes for index sorting (compares index only)
             static bool  less_by_index ( const Node * node1, const Node * node2 );
             // validate typing of this node
@@ -541,25 +618,31 @@ namespace BNGcore
                                               int & next_bond ) const;
 
             // get iterators to look at edges
-            node_const_iter_t  edges_in_begin  ( ) const { return edges_in.begin();  };
-            node_const_iter_t  edges_in_end    ( ) const { return edges_in.end();    };
-            node_const_iter_t  edges_out_begin ( ) const { return edges_out.begin(); };
-            node_const_iter_t  edges_out_end   ( ) const { return edges_out.end();   };    
+            edge_const_iter_t  edges_in_begin  ( ) const { return edges_in.begin();  };
+            edge_const_iter_t  edges_in_end    ( ) const { return edges_in.end();    };
+            edge_const_iter_t  edges_out_begin ( ) const { return edges_out.begin(); };
+            edge_const_iter_t  edges_out_end   ( ) const { return edges_out.end();   };
             // find edges
-            node_const_iter_t  find_in_edge    ( Node * node ) const;  
-            node_const_iter_t  find_out_edge   ( Node * node ) const;  
+            edge_const_iter_t  find_in_edge    ( Node * node ) const;
+            edge_const_iter_t  find_out_edge   ( Node * node ) const;
 		protected:
 		private:
+            enum class StateStorage : uint8_t { OwnedHeap = 0, SharedStatic = 1, InlineLabel = 2 };
+            void destroy_state ( ) noexcept;
+            void assign_state_from ( const State & src );
+
 		    // members
-            const NodeType      * const type;
-            State               * state;
-            node_container_t    edges_in;
-            node_container_t    edges_out;
-		    mutable int         index;
-            std::string         compartment_;
-            std::string         labelTag_;  // component tag label (e.g., "1" from %1)
-            bool                explicitStateWildcard_ = false;  // explicit '~?' in pattern
-            bool                requireAnyBond_ = false;         // molecule-level '!+' wildcard
+            const NodeType       * const type;
+            State                * state = nullptr;
+            SmallNodeVector        edges_in;
+            SmallNodeVector        edges_out;
+            alignas(LabelState) unsigned char inline_label_buf_[sizeof(LabelState)];
+		    mutable int            index;
+            std::string            compartment_;
+            std::string            labelTag_;  // component tag label (e.g., "1" from %1)
+            StateStorage           state_storage_ = StateStorage::SharedStatic;
+            bool                   explicitStateWildcard_ = false;  // explicit '~?' in pattern
+            bool                   requireAnyBond_ = false;         // molecule-level '!+' wildcard
 	};
 
 
@@ -567,6 +650,138 @@ namespace BNGcore
     //////////////////
     // PatternGraph //
     //////////////////
+
+    // Fast 3-way string comparison with 1-byte first-character early exit.
+    inline int compare_strings_fast ( const std::string & a, const std::string & b ) noexcept
+    {
+        const size_t na = a.size();
+        const size_t nb = b.size();
+        if ( na > 0 && nb > 0 )
+        {
+            const unsigned char ca = static_cast<unsigned char>(a[0]);
+            const unsigned char cb = static_cast<unsigned char>(b[0]);
+            if ( ca != cb ) return (ca < cb) ? -1 : 1;
+            if ( na == 1 && nb == 1 ) return 0;
+        }
+        return a.compare( b );
+    }
+
+    // Strict 3-way NodeType comparison (pointer identity + name + parent type).
+    inline int compare_node_types_strict ( const NodeType & a, const NodeType & b )
+    {
+        if ( &a == &b ) return 0;
+        const int nameCmp = compare_strings_fast( a.get_type_name(), b.get_type_name() );
+        if ( nameCmp != 0 ) return nameCmp;
+        const bool aHasParent = a.has_parent_type();
+        const bool bHasParent = b.has_parent_type();
+        if ( aHasParent != bHasParent ) return aHasParent ? 1 : -1;
+        if ( aHasParent )
+        {
+            const auto & aParent = a.get_parent_type();
+            const auto & bParent = b.get_parent_type();
+            if ( &aParent != &bParent )
+            {
+                const int pCmp = compare_strings_fast( aParent.get_type_name(), bParent.get_type_name() );
+                if ( pCmp != 0 ) return pCmp;
+            }
+        }
+        return 0;
+    }
+
+    // Strict 3-way State comparison (pointer identity + direct LabelState/BondState
+    // fast path without double virtual State::less() dispatch).
+    inline int compare_states_strict ( const State & a, const State & b )
+    {
+        if ( &a == &b ) return 0;
+        if ( const LabelState * la = a.asLabelState() )
+        {
+            if ( const LabelState * lb = b.asLabelState() )
+            {
+                if ( &la->get_type() == &lb->get_type() )
+                {
+                    return compare_strings_fast( la->raw_value(), lb->raw_value() );
+                }
+            }
+        }
+        if ( a.less( b ) ) return -1;
+        if ( b.less( a ) ) return 1;
+        return 0;
+    }
+
+    // Lazy, thread-safe structural index for target PatternGraphs used by
+    // UllmannSGIso and ReactionRule pre-filtering. Caches only immutable node
+    // type hashes, graph degrees, node indices, and lazy bitset adjacency; never
+    // caches mutable Node::state or compartment values. Invalidated on any
+    // PatternGraph structural mutation.
+    struct PatternGraphMatchIndex
+    {
+        struct NodeEntry
+        {
+            const Node *     node;
+            const NodeType * type;
+            uint32_t         b_idx;
+            uint16_t         in_deg;
+            uint16_t         out_deg;
+        };
+        struct TypeBucket
+        {
+            uint64_t         type_hash;
+            const NodeType * uniform_type; // non-null if all entries in [start,end) share this exact NodeType*
+            uint32_t         start;
+            uint32_t         end;
+            uint32_t         mol_count;
+        };
+        struct AdjBits
+        {
+            size_t                  nWords = 0;
+            size_t                  half_words = 0;
+            std::vector<uint64_t>   bits; // [0..half_words) = out_bits, [half_words..2*half_words) = in_bits
+            const uint64_t * out_data ( ) const noexcept { return bits.data(); }
+            const uint64_t * in_data  ( ) const noexcept { return bits.data() + half_words; }
+        };
+
+        std::vector<NodeEntry>           entries;
+        std::vector<TypeBucket>          buckets;
+        int32_t                          bond_bucket_idx = -1;
+        mutable std::atomic<AdjBits*>    adj_bits{ nullptr };
+
+        PatternGraphMatchIndex ( ) = default;
+        PatternGraphMatchIndex ( const PatternGraphMatchIndex & ) = delete;
+        PatternGraphMatchIndex & operator= ( const PatternGraphMatchIndex & ) = delete;
+        ~PatternGraphMatchIndex ( )
+        {
+            delete adj_bits.load( std::memory_order_relaxed );
+        }
+
+        const TypeBucket * find_bucket ( uint64_t type_hash ) const noexcept
+        {
+            const size_t n = buckets.size();
+            if ( n <= 12 )
+            {
+                for ( size_t i = 0; i < n; ++i )
+                {
+                    const uint64_t h = buckets[i].type_hash;
+                    if ( h == type_hash ) return &buckets[i];
+                    if ( h > type_hash ) return nullptr;
+                }
+                return nullptr;
+            }
+            size_t lo = 0;
+            size_t hi = n;
+            while ( lo < hi )
+            {
+                const size_t mid = lo + ( (hi - lo) >> 1 );
+                const uint64_t h = buckets[mid].type_hash;
+                if ( h == type_hash ) return &buckets[mid];
+                if ( h < type_hash ) lo = mid + 1;
+                else hi = mid;
+            }
+            return nullptr;
+        }
+
+        const AdjBits & ensure_adjacency ( const node_container_t & gb_nodes ) const;
+    };
+
 	class PatternGraph
 	{
 		public:
@@ -620,6 +835,10 @@ namespace BNGcore
             void   print ( ) const;
             // compute a structural fingerprint invariant to node ordering
             std::string computeFingerprint ( ) const;
+            // True when Nauty canonical labeling is a complete structural isomorphism
+            // invariant (no rawString_ override and no edges between nodes sharing
+            // the same strict NodeType color class, as in all BioNetGen species graphs).
+            bool has_nauty_complete_label ( ) const noexcept;
             
             // direct access to nodes (careful!!)
             node_iter_t        begin ( ) {  return nodes.begin();  };
@@ -630,6 +849,11 @@ namespace BNGcore
             size_t             size  ( ) const {  return nodes.size();   };
             bool               empty ( ) const {  return nodes.empty();  };
             const node_container_t & node_vector ( ) const { return nodes; };
+            // Lazy, thread-safe structural index for fast subgraph matching.
+            const PatternGraphMatchIndex & match_index ( ) const;
+            // Globally unique monotonic version bumped on construction and every mutation
+            // (enables ABA-free thread-local pattern matcher caching).
+            uint64_t structure_version ( ) const noexcept { return structure_version_; };
 
 		    // gather nodes for molecule and species deletions
 		    void  gather_subtree   ( Node * curr_node, node_container_t & visited, node_container_t & bonds );
@@ -660,12 +884,23 @@ namespace BNGcore
             Map * copy_from_source ( const PatternGraph & source );		    
 		    // find canonical ordering of the graph nodes (this info stored internal to nodes)
 		    void  find_canonical_order ( bool preserve_prior_order ) const;
+            // build and cache canonical label directly into `label`
+            void  build_canonical_label ( bool preserve_prior_order ) const;
+            static uint64_t next_structure_version ( ) noexcept;
+            void  invalidate_match_index ( ) noexcept
+            {
+                structure_version_ = next_structure_version();
+                PatternGraphMatchIndex * old = match_index_.exchange( nullptr, std::memory_order_acq_rel );
+                delete old;
+            }
 
 		    // members
             node_container_t     nodes;
             mutable std::string  label;
             mutable bool         canonical_flag;
             std::string          rawString_;  // raw string for species loaded from .net files
+            uint64_t             structure_version_{ next_structure_version() };
+            mutable std::atomic<PatternGraphMatchIndex*> match_index_{ nullptr };
 
 		private:
 		    // members
@@ -1015,40 +1250,42 @@ namespace BNGcore
     ////
 
 
-    // define some useful static objects
-    
-    // define some common strings
-    static const std::string NULL_STRING = std::string("");
-    static const std::string BOUND_STRING = std::string("+");
-    static const std::string UNBOUND_STRING = std::string("-");
-    static const std::string WILDCARD_STRING = std::string("?");
+    // Global singleton type and state constants (defined once in NodeType.cpp).
+    // Sharing a single process-wide address across all translation units ensures
+    // O(1) pointer-identity fast paths succeed for BondType, BondStateType,
+    // NullStateType, BOUND_STATE, UNBOUND_STATE, and ancestor NodeTypes.
 
-    // instantiate ancestor state types
-    static StateType  LABEL_STATE_TYPE   = StateType ( "Label" );
-    static StateType  COUNTER_STATE_TYPE = StateType ( "Counter" );
+    // Common strings
+    extern const std::string NULL_STRING;
+    extern const std::string BOUND_STRING;
+    extern const std::string UNBOUND_STRING;
+    extern const std::string WILDCARD_STRING;
 
-    // create state types for Null and Bonds  
-    static NullStateType  NULL_STATE_TYPE = NullStateType ( );
-    static BondStateType  BOND_STATE_TYPE = BondStateType ( );
+    // Ancestor state types
+    extern StateType  LABEL_STATE_TYPE;
+    extern StateType  COUNTER_STATE_TYPE;
 
-    // declare static states for bound and unbound states
-    static BondState  UNBOUND_STATE = BondState ( BOND_STATE_TYPE, UNBOUND_STRING );
-    static BondState  BOUND_STATE   = BondState ( BOND_STATE_TYPE, BOUND_STRING );
+    // State types for Null and Bonds
+    extern NullStateType  NULL_STATE_TYPE;
+    extern BondStateType  BOND_STATE_TYPE;
 
-    // instantiate ancestor node types for each category
-    static NodeType  ENTITY_NODE_TYPE = NodeType ( "Entity", NULL_STATE_TYPE );
+    // Singleton states for bound and unbound bonds
+    extern BondState  UNBOUND_STATE;
+    extern BondState  BOUND_STATE;
+
+    // Ancestor node types for each category
+    extern NodeType  ENTITY_NODE_TYPE;
     // Component node type: a child of ENTITY_NODE_TYPE, used to distinguish
     // component nodes from molecule nodes during subgraph matching.  Without
     // this, a component whose name collides with a molecule name (e.g. the
     // component "CDKN1A" on molecule CCNE vs. the molecule "CDKN1A") would
     // be treated as matchable, producing wrong observable groups.
-    static NodeType  COMPONENT_NODE_TYPE = NodeType ( "Component", ENTITY_NODE_TYPE, NULL_STATE_TYPE );
-    static NodeType  LINK_NODE_TYPE   = NodeType ( "Link", NULL_STATE_TYPE );
-    
-    // create static BondTyping object
-    static BondNodeFunction  BOND_TYPING_FCN;    
-    // instantiate static bond node type
-    static BondType  BOND_NODE_TYPE = BondType ( BOND_TYPING_FCN );
+    extern NodeType  COMPONENT_NODE_TYPE;
+    extern NodeType  LINK_NODE_TYPE;
+
+    // Bond typing object and bond node type
+    extern BondNodeFunction  BOND_TYPING_FCN;
+    extern BondType  BOND_NODE_TYPE;
 
     ////
     ////

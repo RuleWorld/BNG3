@@ -307,132 +307,9 @@ UllmannSGIso::materialize_map ( ) const
 void
 UllmannSGIso::build_gb_adjacency ( )
 {
-    const auto & gb_nodes = Gb_ptr->node_vector();
-    const size_t total_words = pb * nWords;
-    if ( gb_out_bits.size() < total_words ) gb_out_bits.resize( total_words );
-    if ( gb_in_bits.size() < total_words ) gb_in_bits.resize( total_words );
-
-    // Compute union of active target nodes across all rows of M_bits.
-    // Only nodes in active_b_words can ever be queried during refinement.
-    active_b_words.assign( nWords, 0ULL );
-    const uint64_t * m_data = M_bits.data();
-    if ( nWords == 1 )
-    {
-        uint64_t active = 0;
-        for ( size_t i = 0; i < pa; ++i ) active |= m_data[i];
-        active_b_words[0] = active;
-    }
-    else
-    {
-        for ( size_t i = 0; i < pa; ++i )
-        {
-            const uint64_t * row = m_data + i * nWords;
-            for ( size_t w = 0; w < nWords; ++w ) active_b_words[w] |= row[w];
-        }
-    }
-
-    // Fast read-only O(1) Node* -> b lookup when Gb's Node::index values are
-    // unique in [0, pb-1] (true for canonicalized SpeciesList graphs).
-    // Never mutates Node::index, keeping const PatternGraph& 100% thread-safe.
-    constexpr size_t kCanonStackMax = 128;
-    int canon_stack[kCanonStackMax];
-    std::vector<int> canon_heap;
-    int * canon_to_b = canon_stack;
-    if ( pb > kCanonStackMax )
-    {
-        canon_heap.resize( pb );
-        canon_to_b = canon_heap.data();
-    }
-    std::memset( canon_to_b, -1, pb * sizeof(int) );
-    bool dense_canon = true;
-    for ( size_t b = 0; b < pb; ++b )
-    {
-        const int ci = gb_nodes[b]->get_index();
-        if ( ci < 0 || static_cast<size_t>(ci) >= pb || canon_to_b[ci] != -1 )
-        {
-            dense_canon = false;
-            break;
-        }
-        canon_to_b[ci] = static_cast<int>(b);
-    }
-
-    auto populate_active = [&]( auto && find_idx ) {
-        if ( nWords == 1 )
-        {
-            uint64_t * out_arr = gb_out_bits.data();
-            uint64_t * in_arr = gb_in_bits.data();
-            uint64_t rem = active_b_words[0];
-            while ( rem )
-            {
-                const unsigned b = ctz64( rem );
-                rem &= rem - 1;
-                const Node * node_b = gb_nodes[b];
-                uint64_t ob = 0;
-                for ( auto it = node_b->edges_out_begin(); it != node_b->edges_out_end(); ++it )
-                {
-                    const int idx = find_idx( *it );
-                    if ( idx >= 0 ) ob |= (1ULL << static_cast<unsigned>(idx));
-                }
-                uint64_t ib = 0;
-                for ( auto it = node_b->edges_in_begin(); it != node_b->edges_in_end(); ++it )
-                {
-                    const int idx = find_idx( *it );
-                    if ( idx >= 0 ) ib |= (1ULL << static_cast<unsigned>(idx));
-                }
-                out_arr[b] = ob;
-                in_arr[b] = ib;
-            }
-        }
-        else
-        {
-            uint64_t * out_base = gb_out_bits.data();
-            uint64_t * in_base = gb_in_bits.data();
-            for ( size_t w = 0; w < nWords; ++w )
-            {
-                uint64_t rem = active_b_words[w];
-                while ( rem )
-                {
-                    const unsigned bit = ctz64( rem );
-                    rem &= rem - 1;
-                    const size_t b = (w << 6) + bit;
-                    const Node * node_b = gb_nodes[b];
-                    uint64_t * out_row = out_base + b * nWords;
-                    uint64_t * in_row = in_base + b * nWords;
-                    std::memset( out_row, 0, nWords * sizeof(uint64_t) );
-                    std::memset( in_row, 0, nWords * sizeof(uint64_t) );
-                    for ( auto it = node_b->edges_out_begin(); it != node_b->edges_out_end(); ++it )
-                    {
-                        const int idx = find_idx( *it );
-                        if ( idx >= 0 )
-                            out_row[static_cast<size_t>(idx) >> 6] |= (1ULL << (static_cast<size_t>(idx) & 63));
-                    }
-                    for ( auto it = node_b->edges_in_begin(); it != node_b->edges_in_end(); ++it )
-                    {
-                        const int idx = find_idx( *it );
-                        if ( idx >= 0 )
-                            in_row[static_cast<size_t>(idx) >> 6] |= (1ULL << (static_cast<size_t>(idx) & 63));
-                    }
-                }
-            }
-        }
-    };
-
-    if ( dense_canon )
-    {
-        populate_active( [&]( const Node * nb ) -> int {
-            const int ci = nb->get_index();
-            if ( ci < 0 || static_cast<size_t>(ci) >= pb ) return -1;
-            const int b = canon_to_b[ci];
-            return (b >= 0 && gb_nodes[static_cast<size_t>(b)] == nb) ? b : -1;
-        } );
-    }
-    else
-    {
-        const NodeIndexLookup gb_lookup( gb_nodes );
-        populate_active( [&]( const Node * nb ) -> int {
-            return gb_lookup.find( nb );
-        } );
-    }
+    const auto & adj = Gb_ptr->match_index().ensure_adjacency( Gb_ptr->node_vector() );
+    gb_out_bits_ptr = adj.out_data();
+    gb_in_bits_ptr = adj.in_data();
 }
 
 bool
@@ -441,11 +318,14 @@ UllmannSGIso::build_M0 ( )
     if ( Gb_ptr == nullptr || pb == 0 ) return false;
 
     build_ga_metadata();
-    const auto & gb_nodes = Gb_ptr->node_vector();
+    const auto & gidx = Gb_ptr->match_index();
 
     const size_t mat_words = pa * nWords;
     if ( M_bits.size() < mat_words ) M_bits.resize( mat_words );
-    std::memset( M_bits.data(), 0, mat_words * sizeof(uint64_t) );
+    if ( nWords > 1 )
+    {
+        std::memset( M_bits.data(), 0, mat_words * sizeof(uint64_t) );
+    }
 
     auto find_constraint = [&]( size_t row_idx ) -> const Node * {
         for ( const auto & c : constraints_ )
@@ -454,6 +334,9 @@ UllmannSGIso::build_M0 ( )
         }
         return nullptr;
     };
+
+    const auto * entries = gidx.entries.data();
+    const bool single_word = (nWords == 1);
 
     auto fill_row = [&]( size_t i ) -> bool {
         const Node * node_a = rowOrder[i];
@@ -464,7 +347,13 @@ UllmannSGIso::build_M0 ( )
         const StateType * state_type_a = row_state_type[i];
         const uint8_t match_kind = row_match_kind[i];
         const LabelState * label_state_a = row_label_state[i];
-        uint64_t * row_bits = M_bits.data() + i * nWords;
+
+        const auto * bucket = gidx.find_bucket( type_hash_a );
+        if ( bucket == nullptr ) return false;
+
+        const uint32_t start = bucket->start;
+        const uint32_t end = bucket->end;
+        const bool uniform_same_type = (bucket->uniform_type == type_a);
 
         auto node_matches = [&]( const Node * node_b ) -> bool {
             if ( match_kind == 1 )
@@ -474,6 +363,7 @@ UllmannSGIso::build_M0 ( )
             else if ( match_kind == 2 )
             {
                 const State & sb = node_b->get_state();
+                if ( &sb == label_state_a ) return true;
                 if ( &sb.get_type() == state_type_a )
                     return label_state_a->equals_same_type( static_cast<const LabelState &>(sb) );
             }
@@ -484,39 +374,133 @@ UllmannSGIso::build_M0 ( )
         {
             if ( const Node * pinned = find_constraint( i ) )
             {
-                for ( size_t b = 0; b < pb; ++b )
+                for ( uint32_t k = start; k < end; ++k )
                 {
-                    if ( gb_nodes[b] != pinned ) continue;
-                    const Node * node_b = pinned;
-                    if ( in_deg_a > node_b->in_degree() || required_out_deg_a > node_b->out_degree() )
+                    const auto & ent = entries[k];
+                    if ( ent.node != pinned ) continue;
+                    if ( in_deg_a > ent.in_deg || required_out_deg_a > ent.out_deg )
                         return false;
-                    const NodeType * type_b = &node_b->get_type();
-                    if ( type_b != type_a &&
-                         (type_b->type_hash() != type_hash_a || !type_a->equals_slow( *type_b )) )
+                    if ( !uniform_same_type && ent.type != type_a && !type_a->equals_slow( *ent.type ) )
                         return false;
-                    if ( !node_matches( node_b ) )
+                    if ( !node_matches( pinned ) )
                         return false;
-                    row_bits[b >> 6] |= (1ULL << (b & 63));
+                    const uint32_t b = ent.b_idx;
+                    if ( single_word )
+                        M_bits[i] = (1ULL << b);
+                    else
+                        M_bits[i * nWords + (b >> 6)] |= (1ULL << (b & 63));
                     return true;
                 }
                 return false;
             }
         }
 
-        bool any_match = false;
-        for ( size_t b = 0; b < pb; ++b )
+        if ( single_word )
         {
-            const Node * node_b = gb_nodes[b];
-            if ( in_deg_a > node_b->in_degree() || required_out_deg_a > node_b->out_degree() )
-                continue;
-
-            const NodeType * type_b = &node_b->get_type();
-            if ( type_b != type_a &&
-                 (type_b->type_hash() != type_hash_a || !type_a->equals_slow( *type_b )) )
-                continue;
-
-            if ( node_matches( node_b ) )
+            uint64_t mask = 0;
+            if ( uniform_same_type )
             {
+                if ( match_kind == 1 )
+                {
+                    for ( uint32_t k = start; k < end; ++k )
+                    {
+                        const auto & ent = entries[k];
+                        if ( in_deg_a > ent.in_deg || required_out_deg_a > ent.out_deg )
+                            continue;
+                        if ( &ent.node->get_state().get_type() == state_type_a ||
+                             node_a->matches_without_type_check( *ent.node ) )
+                        {
+                            mask |= (1ULL << ent.b_idx);
+                        }
+                    }
+                }
+                else if ( match_kind == 2 )
+                {
+                    if ( label_state_a == &BOUND_STATE || label_state_a == &UNBOUND_STATE )
+                    {
+                        const State * other_bond = (label_state_a == &BOUND_STATE)
+                            ? static_cast<const State*>(&UNBOUND_STATE)
+                            : static_cast<const State*>(&BOUND_STATE);
+                        for ( uint32_t k = start; k < end; ++k )
+                        {
+                            const auto & ent = entries[k];
+                            if ( in_deg_a > ent.in_deg || required_out_deg_a > ent.out_deg )
+                                continue;
+                            const State & sb = ent.node->get_state();
+                            if ( &sb == label_state_a )
+                            {
+                                mask |= (1ULL << ent.b_idx);
+                            }
+                            else if ( &sb != other_bond )
+                            {
+                                if ( (&sb.get_type() == state_type_a)
+                                     ? label_state_a->equals_same_type( static_cast<const LabelState &>(sb) )
+                                     : node_a->matches_without_type_check( *ent.node ) )
+                                {
+                                    mask |= (1ULL << ent.b_idx);
+                                }
+                            }
+                        }
+                    }
+                    else
+                    {
+                        for ( uint32_t k = start; k < end; ++k )
+                        {
+                            const auto & ent = entries[k];
+                            if ( in_deg_a > ent.in_deg || required_out_deg_a > ent.out_deg )
+                                continue;
+                            const State & sb = ent.node->get_state();
+                            if ( &sb == label_state_a ||
+                                 ((&sb.get_type() == state_type_a)
+                                  ? label_state_a->equals_same_type( static_cast<const LabelState &>(sb) )
+                                  : node_a->matches_without_type_check( *ent.node )) )
+                            {
+                                mask |= (1ULL << ent.b_idx);
+                            }
+                        }
+                    }
+                }
+                else
+                {
+                    for ( uint32_t k = start; k < end; ++k )
+                    {
+                        const auto & ent = entries[k];
+                        if ( in_deg_a > ent.in_deg || required_out_deg_a > ent.out_deg )
+                            continue;
+                        if ( node_a->matches_without_type_check( *ent.node ) )
+                            mask |= (1ULL << ent.b_idx);
+                    }
+                }
+            }
+            else
+            {
+                for ( uint32_t k = start; k < end; ++k )
+                {
+                    const auto & ent = entries[k];
+                    if ( in_deg_a > ent.in_deg || required_out_deg_a > ent.out_deg )
+                        continue;
+                    if ( ent.type != type_a && !type_a->equals_slow( *ent.type ) )
+                        continue;
+                    if ( node_matches( ent.node ) )
+                        mask |= (1ULL << ent.b_idx);
+                }
+            }
+            M_bits[i] = mask;
+            return mask != 0;
+        }
+
+        uint64_t * row_bits = M_bits.data() + i * nWords;
+        bool any_match = false;
+        for ( uint32_t k = start; k < end; ++k )
+        {
+            const auto & ent = entries[k];
+            if ( in_deg_a > ent.in_deg || required_out_deg_a > ent.out_deg )
+                continue;
+            if ( !uniform_same_type && ent.type != type_a && !type_a->equals_slow( *ent.type ) )
+                continue;
+            if ( node_matches( ent.node ) )
+            {
+                const uint32_t b = ent.b_idx;
                 row_bits[b >> 6] |= (1ULL << (b & 63));
                 any_match = true;
             }
@@ -550,8 +534,8 @@ bool
 UllmannSGIso::refine_M_1w ( int seed_row )
 {
     uint64_t * rows = M_bits.data();
-    const uint64_t * out_bits = gb_out_bits.data();
-    const uint64_t * in_bits = gb_in_bits.data();
+    const uint64_t * out_bits = gb_out_bits_ptr;
+    const uint64_t * in_bits = gb_in_bits_ptr;
 
     if ( pa <= 64 )
     {
@@ -743,8 +727,8 @@ bool
 UllmannSGIso::refine_M_mw ( int seed_row )
 {
     uint64_t * rows = M_bits.data();
-    const uint64_t * out_bits = gb_out_bits.data();
-    const uint64_t * in_bits = gb_in_bits.data();
+    const uint64_t * out_bits = gb_out_bits_ptr;
+    const uint64_t * in_bits = gb_in_bits_ptr;
 
     auto find_singleton = [this]( const uint64_t * r ) -> int {
         int found = -1;

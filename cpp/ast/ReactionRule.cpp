@@ -2025,6 +2025,8 @@ struct ReactionRule::ExecutionState::Impl {
     bool synthesisApplied = false;
     std::size_t lastSpeciesListCapacity = 0;
     std::vector<std::size_t> lastProcessedInIteration;
+    std::vector<std::uint32_t> alreadySearchedEpoch;
+    std::uint32_t searchEpoch = 0;
     std::unique_ptr<ReactionRule> reverseRule;
     std::unique_ptr<ExecutionState> reverseState;
 };
@@ -3387,12 +3389,23 @@ std::vector<ReactionRule::EmbeddingResult> ReactionRule::findEmbeddingsForSpecie
     const auto& plan = patternCache_->reactantMatchPlans.at(patternIndex);
     const bool debug = std::getenv("BNG_DEBUG_EMBEDDINGS") != nullptr;
 
-    // Build flat bitset of species already in cache to avoid re-searching them
-    std::vector<unsigned char> alreadySearched(speciesList.size(), 0);
+    // Reuse epoch-stamped searched-species array to avoid O(speciesList.size())
+    // allocation and zero-fill on every findEmbeddingsForSpecies call.
+    if (execution.alreadySearchedEpoch.size() < speciesList.size()) {
+        execution.alreadySearchedEpoch.resize(speciesList.size(), 0);
+    }
+    if (++execution.searchEpoch == 0) {
+        std::fill(execution.alreadySearchedEpoch.begin(),
+                  execution.alreadySearchedEpoch.end(), 0);
+        execution.searchEpoch = 1;
+    }
+    const std::uint32_t curEpoch = execution.searchEpoch;
+    auto* epochArr = execution.alreadySearchedEpoch.data();
+    const std::size_t epochLen = execution.alreadySearchedEpoch.size();
     if (patternIndex < execution.patternMatches.size()) {
         for (const auto& existing : execution.patternMatches[patternIndex]) {
-            if (existing.speciesIndex < alreadySearched.size()) {
-                alreadySearched[existing.speciesIndex] = 1;
+            if (existing.speciesIndex < epochLen) {
+                epochArr[existing.speciesIndex] = curEpoch;
             }
         }
     }
@@ -3404,11 +3417,14 @@ std::vector<ReactionRule::EmbeddingResult> ReactionRule::findEmbeddingsForSpecie
     const bool hasPreFilter =
         !patternMoleculeReqs.empty() || needsAnyBoundBond || !requiredStatefulComps.empty();
 
-    std::vector<std::size_t> sortedCandidates(candidateSpecies.begin(), candidateSpecies.end());
-    std::sort(sortedCandidates.begin(), sortedCandidates.end());
-
-    std::vector<std::size_t> molCounts(patternMoleculeReqs.size(), 0);
-    std::vector<unsigned char> compMatched(requiredStatefulComps.size(), 0);
+    std::vector<std::size_t> sortedCandidatesStorage;
+    const std::vector<std::size_t>* sortedCandidatesPtr = &candidateSpecies;
+    if (!std::is_sorted(candidateSpecies.begin(), candidateSpecies.end())) {
+        sortedCandidatesStorage.assign(candidateSpecies.begin(), candidateSpecies.end());
+        std::sort(sortedCandidatesStorage.begin(), sortedCandidatesStorage.end());
+        sortedCandidatesPtr = &sortedCandidatesStorage;
+    }
+    const auto& sortedCandidates = *sortedCandidatesPtr;
 
     // Precompute rule/pattern-constant flags outside the species loop.
     const bool speciesLevelTransport = reactantPattern.isCompartmentPrefix() &&
@@ -3562,10 +3578,10 @@ std::vector<ReactionRule::EmbeddingResult> ReactionRule::findEmbeddingsForSpecie
 
         // Skip species that have already been searched in previous iterations
         // (or repeated entries in candidateSpecies).
-        if (alreadySearched[speciesIndex]) {
+        if (epochArr[speciesIndex] == curEpoch) {
             continue;
         }
-        alreadySearched[speciesIndex] = 1;
+        epochArr[speciesIndex] = curEpoch;
 
         // Apply include/exclude reactant filters
         const auto& speciesObj = speciesList.get(speciesIndex);
@@ -3584,78 +3600,94 @@ std::vector<ReactionRule::EmbeddingResult> ReactionRule::findEmbeddingsForSpecie
             continue;
         }
 
-        // Single-pass structural pre-filter: check required molecule counts,
-        // bound-bond counts, and concrete component states before running UllmannSGIso.
+        // Indexed structural pre-filter using targetGraph.match_index():
+        // O(requirements) bucket lookups instead of scanning every node of targetGraph.
         const auto& targetGraph = candidateGraph.getGraph();
         if (!targetGraph.empty() && hasPreFilter) {
-            std::fill(molCounts.begin(), molCounts.end(), 0);
-            std::fill(compMatched.begin(), compMatched.end(), 0);
-            std::size_t targetBoundBonds = 0;
-            std::size_t compsRemaining = requiredStatefulComps.size();
-            std::size_t molReqsRemaining = patternMoleculeReqs.size();
-            for (const BNGcore::Node* tNode : targetGraph.node_vector()) {
-                const BNGcore::NodeType* tt = &tNode->get_type();
-                if (tt->is_bond_type()) {
-                    if (targetBoundBonds < minBoundBondsNeeded) {
-                        const auto& st = tNode->get_state();
-                        const bool isBound = (&st.get_type() == &BNGcore::BOND_STATE_TYPE)
-                            ? static_cast<const BNGcore::LabelState&>(st).equals_same_type(BNGcore::BOUND_STATE)
-                            : (st == BNGcore::BOUND_STATE);
-                        if (isBound) {
-                            ++targetBoundBonds;
-                            if (compsRemaining == 0 && molReqsRemaining == 0 &&
-                                targetBoundBonds >= minBoundBondsNeeded) {
-                                break;
-                            }
-                        }
+            const auto& gidx = targetGraph.match_index();
+            const auto* entries = gidx.entries.data();
+            bool prefilterOk = true;
+
+            // 1. Required molecule counts (O(log K) bucket lookup per distinct molecule type).
+            for (const auto& req : patternMoleculeReqs) {
+                const auto* bucket = gidx.find_bucket(req.typeHash);
+                if (bucket == nullptr || bucket->mol_count < req.needed) {
+                    prefilterOk = false;
+                    break;
+                }
+                if (bucket->uniform_type == req.type && !req.type->is_bond_type()) {
+                    // Uniform bucket: bucket->mol_count is already the exact count of req.type molecules.
+                    continue;
+                }
+                std::size_t matched = 0;
+                for (uint32_t k = bucket->start; k < bucket->end; ++k) {
+                    const auto& ent = entries[k];
+                    if (ent.in_deg != 0) continue;
+                    const BNGcore::NodeType* tt = ent.type;
+                    if (tt->is_bond_type()) continue;
+                    if (req.type == tt || req.type->equals_slow(*tt)) {
+                        if (++matched >= req.needed) break;
                     }
-                } else if (tNode->in_degree() == 0) {
-                    if (molReqsRemaining > 0) {
-                        const uint64_t tHash = tt->type_hash();
-                        for (std::size_t m = 0; m < patternMoleculeReqs.size(); ++m) {
-                            if (molCounts[m] < patternMoleculeReqs[m].needed &&
-                                (patternMoleculeReqs[m].type == tt ||
-                                 (patternMoleculeReqs[m].typeHash == tHash &&
-                                  patternMoleculeReqs[m].type->equals_slow(*tt)))) {
-                                ++molCounts[m];
-                                if (molCounts[m] == patternMoleculeReqs[m].needed) {
-                                    --molReqsRemaining;
-                                    if (compsRemaining == 0 && molReqsRemaining == 0 &&
-                                        targetBoundBonds >= minBoundBondsNeeded) {
-                                        goto prefilter_passed;
-                                    }
-                                }
-                                break;
-                            }
-                        }
+                }
+                if (matched < req.needed) {
+                    prefilterOk = false;
+                    break;
+                }
+            }
+            if (!prefilterOk) continue;
+
+            // 2. Required bound-bond count (scans only the bond-type bucket).
+            if (minBoundBondsNeeded > 0) {
+                if (gidx.bond_bucket_idx < 0) continue;
+                const auto& bbucket = gidx.buckets[static_cast<std::size_t>(gidx.bond_bucket_idx)];
+                if (static_cast<std::size_t>(bbucket.end - bbucket.start) < minBoundBondsNeeded) {
+                    continue;
+                }
+                std::size_t targetBoundBonds = 0;
+                for (uint32_t k = bbucket.start; k < bbucket.end; ++k) {
+                    const auto& st = entries[k].node->get_state();
+                    const bool isBound = (&st == &BNGcore::BOUND_STATE) ||
+                        ((&st != &BNGcore::UNBOUND_STATE) &&
+                         ((&st.get_type() == &BNGcore::BOND_STATE_TYPE)
+                              ? static_cast<const BNGcore::LabelState&>(st).equals_same_type(BNGcore::BOUND_STATE)
+                              : (st == BNGcore::BOUND_STATE)));
+                    if (isBound) {
+                        if (++targetBoundBonds >= minBoundBondsNeeded) break;
                     }
-                } else if (compsRemaining > 0) {
-                    const uint64_t tHash = tt->type_hash();
-                    for (std::size_t c = 0; c < requiredStatefulComps.size(); ++c) {
-                        if (compMatched[c]) continue;
-                        const auto& req = requiredStatefulComps[c];
-                        if (req.type == tt || (req.typeHash == tHash && req.type->equals_slow(*tt))) {
-                            const auto& ts = tNode->get_state();
-                            const bool stEq = (req.labelState != nullptr && &ts.get_type() == req.stateType)
-                                ? req.labelState->equals_same_type(static_cast<const BNGcore::LabelState&>(ts))
-                                : (req.node->get_state() == ts);
-                            if (stEq) {
-                                compMatched[c] = 1;
-                                --compsRemaining;
-                                if (compsRemaining == 0 && molReqsRemaining == 0 &&
-                                    targetBoundBonds >= minBoundBondsNeeded) {
-                                    goto prefilter_passed;
-                                }
-                            }
+                }
+                if (targetBoundBonds < minBoundBondsNeeded) continue;
+            }
+
+            // 3. Required concrete component states (scans only each component type's bucket).
+            for (const auto& req : requiredStatefulComps) {
+                const auto* bucket = gidx.find_bucket(req.typeHash);
+                if (bucket == nullptr) {
+                    prefilterOk = false;
+                    break;
+                }
+                bool found = false;
+                const bool uniformSame = (bucket->uniform_type == req.type);
+                for (uint32_t k = bucket->start; k < bucket->end; ++k) {
+                    const auto& ent = entries[k];
+                    if (ent.in_deg == 0) continue;
+                    if (uniformSame || req.type == ent.type || req.type->equals_slow(*ent.type)) {
+                        const auto& ts = ent.node->get_state();
+                        const bool stEq = (req.labelState != nullptr && &ts.get_type() == req.stateType)
+                            ? req.labelState->equals_same_type(static_cast<const BNGcore::LabelState&>(ts))
+                            : (req.node->get_state() == ts);
+                        if (stEq) {
+                            found = true;
+                            break;
                         }
                     }
                 }
+                if (!found) {
+                    prefilterOk = false;
+                    break;
+                }
             }
-            if (compsRemaining > 0 || molReqsRemaining > 0 || targetBoundBonds < minBoundBondsNeeded) {
-                continue;
-            }
+            if (!prefilterOk) continue;
         }
-        prefilter_passed:;
 
         matcher.reset_target(targetGraph);
 
@@ -5059,7 +5091,9 @@ bool ReactionRule::buildReaction(
                 if (exactIndex) {
                     index = *exactIndex;
                 } else {
-                    prodSp.getSpeciesGraph().canonicalLabel();
+                    if (!speciesList.getCheckIso()) {
+                        prodSp.getSpeciesGraph().canonicalLabelRef();
+                    }
                     index = speciesList.addAfterExactMiss(std::move(prodSp), std::move(exact)).first;
                 }
                 productIndices.push_back(index);

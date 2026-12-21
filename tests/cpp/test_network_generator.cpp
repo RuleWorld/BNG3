@@ -485,4 +485,63 @@ TEST_CASE("PatternGraph::release_nodes and RxnList::add fast-path dedup semantic
     std::string exactKey2;
     REQUIRE(spList.findExact(sp2, exactKey2).has_value());
     REQUIRE(*spList.findExact(sp2, exactKey2) == 0);
+
+    // Nauty-complete label check and lazy fingerprint backfill on non-nauty-complete species.
+    REQUIRE(pg1.has_nauty_complete_label());
+    BNGcore::PatternGraph pgRaw;
+    pgRaw.set_raw_string("A().B()");
+    REQUIRE_FALSE(pgRaw.has_nauty_complete_label());
+
+    // Graph with a directed edge between two nodes of the same NodeType is not Nauty-complete
+    // (because BNGCORE_NAUTY_DIGRAPH == 0 treats Nauty edges as undirected), triggering lazy
+    // fingerprint backfill cleanly.
+    BNGcore::PatternGraph pgSameTypeEdge;
+    auto* s1 = new BNGcore::Node(typeA);
+    auto* s2 = new BNGcore::Node(typeA);
+    pgSameTypeEdge.add_node(s1);
+    pgSameTypeEdge.add_node(s2);
+    pgSameTypeEdge.add_edge(s1, s2);
+    REQUIRE_FALSE(pgSameTypeEdge.has_nauty_complete_label());
+
+    bng::ast::Species spSame1(bng::ast::SpeciesGraph(BNGcore::PatternGraph(pgSameTypeEdge), ""), 0.0, false, "");
+    bng::ast::Species spSame2(bng::ast::SpeciesGraph(std::move(pgSameTypeEdge), ""), 0.0, false, "");
+    auto [sIdx1, sIns1] = spList.add(std::move(spSame1));
+    auto [sIdx2, sIns2] = spList.add(std::move(spSame2));
+    REQUIRE(sIns1);
+    REQUIRE_FALSE(sIns2);
+    REQUIRE(sIdx1 == sIdx2);
+}
+
+TEST_CASE("RxnList open-addressed fast table grows, deduplicates, and preserves flags") {
+    bng::ast::RxnList rxns;
+
+    // Insert 100 distinct <=2-reactant/<=2-product reactions to trigger multiple fast-table growths.
+    for (std::size_t i = 0; i < 100; ++i) {
+        REQUIRE(rxns.add(bng::ast::Rxn(
+            "r" + std::to_string(i), {i, i + 1}, {i + 2}, "kf", 1.0, "RuleA")));
+    }
+    REQUIRE(rxns.size() == 100);
+
+    // Reversed reactant order must merge into the existing reaction and sum factors.
+    REQUIRE_FALSE(rxns.add(bng::ast::Rxn(
+        "r0_rev", {1, 0}, {2}, "kf", 2.5, "RuleB")));
+    REQUIRE(rxns.size() == 100);
+    REQUIRE(rxns.all()[0].getFactor() == 3.5);
+
+    // Distinct totalRate / absoluteFlux flags must NOT merge with default flags.
+    REQUIRE(rxns.add(bng::ast::Rxn(
+        "r0_total", {0, 1}, {2}, "kf", 1.0, "RuleA",
+        std::nullopt, std::nullopt, false, false, true)));
+    REQUIRE(rxns.add(bng::ast::Rxn(
+        "r0_abs", {0, 1}, {2}, "kf", 1.0, "RuleA",
+        std::nullopt, std::nullopt, false, true, false)));
+    REQUIRE(rxns.size() == 102);
+
+    // Fallback (>2 reactants) and local-rate reactions coexist cleanly without collision.
+    REQUIRE(rxns.add(bng::ast::Rxn(
+        "r_tri", {0, 1, 2}, {3}, "kf", 1.0, "RuleTri")));
+    REQUIRE_FALSE(rxns.add(bng::ast::Rxn(
+        "r_tri_dup", {2, 0, 1}, {3}, "kf", 1.5, "RuleTri")));
+    REQUIRE(rxns.size() == 103);
+    REQUIRE(rxns.all()[102].getFactor() == 2.5);
 }

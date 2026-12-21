@@ -314,4 +314,28 @@ BondNodeFunction::map ( const Node & node1, const Node & node2 ) const
         return 2;
 }
 
+namespace BNGcore
+{
+    const std::string NULL_STRING = std::string("");
+    const std::string BOUND_STRING = std::string("+");
+    const std::string UNBOUND_STRING = std::string("-");
+    const std::string WILDCARD_STRING = std::string("?");
+
+    StateType  LABEL_STATE_TYPE   = StateType ( "Label" );
+    StateType  COUNTER_STATE_TYPE = StateType ( "Counter" );
+
+    NullStateType  NULL_STATE_TYPE = NullStateType ( );
+    BondStateType  BOND_STATE_TYPE = BondStateType ( );
+
+    BondState  UNBOUND_STATE = BondState ( BOND_STATE_TYPE, UNBOUND_STRING );
+    BondState  BOUND_STATE   = BondState ( BOND_STATE_TYPE, BOUND_STRING );
+
+    NodeType  ENTITY_NODE_TYPE = NodeType ( "Entity", NULL_STATE_TYPE );
+    NodeType  COMPONENT_NODE_TYPE = NodeType ( "Component", ENTITY_NODE_TYPE, NULL_STATE_TYPE );
+    NodeType  LINK_NODE_TYPE   = NodeType ( "Link", NULL_STATE_TYPE );
+
+    BondNodeFunction  BOND_TYPING_FCN;
+    BondType  BOND_NODE_TYPE = BondType ( BOND_TYPING_FCN );
+}
+
 

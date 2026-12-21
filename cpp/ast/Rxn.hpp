@@ -23,6 +23,11 @@ public:
         bool absoluteFlux = false,
         bool totalRate = false);
 
+    Rxn(const Rxn&) = default;
+    Rxn& operator=(const Rxn&) = default;
+    Rxn(Rxn&&) noexcept = default;
+    Rxn& operator=(Rxn&&) noexcept = default;
+
     const std::string& getLabel() const;
     const std::vector<std::size_t>& getReactants() const;
     const std::vector<std::size_t>& getProducts() const;

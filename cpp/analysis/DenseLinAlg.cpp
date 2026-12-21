@@ -769,21 +769,6 @@ void hessenbergReduction(DenseMatrix& H, DenseMatrix& U) {
     }
 }
 
-void cdiv(double xr, double xi, double yr, double yi, double& zr, double& zi) {
-    double r, d;
-    if (std::abs(yr) > std::abs(yi)) {
-        r = yi / yr;
-        d = yr + r * yi;
-        zr = (xr + r * xi) / d;
-        zi = (xi - r * xr) / d;
-    } else {
-        r = yr / yi;
-        d = yi + r * yr;
-        zr = (r * xr + xi) / d;
-        zi = (r * xi - xr) / d;
-    }
-}
-
 } // namespace
 
 RealSchurResult DenseLinAlg::francisQrSchur(const DenseMatrix& A, int maxIter) {

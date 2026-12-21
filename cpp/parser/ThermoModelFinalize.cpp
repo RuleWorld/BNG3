@@ -149,8 +149,8 @@ bool finalizeThermodynamicMetadata(
     for (const auto& [index, label] : barrierLabels) {
         const bool matched = std::any_of(
             barriers.begin(), barriers.end(),
-            [index = index](const PendingBarrier& pending) {
-                return pending.index == index;
+            [targetIndex = index](const PendingBarrier& pending) {
+                return pending.index == targetIndex;
             });
         if (!matched) {
             throw std::runtime_error("barrier-pattern label '" + label +

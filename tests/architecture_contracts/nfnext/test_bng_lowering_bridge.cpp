@@ -2900,6 +2900,61 @@ end model
 
 } // namespace
 
+void executesConnectedLocalFunctionAndCyclicSameComplexUnbind() {
+    // Exercises ConnectedPatternList-backed zero-alloc local-function rules (including
+    // species-scoped observables sharing an anchor) and cyclic SameComplex/DifferentComplex
+    // ring closure + ring opening.
+    const auto parsed = bng::parser::parseModel(R"BNG(
+begin parameters
+  kp 0.5
+  km 0.2
+  kc 1.0
+  ko 0.3
+  kcat 2.0
+end parameters
+begin molecule types
+  R(r,r,s~0~1)
+  L(l,l)
+end molecule types
+begin seed species
+  R(r,r,s~0) 20
+  L(l,l) 20
+end seed species
+begin observables
+  Molecules R0 R(s~0)
+  Molecules R1 R(s~1)
+  Molecules Bonds R(r!1).L(l!1)
+end observables
+begin functions
+  fRate(x) = kcat * (1 + R0(x) + 2*R1(x))
+end functions
+begin reaction rules
+  R(r) + L(l,l) <-> R(r!1).L(l!1,l) kp, km
+  R(r) + L(l,l!+) <-> R(r!1).L(l!1,l!+) kp, km
+  R(r).L(l) <-> R(r!1).L(l!1) kc, ko
+  %x::R(r!1,s~0).L(l!1) -> %x::R(r!1,s~1).L(l!1) fRate(x)
+end reaction rules
+)BNG");
+    assert(parsed);
+    const bng::compile::CompiledModel semantic(*parsed);
+    assert(semantic.valid());
+    nfnext::BngExecutionRequest req;
+    req.sample_times = {0.0, 0.5, 1.0};
+    req.seed = 42;
+    req.max_events = 100000;
+    const auto out1 = nfnext::executeFromBioNetGen(semantic, req);
+    const auto out2 = nfnext::executeFromBioNetGen(semantic, req);
+    assert(out1.event_count > 10);
+    assert(out1.event_count == out2.event_count);
+    assert(out1.rows == out2.rows);
+    // Conservation: R0 + R1 == 20 at every sample time, and some R(s~0) converted to R(s~1).
+    assert(out1.rows.size() == 3);
+    for (const auto& row : out1.rows) {
+        assert(row[1] + row[2] == 20.0);
+    }
+    assert(out1.rows.back()[2] > 0.0);
+}
+
 int main() {
     // Mirror the worked typed-semantic fixture in formal/lean/BNG/Examples.lean.
     // The production side deliberately starts from BNGL so this test crosses
@@ -3039,6 +3094,7 @@ end reaction rules
     executesEnergyModulatedArrheniusBindingAndDynamicFunctionEnergy();
     moleculeCompartmentPopulationMapAndTotalRate();
     executesPhysicalUnitsTimeBasisHigherOrderAndConcentrationSeeds();
+    executesConnectedLocalFunctionAndCyclicSameComplexUnbind();
 
     std::cout << "BNG -> NFnext lowering bridge: PASS\n";
     return 0;
