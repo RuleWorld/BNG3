@@ -8,6 +8,7 @@
 #include "ast/Model.hpp"
 #include "engine/NetworkGenerator.hpp"
 #include "engine/OdeIntegrator.hpp"
+#include "engine/DelayedSemanticsGuard.hpp"
 #include "io/JsonUtils.hpp"
 
 namespace bng::analysis {
@@ -46,8 +47,8 @@ FluxSnapshot analyzeWithIntegrator(
 
     for (std::size_t r = 0; r < compiledRxns.size(); ++r) {
         const auto& cr = compiledRxns[r];
-        double flux = (cr.delay > 0.0) ? 0.0 : coeffs[r];
-        if (cr.delay == 0.0 && !cr.isAbsoluteFlux) {
+        double flux = coeffs[r];
+        if (!cr.isAbsoluteFlux) {
             for (const std::size_t ri : cr.reactantIndices) {
                 flux *= state[ri];
             }
@@ -61,18 +62,16 @@ FluxSnapshot analyzeWithIntegrator(
         entry.flux = flux;
         snap.reactions[r] = std::move(entry);
 
-        if (cr.delay == 0.0) {
-            for (const std::size_t ri : cr.reactantIndices) {
-                if (!snap.speciesBalances[ri].isFixed) {
-                    snap.speciesBalances[ri].consumptionFlux += flux;
-                    snap.speciesBalances[ri].netFlux -= flux;
-                }
+        for (const std::size_t ri : cr.reactantIndices) {
+            if (!snap.speciesBalances[ri].isFixed) {
+                snap.speciesBalances[ri].consumptionFlux += flux;
+                snap.speciesBalances[ri].netFlux -= flux;
             }
-            for (const std::size_t pi : cr.productIndices) {
-                if (!snap.speciesBalances[pi].isFixed) {
-                    snap.speciesBalances[pi].productionFlux += flux;
-                    snap.speciesBalances[pi].netFlux += flux;
-                }
+        }
+        for (const std::size_t pi : cr.productIndices) {
+            if (!snap.speciesBalances[pi].isFixed) {
+                snap.speciesBalances[pi].productionFlux += flux;
+                snap.speciesBalances[pi].netFlux += flux;
             }
         }
     }
@@ -93,6 +92,7 @@ FluxSnapshot FluxAnalyzer::analyzeAtState(
     const engine::GeneratedNetwork& network,
     double time,
     const std::vector<double>& state) {
+    engine::requireNoDelayedSemantics(model, network, "FluxAnalyzer");
     engine::OdeIntegrator integrator(model, network);
     return analyzeWithIntegrator(network, integrator, time, state);
 }
@@ -101,16 +101,23 @@ FluxTrajectoryResult FluxAnalyzer::analyzeTrajectory(
     const ast::Model& model,
     const engine::GeneratedNetwork& network,
     const engine::OdeResult& odeResult) {
+    engine::requireNoDelayedSemantics(model, network, "FluxAnalyzer");
     engine::OdeIntegrator integrator(model, network);
     FluxTrajectoryResult res;
     res.timePoints = odeResult.timePoints;
-    const std::size_t nT = std::min(odeResult.timePoints.size(), odeResult.concentrations.size());
+    const std::size_t nT = odeResult.timePoints.size();
+    if (nT != odeResult.concentrations.size()) {
+        throw std::runtime_error("FluxAnalyzer: time and concentration lengths differ");
+    }
     res.snapshots.reserve(nT);
 
     const std::size_t nRxns = network.reactions.size();
     res.integratedReactionFlux.assign(nRxns, 0.0);
 
     for (std::size_t k = 0; k < nT; ++k) {
+        if (!std::isfinite(res.timePoints[k]) || (k && res.timePoints[k] < res.timePoints[k - 1])) {
+            throw std::runtime_error("FluxAnalyzer: expected finite non-decreasing times");
+        }
         auto snap = analyzeWithIntegrator(
             network, integrator, odeResult.timePoints[k], odeResult.concentrations[k]);
         res.maxTrajectoryResidual = std::max(res.maxTrajectoryResidual, snap.maxBalanceResidual);

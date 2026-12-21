@@ -14,6 +14,11 @@ using namespace antlr4;
 
 namespace {
 
+std::vector<std::string> bng3AntlrNames(std::initializer_list<const char*> names) {
+  return std::vector<std::string>(names.begin(), names.end());
+}
+
+
 struct BNGParserStaticData final {
   BNGParserStaticData(std::vector<std::string> ruleNames,
                         std::vector<std::string> literalNames,
@@ -33,6 +38,7 @@ struct BNGParserStaticData final {
   const std::vector<std::string> literalNames;
   const std::vector<std::string> symbolicNames;
   const antlr4::dfa::Vocabulary vocabulary;
+  std::vector<int32_t> serializedATNStorage;
   antlr4::atn::SerializedATNView serializedATN;
   std::unique_ptr<antlr4::atn::ATN> atn;
 };
@@ -52,7 +58,7 @@ void bngparserParserInitialize() {
   assert(bngparserParserStaticData == nullptr);
 #endif
   auto staticData = std::make_unique<BNGParserStaticData>(
-    std::vector<std::string>{
+    bng3AntlrNames({
       "prog", "header_block", "version_def", "substance_def", "set_option",
       "set_model_name", "program_block", "parameters_block", "parameter_def",
       "param_name", "molecule_types_block", "molecule_type_def", "molecule_def",
@@ -82,8 +88,8 @@ void bngparserParserInitialize() {
       "and_expr", "equality_expr", "relational_expr", "additive_expr", "multiplicative_expr",
       "power_expr", "unary_expr", "primary_expr", "function_call", "observable_ref",
       "literal", "observable_name"
-    },
-    std::vector<std::string>{
+    }),
+    bng3AntlrNames({
       "", "", "", "", "", "", "'begin'", "'end'", "'model'", "'parameters'",
       "'compartments'", "", "", "'Counter'", "'types'", "'seed'", "", "'observables'",
       "'functions'", "'reaction'", "", "'rules'", "'reaction_rules'", "'molecule_types'",
@@ -127,8 +133,8 @@ void bngparserParserInitialize() {
       "'~'", "'@'", "'>='", "'>'", "'<='", "'<'", "'=>'", "'=='", "", "'='",
       "'&&'", "'||'", "'^^'", "'/'", "'*'", "'-'", "'+'", "", "", "'%'",
       "'|'", "'\\u003F'", "'!'", "'&'"
-    },
-    std::vector<std::string>{
+    }),
+    bng3AntlrNames({
       "", "LINE_COMMENT", "LB", "WS", "SEPARATOR_LINE", "MINUS_SEPARATOR_LINE",
       "BEGIN", "END", "MODEL", "PARAMETERS", "COMPARTMENTS", "MOLECULE",
       "MOLECULES", "COUNTER", "TYPES", "SEED", "SPECIES", "OBSERVABLES",
@@ -171,9 +177,9 @@ void bngparserParserInitialize() {
       "NOT_EQUALS", "BECOMES", "LOGICAL_AND", "LOGICAL_OR", "LOGICAL_XOR",
       "DIV", "TIMES", "MINUS", "PLUS", "POWER", "MOLECULE_TAG_TOKEN", "MOD",
       "PIPE", "QMARK", "EMARK", "AMPERSAND", "VERSION_NUMBER", "ULB"
-    }
+    })
   );
-  static const int32_t serializedATNSegment[] = {
+  static const int16_t serializedATNSegment[] = {
   	4,1,244,1708,2,0,7,0,2,1,7,1,2,2,7,2,2,3,7,3,2,4,7,4,2,5,7,5,2,6,7,6,
   	2,7,7,7,2,8,7,8,2,9,7,9,2,10,7,10,2,11,7,11,2,12,7,12,2,13,7,13,2,14,
   	7,14,2,15,7,15,2,16,7,16,2,17,7,17,2,18,7,18,2,19,7,19,2,20,7,20,2,21,
@@ -820,7 +826,8 @@ void bngparserParserInitialize() {
   	1570,1580,1585,1591,1597,1609,1621,1629,1637,1645,1655,1663,1671,1675,
   	1687,1692,1699
   };
-  staticData->serializedATN = antlr4::atn::SerializedATNView(serializedATNSegment, sizeof(serializedATNSegment) / sizeof(serializedATNSegment[0]));
+  staticData->serializedATNStorage.assign(std::begin(serializedATNSegment), std::end(serializedATNSegment));
+  staticData->serializedATN = antlr4::atn::SerializedATNView(staticData->serializedATNStorage);
 
   antlr4::atn::ATNDeserializer deserializer;
   staticData->atn = deserializer.deserialize(staticData->serializedATN);

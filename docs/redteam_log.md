@@ -48,3 +48,137 @@ Persistent log of daily adversarial bug-hunting and bug-fixing passes across `Ru
 - **Netgen, Symmetry & Pattern Matching vs `BNG2.pl`** (all passed to `<= 1e-9`): bivalent homodimer + ring closure symmetry, 4-member ring `A-B-A-B` symmetry, head-to-tail dimer/ring symmetry, trimolecular identical reactants, asymmetric state change / deletion / filters / compartments / `{MatchOnce}` / 2-arg local functions on identical reactant patterns, `include_reactants`/`exclude_reactants`/`include_products`/`exclude_products` (forward & bidirectional, multi-pattern, index 2 bond patterns), `DeleteMolecules` (partial, homodimer, 4-molecule hub, double bond, bidirectional), intramolecular `.` vs intermolecular `+`, bond rewiring/partner exchange, polyvalent double bonds, duplicate rule summing, `max_agg`, `max_stoich` hash, `Sat`/`MM`/`Hill` rates, `%tag` local functions (1-arg and 2-arg, bidirectional).
 - **Cross-backend & Independent Oracles**: `writeSBML()` -> `libRoadRunner` on cBNGL/symmetry/functional/`if()`/`Sat`/`Hill`/fixed-species (all `< 6e-6`), `NetWriter` -> `readFile(.net)` -> ODE round-trip (`0.00e+00`), `writeXML()` -> native `NFsim` on local functions & compartments, `parameter_scan` & `bifurcate` vs `BNG2.pl`, NFnext/NFcore/SSA/PLA/PSA parity on cBNGL and Netgen models.
 - **Documented BNG3 contracts verified (not bugs)**: `TotalRate` omitting compartment volume scaling (`A09-01`), `{MatchOnce}` proportional multiplicity weighting across distinct products, molecule-level `!+` wildcard enforcement (#1135), `R1-ODE-07` / `R2-ODE-10` `resetConcentrations()` session and `t_start` reset semantics.
+
+---
+
+## 2026-12-18
+
+- **Base**: `origin/fix/daily-redteam-2026-12-18-df` (`95558586`) — stacked on `#1189`
+- **Branch**: `fix/daily-redteam-2026-12-18`
+- **Hunted lanes**:
+  - **Lane 7**: Exporters & Cross-Backend Serialization (`PythonExportWriter`, `MatlabWriter`, `CppExportWriter`, `MexWriter`, `NetWriter`/`NetReader`, `SbmlWriter`, `XmlWriter`, and `python/bionetgen/jax_ode.py`)
+  - **Lane 4 & non-NFnext Lane 5**: ODE/DAE/IDA analytical Jacobians, Euler/RK4 DAE manifold projection, `delay()` / `delay=tau` across ODE/SSA/PLA/PSA, and time-indexed `tfun` discontinuities
+- **Open PRs deduplicated against**: #1189 (native event trigger piecewise-constant parameter factors, stack base), #1188 (NFnext perf), #1187 (MCP server), #1185 (C++ atomizer), #1161 (WASM Host ABI v1).
+
+### Fixed Bugs
+
+1. **RT-2026-12-18-01 (High — `cpp/engine/PsaSimulator.cpp`)**: `PsaSimulator::flushDueCompletions()` calls `rebuildPropensityTotals()` (which only re-sums the stale `a[]` array) without recomputing dependent reaction propensities `a[j]` and scaling factors `s[j]` after delayed completions modify species populations.
+   - **Minimal reproducer**: `A() -> B() 20.0 delay=1.0`, `B() -> C() 5.0` starting from `A(0)=10`, simulated to `t_end=4.0` with `method=>"psa"`.
+   - **Independent oracle comparison**: Exact analytical solution, native ODE, SSA, and PLA all yield `A(4)=0.0, B(4)=0.0, C(4)=10.0`. Before fix, PSA froze `B -> C` at zero propensity after `A` depleted and produced `B(4)=10.0, C(4)=0.0`.
+   - **Root cause**: `flushDueCompletions()` updated `c[]` and called `rebuildPropensityTotals()` directly instead of re-evaluating `evalPropensity(jrxn, s[jrxn])` across `rxnUpdateRxn_[completedRxn]` for every completed reaction.
+   - **Fix commit**: `4d70e45d` (`fix(psa): recompute dependent propensities after delayed reaction completions`).
+   - **Regression test**: `tests/python/test_redteam_2026_12_18.py::test_psa_delayed_completion_updates_downstream_propensities`.
+
+2. **RT-2026-12-18-02 (High — `cpp/engine/SimulationSession.hpp`, `cpp/engine/PlaSimulator.cpp`, `cpp/engine/PsaSimulator.cpp`, `cpp/engine/OdeIntegrator.cpp`)**: PLA and PSA store pending delayed reaction completions in a local stack priority queue and never persist or restore them via `network_.simulationSession`, silently losing all in-flight mass across `continue=>1`.
+   - **Minimal reproducer**: `A() -> B() 1.0 delay=1.0` starting from `A(0)=200`, `simulate({method=>"pla"|"psa",t_end=>0.5,n_steps=>5,seed=>42})` followed by `simulate({method=>"pla"|"psa",t_end=>10.0,n_steps=>19,continue=>1,seed=>42})`.
+   - **Independent oracle comparison**: Exact mass conservation requires `A(10) + B(10) = 200` (satisfied by ODE DDE to `4e-8` and SSA `continue=>1`). Before fix, both PLA and PSA dropped all 88 in-flight molecules at `t=0.5`, leaving `A(10) + B(10) = 112.0`.
+   - **Root cause**: `PlaSimulator::simulate` and `PsaSimulator::simulate` already snapshotted/replaced `SimulationSession` for RNG state, but kept `pendingCompletions` local instead of serializing them (with multiplicity `count`) into `SimulationSession::pendingCompletions`.
+   - **Fix commit**: `866167b8` (`fix(pla,psa): persist pending delayed completions across continue=>1`).
+   - **Regression tests**: `tests/python/test_redteam_2026_12_18.py::test_pla_and_psa_preserve_delayed_completions_across_continue[pla|psa]`.
+
+3. **RT-2026-12-18-03 (High — `cpp/io/PythonExportWriter.cpp`)**: `writeCPYfile()` emits runtime helper function definitions (`_bng_truthy`, `_bng_min`, `_bng_max`, etc.) before rendering reaction `delay=` expressions, causing exported Python DDE scripts whose `delay=` uses any helper builtin to crash with `NameError`.
+   - **Minimal reproducer**: `A() -> B() k delay=if(flag, min(t1, t2), max(t1, t2))` exported via `writeCPYfile()`.
+   - **Independent oracle comparison**: Native ODE DDE matches the analytical delayed exponential (`B(t) = 10*(1 - exp(-0.5*(t-1)))` for `t > 1`). Before fix, executing the exported `*_pyode.py` crashed with `NameError: name '_bng_truthy' is not defined` (and omitted `_bng_min`/`_bng_max`).
+   - **Root cause**: `lagExprs` were rendered via `renderExprToPython(expandedDelay, ..., helpers)` after the `if (helpers.need...)` helper-emission block had already written to `py`.
+   - **Fix commit**: `08803cbc` (`fix(io): emit Python export helpers referenced by reaction delay expressions`).
+   - **Regression test**: `tests/python/test_redteam_2026_12_18.py::test_python_dde_export_emits_helpers_used_in_delay_expression`.
+
+4. **RT-2026-12-18-04 (High — `cpp/io/PythonExportWriter.cpp`)**: Exported Python ODE/DDE scripts do not split integration at time-indexed `tfun(..., time, method=>"step")` discontinuity knots, causing adaptive SciPy integrators (`odeint` / `solve_ivp`) to step completely over narrow step pulses.
+   - **Minimal reproducer**: `src() = tfun([0.0, 1.0, 1.05, 10.0], [0.0, 100.0, 0.0, 0.0], time, method=>"step")`, `0 -> A() src()`, exported with `writeCPYfile({t_end=>10,n_steps=>10,stiff=>1|0})`.
+   - **Independent oracle comparison**: Exact analytical integral is `5.0`, and native CVODE yields `5.000000`. Before fix, exported Python scripts produced `0.0` for both `stiff=1` and `stiff=0`.
+   - **Root cause**: `PythonExportWriter` recorded `_bng_tfun` table arrays in `calc_ratelaws` without collecting time-indexed step jump knots or splitting `simulate()` into smooth sub-intervals with left-limit right endpoints.
+   - **Fix commit**: `2122e91d` (`fix(io): split Python ODE/DDE export integration at step-TFUN discontinuity knots`).
+   - **Regression tests**: `tests/python/test_redteam_2026_12_18.py::test_python_export_respects_tfun_step_discontinuity_knots[1|0]`.
+
+5. **RT-2026-12-18-05 (High — `python/bionetgen/jax_ode.py`)**: JAX ODE TFUN fails with `FileNotFoundError` on model-relative TFUN file paths and integrates across time-indexed `method=>"step"` discontinuity knots without splitting RK4 steps or using left-limits, causing severe numerical errors.
+   - **Minimal reproducers**:
+     - Relative file: `tfun('pulse.tfun', time, method=>"step")` inside a `.bngl` loaded from a non-CWD directory.
+     - Narrow pulse: `tfun([0.0, 1.0, 1.05, 10.0], [0.0, 100.0, 0.0, 0.0], time, method=>"step")` with `t_end=10, n_steps=10`.
+     - Grid-aligned jump: `tfun([2.0, 4.0], [3.0, 7.0], time, method=>"step")` with `t_end=5, n_steps=50`.
+   - **Independent oracle comparison**: Native CVODE and exact analytical integrals give `5.0` (relative file), `5.0` (narrow pulse), and `19.0` (grid-aligned jump). Before fix, `simulate_jax_ode` raised `FileNotFoundError` on relative files, produced `33.3333` (`+567%` error) on the narrow pulse, and produced `19.0667` (`+0.067` error) on the grid-aligned jump.
+   - **Root cause**: `_eval_expr` only checked `os.path.exists(tfun_path)` relative to CWD instead of `model.source_path`'s directory, and `simulate_jax_ode` ran a uniform `lax.scan` RK4 loop whose `k4` stage evaluated post-jump values at step boundaries and skipped interior sub-interval pulses.
+   - **Fix commit**: `47ebee44` (`fix(jax): resolve relative TFUN files and split RK4 steps at step-TFUN knots`).
+   - **Regression tests**:
+     - `tests/python/test_redteam_2026_12_18.py::test_jax_ode_resolves_relative_tfun_file_from_model_directory`
+     - `tests/python/test_redteam_2026_12_18.py::test_jax_ode_respects_step_tfun_discontinuity_knots_and_left_limit`
+
+### Deferred / Reproduced Only
+
+- **Step-TFUN knot splitting in MATLAB (`MatlabWriter.cpp`), C++ (`CppExportWriter.cpp`), and MEX (`MexWriter.cpp`) exporters**: Inspected generated outputs for narrow step-TFUN pulses; like `PythonExportWriter` prior to `2122e91d`, those three exporters embed the TFUN table arrays without explicit step-knot breakpoints. Deferred to a follow-up pass to keep this PR focused (5 verified fixes) and because MATLAB/MEX execution oracles are not installed locally for end-to-end runtime verification.
+
+### Probed / Clean Surfaces
+
+- **ODE Analytical Jacobians & Dense vs Sparse/GMRES CVODE** (`cpp/engine/OdeIntegrator.cpp`): `pow(A, B)` with state-dependent exponent, `A^1.5 + sqrt(A)` from `A(0)=0`, homodimer multiplicity functional rates (`Molecules` vs `Species`), stiff Robertson with `TotalRate` functional rates, `Sat`/`Hill`/`min`/`max`/`if`/`mratio`/`factorial` — all dense vs sparse agreed to `<= 1.01e-8`.
+- **DAE Algebraic Rules across IDA (dense & sparse), RK4, and Euler** (`cpp/engine/OdeIntegrator.cpp`): nonlinear time-varying quadratic DAE (`Z^2 + Z - X - 1 - 0.5*t = 0`), negative algebraic variable (`Z = X - 5`), coupled 2-variable nonlinear DAE — all satisfied algebraic residual `<= 9.3e-12` and matched IDA dense within solver order tolerances.
+- **SBML Export (`writeSBML`) vs `libRoadRunner`**: `rint`/`quotient`/`rem`/`factorial`/`^` associativity, inline linear & step `tfun`, `Sat`/`Hill`/`MM` (4-arg), nested logical `&&`/`!`/`^^`/`if` — all passed `<= 1.2e-8`.
+- **`.net` Round-Trip (`NetWriter` -> `NetReader` -> ODE)**: consuming & catalytic `NonConsuming` delayed reactions, observable-indexed step `tfun`, `2^3^2` & `-2^2`, `Sat`/`Hill`/`MM`, compartments + `TotalRate` — all passed `<= 5e-13`.
+- **XML Export (`writeXML`) vs Native `NFsim`**: bidirectional `%tag` local function and bivalent homodimer symmetry — both ran cleanly and matched BNG3 NF trajectories.
+- **Delayed Reaction Edge Cases**: fixed species `$A` with `delay=tau` (ODE/SSA/PLA/PSA), compartment volume scaling with `delay=tau` (ODE exact `50/7` & `40.0`, SSA/PLA/PSA 30-run ensemble means consistent), ODE & SSA `continue=>1` with both `delay=tau` and `delay(expr, tau)`, fail-closed rejection of `delay(x, tau)` in PLA/PSA and consuming `NonConsuming` negative net stoichiometry.
+- **JAX ODE**: observable-indexed linear `tfun` (`1.73e-4` vs native ODE) and math builtins (`rint`, `quotient`, `rem`, `2^3^2`, `-2^2`, `factorial`, `mratio`: `5.51e-6` vs native ODE).
+
+
+## 2026-12-19
+
+- **Base**: `origin/fix/daily-redteam-2026-12-19-df` (`decf5336`) — stacked on `#1202`
+- **Branch**: `fix/daily-redteam-2026-12-19`
+- **Hunted lanes**:
+  - **Lane 9**: ASan / UBSan Native C++ Fuzzing (`build-asan` with `-fsanitize=address,undefined -fno-omit-frame-pointer`: full CTest, core pytest suites under ASan/UBSan, structured & mutational fuzzing of `bng_cpp` and `_bionetgen_cpp` across BNGL, `.net`, BNG-XML, SBML, TFUN, BNGIR, NFcore/NFnext, PLA/PSA, RuleMonkey, HPP, exporters, and math builtins)
+  - **Lane 8**: Python API, CLI & Bindings (`identifiability.py`, `petab.py`, `bngir.py`, `modelapi/sympy_odes.py`, `modelapi/bngmodel`, `gsa.py`, `scan.py`, `sensitivity.py`, `cli.py`, `model.py`, `compat/runner.py`, `simulator/`, `crnt.py`)
+- **Open PRs deduplicated against**: #1203 (XppOdeWriter, ResolvedExpressionMathML, NetReader, BpslEvaluator), #1202 (SBML atomizer delay constant-folding, stack base), #1201/#1199 (NFnext & C++ atomizer perf), #1200 (C++ analysis math), #1198 (Playground analysis/MCP ports), #1193 (netgen/core perf), #1190 (2026-12-18 red-team pass: PLA/PSA delays, PythonExportWriter, jax_ode).
+
+### Fixed Bugs
+
+1. **RT-2026-12-19-01 (High — `python/bionetgen/identifiability.py`)**: `extract_symbolic_ode_system()` and `structural_identifiability()` with default `parameters=None` include derived BNGL parameters (e.g., `k2 = 3 * k1`, `A0 = 20 * k1`, `k_prod = k1 * k2`, `V2 = 3 * V0`, `k1 = exp(a)`) as independent free symbols instead of symbolically expanding them in terms of free parameters, causing base parameters to disappear from the ODEs and be falsely classified as `non_identifiable` (and silently bypassing non-rational derived-parameter guards).
+   - **Minimal reproducers**:
+     - `k1 0.5`, `k2 3 * k1`, `A0 20 * k1`, `A() A0`, `A() -> B() k2` with default `structural_identifiability(model)`.
+     - `k1 0.2`, `k2 0.5`, `k_prod k1 * k2`, `X() -> 0 k_prod` and `V0 2.0`, `V2 3 * V0`, `CP 3 V2` and `a 1.0`, `k1 exp(a)` with default `parameters=None`.
+   - **Independent oracle comparison**: Exact analytical solution `B(t) = 20*k1*(1 - exp(-3*k1*t))` uniquely determines `k1` (`globally_identifiable`). Before fix, `structural_identifiability(model)` returned `k1: non_identifiable`, `k2: globally_identifiable`, `A0: globally_identifiable`, and silently accepted `k1 = exp(a)` instead of raising `UnsupportedModelError`.
+   - **Root cause**: When `parameters is None`, `target_param_names` defaulted to `[p.name for p in model.parameters]`, placing every derived parameter into `target_param_set` so `raw_fixed` was empty and derived expressions were never substituted.
+   - **Fix commit**: `533a5285` (`fix(identifiability): expand derived parameters by default instead of treating them as independent targets`).
+   - **Regression tests**:
+     - `tests/python/test_redteam_2026_12_19.py::test_identifiability_default_parameters_expands_derived_parameters`
+     - `tests/python/test_redteam_2026_12_19.py::test_identifiability_default_parameters_product_derived_volume_and_nonrational_guard`
+
+2. **RT-2026-12-19-02 (High — `python/bionetgen/petab.py`)**: In PEtab v1 `evaluate_nll()` with `preequilibrationConditionId`, BNGL parameter overrides applied during preequilibration (`pre_id`) permanently leak into the simulation condition (`sim_id`) whenever a parameter overridden in `pre_id` is absent from `parameters.tsv` and left empty in `sim_id` (and derived parameter formulas overwritten in `pre_id` are never restored).
+   - **Minimal reproducer**: `0 -> A() k_prod (1.0)`, `A() -> 0 k_deg (0.5)`; `pre_c` sets `k_prod = 10.0` (`A_ss = 20.0`), `sim_c` leaves `k_prod` empty (nominal `1.0`), measured at `t = 2.0` (plus derived `k_prod = 2 * k_base` with empty vs `NaN`).
+   - **Independent oracle comparison**: Exact analytical trajectory `A(2.0) = 2.0 + 18.0 * exp(-1.0) = 8.62182994` (and `8.0 + 12.0 * exp(-1.0) = 12.41455329` for derived restore). Before fix, `petab.evaluate_nll()` returned `20.00000000` (`+132%` error).
+   - **Root cause**: `_apply_param_overrides(model, pre_params, pre_override_keys)` mutated `model` in-place; transitioning to `sim_id` only updated keys present in `sim_params` without restoring `model.snapshot_parameters()` first.
+   - **Fix commit**: `d4488ba4` (`fix(petab): restore baseline model parameters after PEtab v1 preequilibration`).
+   - **Regression tests**:
+     - `tests/python/test_redteam_2026_12_19.py::test_petab_v1_preequilibration_does_not_leak_overrides_into_simulation_condition`
+     - `tests/python/test_redteam_2026_12_19.py::test_petab_v1_preequilibration_nan_retains_pre_value_and_empty_restores_derived_formula`
+
+3. **RT-2026-12-19-03 (High — `python/bionetgen/petab.py`)**: In both PEtab v1 (`preequilibrationConditionId`) and PEtab v2 (`time = -inf` preequilibration), `evaluate_nll()` continues the simulation phase from `t_start = t_offset` (where `t_offset` is the preequilibration elapsed time, up to `1e4`) instead of resetting `time` to `0.0`, causing time-dependent rate laws (`time`, `tfun(..., time)`, etc.) to evaluate at `t_offset + t` rather than `t`.
+   - **Minimal reproducer**: `inp() = k_prod * (1 + if(time >= 1.0, 1.0, 0.0))`, `0 -> A() inp()`, `A() -> 0 0.5`; preequilibrate at `k_prod = 0.0`, then simulate at `k_prod = 1.0` to `t = 0.5` and `t = 1.5` in both PEtab v1 and PEtab v2.
+   - **Independent oracle comparison**: Exact analytical solution at `t = 0.5` is `2*(1 - exp(-0.25)) = 0.44239843`. Before fix, both PEtab v1 and v2 returned `0.88479686` (`+100%` error) because `time` started at `t_offset >= 1.0`.
+   - **Root cause**: `evaluate_nll()` and `_evaluate_nll_v2()` left `t_offset = float(pre_res["time"][-1])` and ran the simulation phase with `continue_simulation=True` from `t_offset` instead of transferring preequilibrated species amounts via `_cpp.continue_simulation_from(net, net)` and resetting the ODE clock via `_cpp.reset_simulation(net)`.
+   - **Fix commit**: `19bfa810` (`fix(petab): reset simulation time clock to zero after PEtab v1 and v2 preequilibration`).
+   - **Regression test**:
+     - `tests/python/test_redteam_2026_12_19.py::test_petab_v1_and_v2_preequilibration_resets_simulation_time_clock_to_zero`
+
+4. **RT-2026-12-19-04 (High — `python/bionetgen/petab.py`)**: PEtab v1 and v2 `evaluate_nll()` fail with `PEtabError: Unknown symbol '<param>'` whenever `observableFormula` or `noiseFormula` references a BNGL model parameter (including derived model parameters or PEtab v2 mapped aliases) not repeated in `parameters.tsv` or `conditions.tsv`.
+   - **Minimal reproducer**: BNGL model with `k_base 1.0`, `scale_derived 3.0 * k_base`, `sigma_bngl 0.25`, condition `k_base = 2.0`, `observableFormula = scale_derived * Atot` (or mapped `pe_scale * Atot` in v2), `noiseFormula = sigma_bngl`.
+   - **Independent oracle comparison**: Exact analytical simulated value is `6.0 * 4.0 * (1 - exp(-1.0)) = 15.17089341` with `sigma = 0.25`. Before fix, both PEtab v1 and v2 raised `PEtabError: Unknown symbol 'scale_derived'`.
+   - **Root cause**: Formula evaluation `env` was populated exclusively from `sim_params` / `current_params` rather than merging evaluated BNGL model parameters (`_model_param_env(model)`).
+   - **Fix commit**: `a89e4d41` (`fix(petab): expose evaluated BNGL model parameters to PEtab observable and noise formulas`).
+   - **Regression test**:
+     - `tests/python/test_redteam_2026_12_19.py::test_petab_v1_and_v2_formulas_resolve_bngl_model_and_derived_parameters`
+
+### Deferred / Reproduced Only
+
+- **BNGIR v0.2 stoichiometric count-relation observables on non-bare patterns (`python/bionetgen/bngir.py:1666-1678`)**: Valid canonical BNGL observable filters such as `Species Dim A(b!+)==2`, `Species TwoPhos A(s~p)==2`, `Species GeqOne A(s~p)>=1`, `Species CompA @CP:A(b)==1`, and `Species ComplexOne A(b!1).B(a!1)==1` are accepted by `BNG2.pl` (`rc=0`), BNG3's native parser/netgen/ODE, and BNGIR v0.1 (`0.0` round-trip diff), but `to_bngir(..., version="0.2")` and `semantic_equal()` reject them with `ValueError: count relation '==' requires a bare molecule pattern`. Deferred without altering behavior because an existing unit test (`tests/python/test_bngir_structural_helpers.py::test_v02_refuses_sited_count_relation_patterns`) explicitly asserts that rejection, requiring a maintainer contract decision on relaxing that v0.2 schema rule.
+
+### Probed / Clean Surfaces
+
+- **Lane 9 ASan + UBSan (`build-asan`, `-fsanitize=address,undefined -fno-omit-frame-pointer`)**:
+  - Full C++ CTest under ASan+UBSan: **1010/1010 passed** (`0` sanitizer errors).
+  - Core pytest suites under ASan+UBSan (`DYLD_INSERT_LIBRARIES=libclang_rt.asan_osx_dynamic.dylib`): **181/181 passed** (`0` sanitizer errors) across `test_audit_2026_12_01_nf`, `test_audit_2026_12_07_nfsim_rnf`, `test_audit_loop2_nfcore`, `test_audit_loop3_nfcore`, `test_audit_loop2_ode_events`, `test_audit_loop2_writers_sbml`, `test_native_events`, and `test_delayed_simulation_api`.
+  - Structured & mutational fuzzing of `bng_cpp` (3 waves: extreme float/int counts & seeds across ODE/SSA/PLA/PSA/NFcore/NFnext/RuleMonkey, malformed `pla_config`/`poplevel`, math builtins `rem`/`quotient`/`factorial`/`mratio`/`rint`/`pow`/`if`/`tfun`, malformed `.net`/`.tfun` files, compartment cycles/zero-volume, HPP, all exporters & `visualize`, cyclic params/funcs, and 120 random byte/token-mutated BNGL files): **0 crashes / 0 ASan / 0 UBSan hits**.
+  - Structured & mutational fuzzing of `_bionetgen_cpp` pybind11 bindings under ASan+UBSan (`convert_bng_xml_to_bngl` on 75 mutated BNG-XML inputs, `io.read_sbml`/`parse_sbml_ir`/`read_from_string_with_diagnostics`/`mathml_to_formula_xml` on 67 mutated SBML inputs, `_model_from_bngir_v02`, `analysis.network_metrics_adjacency`, mismatched `(model, network)` solver calls, `simulate_batch_ssa_cpu`, `viz.*`, `evaluate_math_builtin`, `evaluate_real_root`, `evaluate_static_arithmetic`, `io.format_bngl`): **0 crashes / 0 ASan / 0 UBSan hits**.
+- **Lane 8 Python API, CLI & Bindings**:
+  - `bionetgen.modelapi.sympy_odes.export_sympy_odes`: derivative parity vs native ODE (`<= 1e-5` rel) on nested & reverse-order user functions, `Sat`/`Hill`/`MM`, `if`/`min`/`max`/`&&`/`||`/`^^`/`!`/`rint`/`rem`/`quotient`/`factorial`/`mratio`, 2-arg local functions, `TotalRate` homodimers, and reverse-order derived parameters.
+  - `bionetgen.modelapi.bngmodel` & `bionetgen.run` / `compat.runner` & `setup_simulator("libRR")`: round-trip & mutation parity (`<= 2.2e-7`) across compartments, modifiers, `MoveConnected`, local functions, `delay=`/`NonConsuming`, `Arrhenius`, `{MatchOnce}`, `Sat`/`MM`/`Hill`, `tfun`, and `include_products`/`exclude_products`.
+  - `BioNetGenModel.set_parameter`, `set_seed_species_amount`, `add_reaction_rule`/`remove_reaction_rule`, `move_species_to_compartment`: cache invalidation & export parity (`0.00e+00` ODE/NF/`to_bngl`/`to_bngir`, `<= 3.2e-6` `write_sbml` -> `libRoadRunner`).
+  - `parameter_scan`, `parameter_scan_2d`, `sensitivity_analysis`, `global_sensitivity` (Sobol & Morris): exact analytical & serial-vs-parallel parity including derived parameters, compartment volumes, and formula restoration after scanning derived parameters.
+  - `bionetgen.bngir` v0.1/v0.2 round-trip & `semantic_equal`: verified on compartments, `DeleteMolecules`, `MoveConnected`, `{MatchOnce}`, `NonConsuming`, fixed species, energy patterns, and 2-arg local functions.
+  - `bionetgen.cli`: verified `check`, `run`, `export`, `info`, `scan`, `sensitivity`, `visualize`, `notebook`.

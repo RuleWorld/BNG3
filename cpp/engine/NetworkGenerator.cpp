@@ -16,6 +16,7 @@
 #include "compile/LegacyAstLowering.hpp"
 #include "compile/PatternLowering.hpp"
 #include "compile/UnitAnalysis.hpp"
+#include "engine/CompiledSpeciesIndex.hpp"
 #include "engine/NetworkRulePlan.hpp"
 #include "io/NetWriter.hpp"
 
@@ -481,7 +482,9 @@ GeneratedNetwork NetworkGenerator::generateNative(
     auto ngMark = clock::now();
     if (ngTiming) { tContext = us(ngT0, ngMark); }
 
-    auto rulePlans = lowerNetworkRules(compiled, loweringContext, pruneZeroRates);
+    CompiledSpeciesIndex speciesIndex(compiled, loweringContext);
+    auto rulePlans = lowerNetworkRules(compiled, loweringContext, pruneZeroRates,
+                                       &speciesIndex.schema());
     for (auto& plan : rulePlans) plan.clearPatternMatchCache();
 
     // TEMP timing: end of phase 2 (plan lowering + cache clear)
@@ -548,6 +551,10 @@ GeneratedNetwork NetworkGenerator::generateNative(
                   << " max_iter=" << maxIter << '\n';
     }
 
+    const bool hasAnyProductFilter =
+        !maxStoich.empty() || maxAgg.has_value() ||
+        options.maxSpecies.has_value() || options.maxReactions.has_value();
+
     for (std::size_t iter = 0; iter < maxIter; ++iter) {
         const std::size_t previousSpecies = network.species.size();
         const std::size_t previousReactions = network.reactions.size();
@@ -557,10 +564,10 @@ GeneratedNetwork NetworkGenerator::generateNative(
             const std::size_t beforeSpecies = network.species.size();
             const std::size_t beforeReactions = network.reactions.size();
             const auto ngE0 = clock::now();
-            const auto created = plan.expand(
-                network.species, network.reactions, iter,
-                [&](const ast::SpeciesGraph& graph) {
-                    const auto ngF0 = clock::now();
+            std::function<bool(const ast::SpeciesGraph&)> filterFn;
+            if (hasAnyProductFilter) {
+                filterFn = [&](const ast::SpeciesGraph& graph) {
+                    const auto ngF0 = ngTiming ? clock::now() : clock::time_point{};
                     bool ok = true;
                     if (!withinStoichLimits(graph, maxStoich)) {
                         network.generationPrunedSpecies = true;
@@ -583,8 +590,13 @@ GeneratedNetwork NetworkGenerator::generateNative(
                     }
                     if (ngTiming) { tFilter += us(ngF0, clock::now()); ++filterCalls; }
                     return ok;
-                },
-                speciesAtIterStart);
+                };
+            }
+            const auto created = plan.expand(
+                network.species, network.reactions, iter,
+                filterFn,
+                speciesAtIterStart,
+                &speciesIndex);
             if (ngTiming) tExpand += us(ngE0, clock::now());
             if (options.maxSpecies.has_value() &&
                 network.species.size() > *options.maxSpecies) {

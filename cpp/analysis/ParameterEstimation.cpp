@@ -15,6 +15,7 @@
 #include "ast/Model.hpp"
 #include "engine/NetworkGenerator.hpp"
 #include "engine/OdeIntegrator.hpp"
+#include "analysis/ParameterPerturbation.hpp"
 #include "io/JsonUtils.hpp"
 
 namespace bng::analysis {
@@ -138,22 +139,15 @@ ObjectiveFn ParameterEstimation::makeBnglSseObjective(
         origParams.reserve(paramNames.size());
         for (std::size_t i = 0; i < paramNames.size(); ++i) {
             origParams.push_back(model.getParameters().get(paramNames[i]));
-            model.getParameters().add(ast::Parameter(paramNames[i], ast::Expression::number(theta[i])));
         }
-        model.getParameters().evaluateAll();
-        model.refreshParameterDependentCompartments();
-
         double sse = std::numeric_limits<double>::infinity();
         try {
-            engine::GeneratedNetwork netCopy = network;
-            netCopy.resetSimulationSession();
-            const auto& seeds = model.getSeedSpecies();
-            for (std::size_t k = 0; k < seeds.size() && k < netCopy.seedSpeciesIndices.size(); ++k) {
-                const double amt = seeds[k].getAmount().evaluate([&](const std::string& nm) {
-                    return model.getParameters().evaluate(nm);
-                }, 0.0);
-                netCopy.species.get(netCopy.seedSpeciesIndices[k]).setAmount(amt);
+            for (std::size_t i = 0; i < paramNames.size(); ++i) {
+                setTrialParameter(model, paramNames[i], theta[i]);
             }
+            model.getParameters().evaluateAll();
+            model.refreshParameterDependentCompartments();
+            const auto netCopy = cloneNetworkWithRefreshedSeeds(model, network);
             engine::OdeIntegrator integ(model, netCopy);
             engine::OdeOptions opts;
             opts.method = "cvode";
@@ -720,16 +714,24 @@ SobolResult ParameterEstimation::sobolAnalyze(
                                     double& outMean,
                                     double& outVar) {
         const std::size_t m = idx.size();
-        double sum = 0.0, sumSq = 0.0;
+        // Center before squaring. E[Y^2] - E[Y]^2 loses the variance
+        // when the output has a large baseline relative to its spread.
+        const double origin = fA[idx.front()];
+        double sum = 0.0;
         for (const std::size_t r : idx) {
-            sum += fA[r] + fB[r];
-            sumSq += fA[r] * fA[r] + fB[r] * fB[r];
+            sum += (fA[r] - origin) + (fB[r] - origin);
         }
-        outMean = sum / static_cast<double>(2 * m);
-        outVar = (sumSq / static_cast<double>(2 * m)) - outMean * outMean;
+        outMean = origin + sum / static_cast<double>(2 * m);
+        double sumSq = 0.0;
+        for (const std::size_t r : idx) {
+            const double a = fA[r] - outMean;
+            const double b = fB[r] - outMean;
+            sumSq += a * a + b * b;
+        }
+        outVar = sumSq / static_cast<double>(2 * m);
         outS1.assign(k, 0.0);
         outST.assign(k, 0.0);
-        if (outVar <= 1e-30) return;
+        if (outVar == 0.0) return;
 
         for (std::size_t i = 0; i < k; ++i) {
             // Jansen (1999) estimators
@@ -1200,6 +1202,13 @@ SobolResult ParameterEstimation::sobolAnalyzeBngl(
         }
     }
 
+    if (!hasObs && !observableName.empty()) {
+        throw std::runtime_error("Sobol: unknown observable '" + observableName + "'");
+    }
+    if (paramNames.size() != lowerBounds.size() || paramNames.size() != upperBounds.size()) {
+        throw std::runtime_error("Sobol: parameter and bound counts must match");
+    }
+
     std::vector<ast::Parameter> savedParams;
     savedParams.reserve(paramNames.size());
     for (const auto& name : paramNames) {
@@ -1219,25 +1228,11 @@ SobolResult ParameterEstimation::sobolAnalyzeBngl(
 
     auto scalarEval = [&](const std::vector<double>& theta) -> double {
         for (std::size_t i = 0; i < paramNames.size() && i < theta.size(); ++i) {
-            model.getParameters().add(
-                ast::Parameter(paramNames[i], ast::Expression::number(theta[i])));
+            setTrialParameter(model, paramNames[i], theta[i]);
         }
         model.getParameters().evaluateAll();
         model.refreshParameterDependentCompartments();
-        engine::GeneratedNetwork netCopy = network;
-        const auto& seeds = model.getSeedSpecies();
-        for (std::size_t k = 0; k < seeds.size() && k < netCopy.seedSpeciesIndices.size(); ++k) {
-            const std::size_t spIdx = netCopy.seedSpeciesIndices[k];
-            if (spIdx < netCopy.species.size()) {
-                const double amt = seeds[k].getAmount().evaluate([&](const std::string& name) {
-                    return model.getParameters().evaluate(name);
-                }, 0.0);
-                if (std::isfinite(amt)) {
-                    netCopy.species.get(spIdx).setAmount(amt);
-                }
-            }
-        }
-        netCopy.resetSimulationSession();
+        const auto netCopy = cloneNetworkWithRefreshedSeeds(model, network);
         engine::OdeIntegrator integ(model, netCopy);
         engine::OdeOptions odeOpts;
         odeOpts.method = "cvode";

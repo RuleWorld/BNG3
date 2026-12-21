@@ -490,8 +490,24 @@ def extract_symbolic_ode_system(
     # 2. Validate outputs and target parameters
     output_names = _normalize_output_names(model, outputs)
     model_param_map = {p.name: p for p in model.parameters}
+    raw_param_refs: dict[str, set[str]] = {}
+    for name, p_obj in model_param_map.items():
+        expr_str = p_obj.expression.to_string().strip()
+        tokens = set(re.findall(r"\b([A-Za-z_][A-Za-z0-9_]*)\b", expr_str))
+        raw_param_refs[name] = (tokens & set(model_param_map.keys())) - {name}
+
     if parameters is None:
-        target_param_names = [p.name for p in model.parameters]
+        # Exclude derived parameters (whose defining expression references other
+        # model parameters) from the default independent target list so they are
+        # symbolically expanded in terms of the free parameters they depend on.
+        independent_params = [
+            p.name for p in model.parameters if not raw_param_refs[p.name]
+        ]
+        target_param_names = (
+            independent_params
+            if independent_params
+            else [p.name for p in model.parameters]
+        )
     else:
         target_param_names = list(parameters)
     if not target_param_names:
@@ -532,12 +548,6 @@ def extract_symbolic_ode_system(
         param_expr_resolved[name] = all_param_syms[name]
 
     # Compute transitive closure of parameters that depend on any target parameter
-    raw_param_refs: dict[str, set[str]] = {}
-    for name, p_obj in model_param_map.items():
-        expr_str = p_obj.expression.to_string().strip()
-        tokens = set(re.findall(r"\b([A-Za-z_][A-Za-z0-9_]*)\b", expr_str))
-        raw_param_refs[name] = (tokens & set(model_param_map.keys())) - {name}
-
     depends_on_target: set[str] = set(target_param_set)
     for _ in range(len(model_param_map) + 1):
         added = False

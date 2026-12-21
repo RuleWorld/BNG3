@@ -35,6 +35,7 @@
 #include "analysis/NetworkMetrics.hpp"
 #include "analysis/QssaReducer.hpp"
 #include "analysis/ParameterEstimation.hpp"
+#include "analysis/ParameterPerturbation.hpp"
 #include "analysis/ResidualAnalyzer.hpp"
 #include "ast/Model.hpp"
 #include "compile/StaticValidator.hpp"
@@ -63,6 +64,7 @@ namespace {
 
 static constexpr const char* kModuleName = "bng3_interchange";
 
+using bng::host::HostBuffer;
 using bng::host::JsonParser;
 using bng::host::JsonValue;
 using bng::host::JsonWriter;
@@ -77,9 +79,9 @@ using bng::host::jsonString;
 std::map<std::string, double> parseNumericMap(const JsonValue* val) {
     std::map<std::string, double> out;
     if (!val || !val->isObject()) return out;
-    for (const auto& [k, v] : val->objVal) {
-        if (v.isNumber() && std::isfinite(v.numVal)) {
-            out[k] = v.numVal;
+    for (const auto& [k, v] : val->asObject()) {
+        if (v.isNumber() && std::isfinite(v.asNumber())) {
+            out[k] = v.asNumber();
         }
     }
     return out;
@@ -97,7 +99,7 @@ std::string lowercaseCopy(std::string s) {
 // ---------------------------------------------------------------------------
 
 struct ResponseObject {
-    std::vector<std::vector<uint8_t>> buffers;
+    std::vector<HostBuffer> buffers;
 };
 
 struct HostContext {
@@ -198,9 +200,15 @@ std::string buildErrorJson(const std::string& op,
     return oss.str();
 }
 
-std::unique_ptr<ResponseObject> makeJsonResponse(const std::string& jsonStr) {
+std::unique_ptr<ResponseObject> makeJsonResponse(std::string jsonStr) {
     auto resp = std::make_unique<ResponseObject>();
-    resp->buffers.emplace_back(jsonStr.begin(), jsonStr.end());
+    resp->buffers.push_back(HostBuffer::fromString(std::move(jsonStr)));
+    return resp;
+}
+
+std::unique_ptr<ResponseObject> makeStaticJsonResponse(std::string_view jsonStr) {
+    auto resp = std::make_unique<ResponseObject>();
+    resp->buffers.push_back(HostBuffer::fromStatic(jsonStr));
     return resp;
 }
 
@@ -287,29 +295,31 @@ bng::analysis::DenseMatrix parseObservedValuesMatrix(const JsonValue& optsObj,
         throw std::runtime_error("MISSING_OPTION: 'options.observed_values' array is required");
     }
     bng::analysis::DenseMatrix mat(nTimes, nObs, 0.0);
-    if (val->arrVal.size() == nTimes && !val->arrVal.empty() && val->arrVal[0].isArray()) {
+    const auto& outer = val->asArray();
+    if (outer.size() == nTimes && !outer.empty() && outer[0].isArray()) {
         for (std::size_t r = 0; r < nTimes; ++r) {
-            const auto& row = val->arrVal[r];
-            if (!row.isArray() || row.arrVal.size() != nObs) {
+            const auto& row = outer[r];
+            if (!row.isArray() || row.asArray().size() != nObs) {
                 throw std::runtime_error("observed_values row dimension mismatch");
             }
+            const auto& rowArr = row.asArray();
             for (std::size_t c = 0; c < nObs; ++c) {
-                if (!row.arrVal[c].isNumber() || !std::isfinite(row.arrVal[c].numVal)) {
+                if (!rowArr[c].isNumber() || !std::isfinite(rowArr[c].asNumber())) {
                     throw std::runtime_error("observed_values entries must be finite numbers");
                 }
-                mat(r, c) = row.arrVal[c].numVal;
+                mat(r, c) = rowArr[c].asNumber();
             }
         }
         return mat;
     }
-    if (val->arrVal.size() == nTimes * nObs) {
+    if (outer.size() == nTimes * nObs) {
         for (std::size_t r = 0; r < nTimes; ++r) {
             for (std::size_t c = 0; c < nObs; ++c) {
-                const auto& cell = val->arrVal[r * nObs + c];
-                if (!cell.isNumber() || !std::isfinite(cell.numVal)) {
+                const auto& cell = outer[r * nObs + c];
+                if (!cell.isNumber() || !std::isfinite(cell.asNumber())) {
                     throw std::runtime_error("observed_values entries must be finite numbers");
                 }
-                mat(r, c) = cell.numVal;
+                mat(r, c) = cell.asNumber();
             }
         }
         return mat;
@@ -369,7 +379,7 @@ std::string findFirstWarningMessage(const std::vector<bng::atomizer::SBMLImportW
 // Operation handlers
 // ---------------------------------------------------------------------------
 
-std::unique_ptr<ResponseObject> handleHello() {
+BNG_HOST_NOINLINE std::unique_ptr<ResponseObject> handleHello() {
     static const std::string cachedHello = []() {
         Provenance prov;
         JsonWriter oss(512);
@@ -403,10 +413,10 @@ std::unique_ptr<ResponseObject> handleHello() {
         oss << "}";
         return oss.takeString();
     }();
-    return makeJsonResponse(cachedHello);
+    return makeStaticJsonResponse(cachedHello);
 }
 
-std::unique_ptr<ResponseObject> handleSbmlToBngl(const JsonValue& req) {
+BNG_HOST_NOINLINE std::unique_ptr<ResponseObject> handleSbmlToBngl(const JsonValue& req) {
     Provenance prov;
     std::string sbmlXml;
     if (!getOptionalString(req, "sbml_xml", sbmlXml) || sbmlXml.empty()) {
@@ -438,7 +448,7 @@ std::unique_ptr<ResponseObject> handleSbmlToBngl(const JsonValue& req) {
         getOptionalBool(*opts, "replace_loc_params", atomOpts.replace_loc_params);
     }
 
-    const auto res = bng::atomizer::atomize_sbml(sbmlXml, atomOpts);
+    auto res = bng::atomizer::atomize_sbml(sbmlXml, atomOpts);
 
     if (!res.unsupported_packages.empty()) {
         const std::string msg = findFirstWarningMessage(
@@ -489,16 +499,12 @@ std::unique_ptr<ResponseObject> handleSbmlToBngl(const JsonValue& req) {
             res.error.empty() ? "Failed to parse SBML XML" : res.error, prov));
     }
 
-    const std::string& bnglOut = res.bngl;
+    std::string& bnglOut = res.bngl;
     if (bnglOut.empty()) {
         return makeJsonResponse(buildErrorJson(
             "sbml_to_bngl", "failed", "interchange", "EXPORT_ERROR",
             "Atomizer produced empty BNGL output", prov));
     }
-
-    auto resp = std::make_unique<ResponseObject>();
-    resp->buffers.emplace_back();
-    resp->buffers.emplace_back(bnglOut.begin(), bnglOut.end());
 
     JsonWriter oss(bnglOut.size() + 512);
     oss << "{"
@@ -519,12 +525,14 @@ std::unique_ptr<ResponseObject> handleSbmlToBngl(const JsonValue& req) {
     appendProvenanceJson(oss, prov);
     oss << "}";
 
-    const std::string metaJson = oss.str();
-    resp->buffers[0].assign(metaJson.begin(), metaJson.end());
+    auto resp = std::make_unique<ResponseObject>();
+    resp->buffers.reserve(2);
+    resp->buffers.push_back(oss.takeHostBuffer());
+    resp->buffers.push_back(HostBuffer::fromString(std::move(bnglOut)));
     return resp;
 }
 
-std::unique_ptr<ResponseObject> handleBnglToExport(const JsonValue& req) {
+BNG_HOST_NOINLINE std::unique_ptr<ResponseObject> handleBnglToExport(const JsonValue& req) {
     Provenance prov;
     std::string bnglSource;
     if (!getOptionalString(req, "bngl_source", bnglSource) || bnglSource.empty()) {
@@ -702,10 +710,6 @@ std::unique_ptr<ResponseObject> handleBnglToExport(const JsonValue& req) {
                 "Unsupported export format in bng3_interchange: '" + format + "'", prov));
         }
 
-        auto resp = std::make_unique<ResponseObject>();
-        resp->buffers.emplace_back();
-        resp->buffers.emplace_back(text.begin(), text.end());
-
         JsonWriter oss(text.size() + 512);
         oss << "{"
             << "\"ok\":true,"
@@ -737,8 +741,10 @@ std::unique_ptr<ResponseObject> handleBnglToExport(const JsonValue& req) {
         appendProvenanceJson(oss, prov);
         oss << "}";
 
-        const std::string metaJson = oss.str();
-        resp->buffers[0].assign(metaJson.begin(), metaJson.end());
+        auto resp = std::make_unique<ResponseObject>();
+        resp->buffers.reserve(2);
+        resp->buffers.push_back(oss.takeHostBuffer());
+        resp->buffers.push_back(HostBuffer::fromString(std::move(text)));
         return resp;
     } catch (const std::exception& ex) {
         const std::string msg = ex.what();
@@ -751,7 +757,7 @@ std::unique_ptr<ResponseObject> handleBnglToExport(const JsonValue& req) {
     }
 }
 
-std::unique_ptr<ResponseObject> handleAnalyze(const JsonValue& req) {
+BNG_HOST_NOINLINE std::unique_ptr<ResponseObject> handleAnalyze(const JsonValue& req) {
     Provenance prov;
     std::string analysis;
     if (!getOptionalString(req, "analysis", analysis) || analysis.empty()) {
@@ -911,12 +917,13 @@ std::unique_ptr<ResponseObject> handleAnalyze(const JsonValue& req) {
             std::unordered_map<std::string, std::vector<double>> observables;
             if (const JsonValue* obsObj = getField(*optsObj, "observables");
                 obsObj && obsObj->isObject()) {
-                for (const auto& [k, v] : obsObj->objVal) {
+                for (const auto& [k, v] : obsObj->asObject()) {
                     if (v.isArray()) {
+                        const auto& vArr = v.asArray();
                         std::vector<double> arr;
-                        arr.reserve(v.arrVal.size());
-                        for (const auto& item : v.arrVal) {
-                            if (item.isNumber()) arr.push_back(item.numVal);
+                        arr.reserve(vArr.size());
+                        for (const auto& item : vArr) {
+                            if (item.isNumber()) arr.push_back(item.asNumber());
                         }
                         observables[k] = std::move(arr);
                     }
@@ -952,12 +959,12 @@ std::unique_ptr<ResponseObject> handleAnalyze(const JsonValue& req) {
                 const JsonValue* edgesVal = getField(*optsObj, "edges");
                 std::vector<std::pair<std::size_t, std::size_t>> edges;
                 if (edgesVal && edgesVal->isArray()) {
-                    for (const auto& pairVal : edgesVal->arrVal) {
-                        if (pairVal.isArray() && pairVal.arrVal.size() >= 2 &&
-                            pairVal.arrVal[0].isNumber() && pairVal.arrVal[1].isNumber()) {
+                    for (const auto& pairVal : edgesVal->asArray()) {
+                        if (pairVal.isArray() && pairVal.asArray().size() >= 2 &&
+                            pairVal.asArray()[0].isNumber() && pairVal.asArray()[1].isNumber()) {
                             edges.emplace_back(
-                                static_cast<std::size_t>(pairVal.arrVal[0].numVal),
-                                static_cast<std::size_t>(pairVal.arrVal[1].numVal));
+                                static_cast<std::size_t>(pairVal.asArray()[0].asNumber()),
+                                static_cast<std::size_t>(pairVal.asArray()[1].asNumber()));
                         }
                     }
                 }
@@ -1373,21 +1380,12 @@ std::unique_ptr<ResponseObject> handleAnalyze(const JsonValue& req) {
 
             const auto scalarFn = [&](const std::vector<double>& theta) -> double {
                 for (std::size_t i = 0; i < paramNames.size(); ++i) {
-                    modelRef.getParameters().add(
-                        bng::ast::Parameter(paramNames[i], bng::ast::Expression::number(theta[i])));
+                    bng::analysis::setTrialParameter(modelRef, paramNames[i], theta[i]);
                 }
                 modelRef.getParameters().evaluateAll();
                 modelRef.refreshParameterDependentCompartments();
 
-                bng::engine::GeneratedNetwork netCopy = netRef;
-                netCopy.resetSimulationSession();
-                const auto& seeds = modelRef.getSeedSpecies();
-                for (std::size_t k = 0; k < seeds.size() && k < netCopy.seedSpeciesIndices.size(); ++k) {
-                    const double amt = seeds[k].getAmount().evaluate([&](const std::string& nm) {
-                        return modelRef.getParameters().evaluate(nm);
-                    }, 0.0);
-                    netCopy.species.get(netCopy.seedSpeciesIndices[k]).setAmount(amt);
-                }
+                const auto netCopy = bng::analysis::cloneNetworkWithRefreshedSeeds(modelRef, netRef);
                 bng::engine::OdeIntegrator integ(modelRef, netCopy);
                 const auto odeRes = integ.integrate(odeOpts);
                 if (odeRes.observables.empty()) return 0.0;
@@ -1439,7 +1437,7 @@ std::unique_ptr<ResponseObject> handleAnalyze(const JsonValue& req) {
                 const JsonValue* evArr = getField(*optsObj, "events");
                 std::vector<bng::analysis::FiringEvent> events;
                 if (evArr && evArr->isArray()) {
-                    for (const auto& item : evArr->arrVal) {
+                    for (const auto& item : evArr->asArray()) {
                         if (!item.isObject()) continue;
                         double t = 0.0;
                         double ruleIdx = 0.0;
@@ -1459,22 +1457,24 @@ std::unique_ptr<ResponseObject> handleAnalyze(const JsonValue& req) {
                                  .toJSON();
             } else if (optsObj && optsObj->isObject() && getField(*optsObj, "series")) {
                 const JsonValue* ser = getField(*optsObj, "series");
-                if (!ser || !ser->isArray() || ser->arrVal.empty() || !ser->arrVal[0].isArray()) {
+                if (!ser || !ser->isArray() || ser->asArray().empty() || !ser->asArray()[0].isArray()) {
                     throw std::runtime_error("INVALID_OPTION: options.series must be a non-empty 2D number array");
                 }
-                const std::size_t nRows = ser->arrVal.size();
-                const std::size_t nCols = ser->arrVal[0].arrVal.size();
+                const auto& serArr = ser->asArray();
+                const std::size_t nRows = serArr.size();
+                const std::size_t nCols = serArr[0].asArray().size();
                 bng::analysis::DenseMatrix mat(nRows, nCols, 0.0);
                 for (std::size_t r = 0; r < nRows; ++r) {
-                    const auto& row = ser->arrVal[r];
-                    if (!row.isArray() || row.arrVal.size() != nCols) {
+                    const auto& row = serArr[r];
+                    if (!row.isArray() || row.asArray().size() != nCols) {
                         throw std::runtime_error("INVALID_OPTION: options.series rows must have uniform length");
                     }
+                    const auto& rowArr = row.asArray();
                     for (std::size_t c = 0; c < nCols; ++c) {
-                        if (!row.arrVal[c].isNumber() || !std::isfinite(row.arrVal[c].numVal)) {
+                        if (!rowArr[c].isNumber() || !std::isfinite(rowArr[c].asNumber())) {
                             throw std::runtime_error("INVALID_OPTION: options.series entries must be finite numbers");
                         }
-                        mat(r, c) = row.arrVal[c].numVal;
+                        mat(r, c) = rowArr[c].asNumber();
                     }
                 }
                 const auto chNames = getOptionalStringArray(*optsObj, "channel_names");
@@ -1517,25 +1517,27 @@ std::unique_ptr<ResponseObject> handleAnalyze(const JsonValue& req) {
                     "INVALID_OPTION: residuals requires options.sim_times, options.sim_observables, and options.experimental_data");
             }
             std::map<std::string, std::vector<double>> simObservables;
-            for (const auto& [obsName, arrVal] : simObsVal->objVal) {
+            for (const auto& [obsName, arrVal] : simObsVal->asObject()) {
                 if (!arrVal.isArray()) {
                     throw std::runtime_error(
                         "INVALID_OPTION: sim_observables['" + obsName + "'] must be a number array");
                 }
+                const auto& numArr = arrVal.asArray();
                 std::vector<double> series;
-                series.reserve(arrVal.arrVal.size());
-                for (const auto& num : arrVal.arrVal) {
-                    if (!num.isNumber() || !std::isfinite(num.numVal)) {
+                series.reserve(numArr.size());
+                for (const auto& num : numArr) {
+                    if (!num.isNumber() || !std::isfinite(num.asNumber())) {
                         throw std::runtime_error(
                             "INVALID_OPTION: sim_observables entries must be finite numbers");
                     }
-                    series.push_back(num.numVal);
+                    series.push_back(num.asNumber());
                 }
                 simObservables.emplace(obsName, std::move(series));
             }
+            const auto& expArr = expVal->asArray();
             std::vector<bng::analysis::ExperimentalTimePoint> expPoints;
-            expPoints.reserve(expVal->arrVal.size());
-            for (const auto& ptVal : expVal->arrVal) {
+            expPoints.reserve(expArr.size());
+            for (const auto& ptVal : expArr) {
                 if (!ptVal.isObject()) {
                     throw std::runtime_error("INVALID_OPTION: experimental_data entries must be objects");
                 }
@@ -1548,12 +1550,12 @@ std::unique_ptr<ResponseObject> handleAnalyze(const JsonValue& req) {
                     throw std::runtime_error(
                         "INVALID_OPTION: experimental_data entry missing object 'observables'");
                 }
-                for (const auto& [k, v] : ptObs->objVal) {
-                    if (!v.isNumber() || !std::isfinite(v.numVal)) {
+                for (const auto& [k, v] : ptObs->asObject()) {
+                    if (!v.isNumber() || !std::isfinite(v.asNumber())) {
                         throw std::runtime_error(
                             "INVALID_OPTION: experimental_data observable values must be finite numbers");
                     }
-                    pt.observables[k] = v.numVal;
+                    pt.observables[k] = v.asNumber();
                 }
                 expPoints.push_back(std::move(pt));
             }
@@ -1567,25 +1569,26 @@ std::unique_ptr<ResponseObject> handleAnalyze(const JsonValue& req) {
             }
             const auto paramNames = getOptionalStringArray(*optsObj, "parameter_names");
             const JsonValue* partVal = getField(*optsObj, "particles");
-            if (paramNames.empty() || !partVal || !partVal->isArray() || partVal->arrVal.empty()) {
+            if (paramNames.empty() || !partVal || !partVal->isArray() || partVal->asArray().empty()) {
                 throw std::runtime_error(
                     "INVALID_OPTION: posterior_predictive requires non-empty parameter_names and particles");
             }
+            const auto& partArr = partVal->asArray();
             std::vector<std::vector<double>> particles;
-            particles.reserve(partVal->arrVal.size());
-            for (const auto& row : partVal->arrVal) {
-                if (!row.isArray() || row.arrVal.size() != paramNames.size()) {
+            particles.reserve(partArr.size());
+            for (const auto& row : partArr) {
+                if (!row.isArray() || row.asArray().size() != paramNames.size()) {
                     throw std::runtime_error(
                         "INVALID_OPTION: each particle row must match parameter_names length");
                 }
                 std::vector<double> vec;
                 vec.reserve(paramNames.size());
-                for (const auto& num : row.arrVal) {
-                    if (!num.isNumber() || !std::isfinite(num.numVal)) {
+                for (const auto& num : row.asArray()) {
+                    if (!num.isNumber() || !std::isfinite(num.asNumber())) {
                         throw std::runtime_error(
                             "INVALID_OPTION: particle entries must be finite numbers");
                     }
-                    vec.push_back(num.numVal);
+                    vec.push_back(num.asNumber());
                 }
                 particles.push_back(std::move(vec));
             }
@@ -1657,10 +1660,6 @@ std::unique_ptr<ResponseObject> handleAnalyze(const JsonValue& req) {
                 "Unsupported analysis kind in bng3_interchange: '" + analysis + "'", prov));
         }
 
-        auto resp = std::make_unique<ResponseObject>();
-        resp->buffers.emplace_back();
-        resp->buffers.emplace_back(resultJson.begin(), resultJson.end());
-
         JsonWriter oss(resultJson.size() + 512);
         oss << "{"
             << "\"ok\":true,"
@@ -1679,8 +1678,10 @@ std::unique_ptr<ResponseObject> handleAnalyze(const JsonValue& req) {
         appendProvenanceJson(oss, prov);
         oss << "}";
 
-        const std::string metaJson = oss.str();
-        resp->buffers[0].assign(metaJson.begin(), metaJson.end());
+        auto resp = std::make_unique<ResponseObject>();
+        resp->buffers.reserve(2);
+        resp->buffers.push_back(oss.takeHostBuffer());
+        resp->buffers.push_back(HostBuffer::fromString(std::move(resultJson)));
         return resp;
     } catch (const std::exception& ex) {
         const std::string msg = ex.what();

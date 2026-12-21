@@ -401,3 +401,88 @@ TEST_CASE("nfnext GenericMatcher countAndSampleSimpleBond clamps non-unit and Na
         REQUIRE(sampled->second.particles().size() == 2u);
     }
 }
+
+TEST_CASE("PatternGraph::release_nodes and RxnList::add fast-path dedup semantics", "[PatternGraph][RxnList]") {
+    BNGcore::EntityType typeA("A", BNGcore::ENTITY_NODE_TYPE, BNGcore::NULL_STATE_TYPE);
+    BNGcore::PatternGraph src;
+    auto* n1 = new BNGcore::Node(typeA);
+    auto* n2 = new BNGcore::Node(typeA);
+    src.add_node(n1);
+    src.add_node(n2);
+    REQUIRE(src.size() == 2);
+    auto released = src.release_nodes();
+    REQUIRE(src.empty());
+    REQUIRE(released.size() == 2);
+    BNGcore::PatternGraph dst;
+    dst.reserve_nodes(released.size());
+    for (auto* ptr : released) {
+        dst.add_node(ptr);
+    }
+    REQUIRE(dst.size() == 2);
+
+    bng::ast::RxnList rxns;
+    // Null reaction (same reactant/product multiset) is dropped.
+    REQUIRE_FALSE(rxns.add(bng::ast::Rxn("null", {1, 0}, {0, 1}, "k", 1.0, "R0")));
+    REQUIRE(rxns.size() == 0);
+    // Order-independent reactant/product deduplication merges factors.
+    REQUIRE(rxns.add(bng::ast::Rxn("r1", {0, 1}, {2}, "k", 1.0, "R1")));
+    REQUIRE_FALSE(rxns.add(bng::ast::Rxn("r1_dup", {1, 0}, {2}, "k", 2.0, "R2")));
+    REQUIRE(rxns.size() == 1);
+    REQUIRE(rxns.all()[0].getFactor() == 3.0);
+    // Local rate contexts preserve distinct origin rules.
+    REQUIRE(rxns.add(bng::ast::Rxn("loc1", {0}, {1}, "f|local:1", 1.0, "R_a")));
+    REQUIRE(rxns.add(bng::ast::Rxn("loc2", {0}, {1}, "f|local:1", 1.0, "R_b")));
+    REQUIRE(rxns.size() == 3);
+    // Arrhenius function rates preserve distinct origin rules (case-insensitive).
+    auto arrExpr = bng::ast::Expression::function("Arrhenius", {
+        bng::ast::Expression::identifier("phi"),
+        bng::ast::Expression::identifier("Ea")
+    });
+    REQUIRE(rxns.add(bng::ast::Rxn("arr1", {0}, {2}, "Arrhenius(phi,Ea)", 1.0, "R_arr1", arrExpr)));
+    REQUIRE(rxns.add(bng::ast::Rxn("arr2", {0}, {2}, "Arrhenius(phi,Ea)", 1.0, "R_arr2", arrExpr)));
+    REQUIRE(rxns.size() == 5);
+
+    // >8 reactants/products exercises the RxnList heap-fallback sorting path.
+    std::vector<std::size_t> manyR = {9, 8, 7, 6, 5, 4, 3, 2, 1, 0};
+    std::vector<std::size_t> manyRSorted = {0, 1, 2, 3, 4, 5, 6, 7, 8, 9};
+    REQUIRE_FALSE(rxns.add(bng::ast::Rxn("many_null", manyR, manyRSorted, "k", 1.0, "R_many_null")));
+    std::vector<std::size_t> manyP = {10, 9, 8, 7, 6, 5, 4, 3, 2, 1};
+    REQUIRE(rxns.add(bng::ast::Rxn("many_ok", manyR, manyP, "k", 1.0, "R_many1")));
+    REQUIRE_FALSE(rxns.add(bng::ast::Rxn("many_ok_dup", manyRSorted, manyP, "k", 2.0, "R_many2")));
+    REQUIRE(rxns.size() == 6);
+    REQUIRE(rxns.all().back().getFactor() == 3.0);
+
+    // PatternGraph::get_label_ref, get_BNG2_string_with_compartments, and SpeciesList::addAfterExactMiss.
+    BNGcore::EntityType typeB("B", BNGcore::ENTITY_NODE_TYPE, BNGcore::NULL_STATE_TYPE);
+    BNGcore::PatternGraph pg1;
+    auto* a1 = new BNGcore::Node(typeA);
+    a1->set_compartment("CP");
+    auto* b1 = new BNGcore::Node(typeB);
+    b1->set_compartment("PM");
+    pg1.add_node(a1);
+    pg1.add_node(b1);
+    REQUIRE(pg1.get_BNG2_string_with_compartments() == "A().B()||CP,PM");
+    const std::string& lblRef = pg1.get_label_ref();
+    REQUIRE(lblRef == pg1.get_label());
+
+    bng::ast::SpeciesList spList;
+    bng::ast::Species sp1(bng::ast::SpeciesGraph(BNGcore::PatternGraph(pg1), ""), 1.0, false, "");
+    std::string exactKey;
+    REQUIRE_FALSE(spList.findExact(sp1, exactKey).has_value());
+    sp1.getSpeciesGraph().canonicalLabel();
+    auto [idx1, inserted1] = spList.addAfterExactMiss(std::move(sp1), exactKey);
+    REQUIRE(inserted1);
+    REQUIRE(idx1 == 0);
+    // Same graph with different molecule order misses exact-key if compartments differ, or hits label dedup.
+    BNGcore::PatternGraph pg2;
+    auto* b2 = new BNGcore::Node(typeB);
+    b2->set_compartment("PM");
+    auto* a2 = new BNGcore::Node(typeA);
+    a2->set_compartment("CP");
+    pg2.add_node(b2);
+    pg2.add_node(a2);
+    bng::ast::Species sp2(bng::ast::SpeciesGraph(std::move(pg2), ""), 0.0, false, "");
+    std::string exactKey2;
+    REQUIRE(spList.findExact(sp2, exactKey2).has_value());
+    REQUIRE(*spList.findExact(sp2, exactKey2) == 0);
+}

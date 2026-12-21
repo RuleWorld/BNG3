@@ -2,8 +2,8 @@
 
 #include <algorithm>
 #include <cctype>
+#include "atomizer/to_chars_compat.hpp"
 #include <charconv>
-#include "atomizer/double_format.hpp"
 #include <cmath>
 #include <cstdint>
 #include <cstdlib>
@@ -173,8 +173,8 @@ std::string format_python_float(double value) {
     if (std::isinf(value)) return value > 0.0 ? "inf" : "-inf";
 
     char buf[64];
-    std::size_t len = format_double_scientific(buf, sizeof(buf), value);
-    std::string_view sci(buf, len);
+    auto r = bng::atomizer::double_to_chars_scientific(buf, buf + sizeof(buf), value);
+    std::string_view sci(buf, static_cast<std::size_t>(r.ptr - buf));
 
     bool negative = false;
     if (!sci.empty() && sci.front() == '-') {
