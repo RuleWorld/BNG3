@@ -7,6 +7,11 @@
 #include <unordered_map>
 #include <unordered_set>
 
+#include "ast/Model.hpp"
+#include "ast/RxnList.hpp"
+#include "ast/SpeciesList.hpp"
+#include "compile/Document.hpp"
+
 namespace bng::compile {
 
 namespace {

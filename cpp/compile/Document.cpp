@@ -476,11 +476,11 @@ SetParameterOptions compileSetParameterOptions(
     if (!containsOnlyNumericActionSyntax(expressionSource)) {
         if (!valueWasQuoted) {
             try {
-                const auto expression = parser::parseExpression(expressionSource);
+                const auto parsedExpression = parser::parseExpression(expressionSource);
                 bool hasIdentifier = false;
                 bool hasOperator = false;
                 if (isParameterArithmeticExpression(
-                        expression, hasIdentifier, hasOperator) &&
+                        parsedExpression, hasIdentifier, hasOperator) &&
                     hasIdentifier && hasOperator) {
                     options.valueDiagnostic = setParameterValueDiagnostic(
                         source,

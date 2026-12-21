@@ -7,6 +7,9 @@
 #include <stdexcept>
 #include <utility>
 
+#include "ast/Model.hpp"
+#include "engine/NetworkGenerator.hpp"
+#include "engine/OdeIntegrator.hpp"
 #include "engine/DelayedSemanticsGuard.hpp"
 #include "io/JsonUtils.hpp"
 

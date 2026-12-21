@@ -534,8 +534,8 @@ bool observablePatternCountMatches(std::size_t count, const std::string& relatio
     throw std::runtime_error("unsupported observable relation: " + relation);
 }
 
-std::optional<StateId> CompiledComponentType::resolveState(const std::string& name) const {
-    const auto found = std::find(stateNames.begin(), stateNames.end(), name);
+std::optional<StateId> CompiledComponentType::resolveState(const std::string& stateName) const {
+    const auto found = std::find(stateNames.begin(), stateNames.end(), stateName);
     if (found == stateNames.end()) return std::nullopt;
     return StateId{id, static_cast<std::size_t>(std::distance(stateNames.begin(), found))};
 }
