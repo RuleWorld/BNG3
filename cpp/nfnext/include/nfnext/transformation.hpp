@@ -189,15 +189,23 @@ public:
 
 private:
     CompiledTransformation(TransformationIR ir, const ModelIR& model,
-                           std::vector<std::pair<std::size_t, std::uint32_t>> write_set)
-        : ir_(std::move(ir)), model_(&model), write_set_(std::move(write_set)) {}
+                           std::vector<std::pair<std::size_t, std::uint32_t>> write_set,
+                           bool fast_direct_ok)
+        : ir_(std::move(ir)), model_(&model), write_set_(std::move(write_set)),
+          fast_direct_ok_(fast_direct_ok) {}
     TransformationIR ir_;
     const ModelIR* model_{nullptr};
     std::vector<std::pair<std::size_t, std::uint32_t>> write_set_;
+    bool fast_direct_ok_{false};
     friend CompiledTransformation compileTransformation(const TransformationIR&, const ModelIR&);
     friend struct TransformationResult;
     friend TransformationResult applyTransformation(const CompiledTransformation&,
                                                     const MatchEmbedding&, GenericGraphState&);
+    friend void applyTransformationDirect(const CompiledTransformation&,
+                                          const ParticleId*, std::size_t,
+                                          const std::vector<std::vector<std::uint16_t>>*,
+                                          GenericGraphState&,
+                                          std::vector<std::pair<CreatedMoleculeId, ParticleId>>*);
 };
 
 struct TransformationResult {
@@ -213,6 +221,11 @@ private:
     std::map<CreatedMoleculeId, ParticleId> created_;
     friend TransformationResult applyTransformation(const CompiledTransformation&,
                                                     const MatchEmbedding&, GenericGraphState&);
+    friend void applyTransformationDirect(const CompiledTransformation&,
+                                          const ParticleId*, std::size_t,
+                                          const std::vector<std::vector<std::uint16_t>>*,
+                                          GenericGraphState&,
+                                          std::vector<std::pair<CreatedMoleculeId, ParticleId>>*);
 };
 
 CompiledTransformation compileTransformation(const TransformationIR& transformation,
@@ -223,5 +236,12 @@ TransformationResult applyTransformation(const TransformationIR& transformation,
 TransformationResult applyTransformation(const CompiledTransformation& transformation,
                                           const MatchEmbedding& embedding,
                                           GenericGraphState& state);
+void applyTransformationDirect(
+    const CompiledTransformation& transformation,
+    const ParticleId* reactant_particles,
+    std::size_t reactant_count,
+    const std::vector<std::vector<std::uint16_t>>* site_maps,
+    GenericGraphState& state,
+    std::vector<std::pair<CreatedMoleculeId, ParticleId>>* created_out = nullptr);
 
 } // namespace nfnext
