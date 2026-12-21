@@ -1485,12 +1485,13 @@ PatternGraph::match_index ( ) const
     {
         struct TaggedEntry
         {
-            uint64_t     type_hash;
-            const Node * node;
-            uint32_t     b_idx;
-            uint16_t     in_deg;
-            uint16_t     out_deg;
-            bool         is_mol;
+            uint64_t         type_hash;
+            const Node *     node;
+            const NodeType * type;
+            uint32_t         b_idx;
+            uint16_t         in_deg;
+            uint16_t         out_deg;
+            bool             is_mol;
         };
         constexpr size_t kStackMax = 64;
         TaggedEntry stack_buf[kStackMax];
@@ -1510,6 +1511,7 @@ PatternGraph::match_index ( ) const
             tagged[b] = TaggedEntry{
                 nt.type_hash(),
                 n,
+                &nt,
                 static_cast<uint32_t>(b),
                 static_cast<uint16_t>(in_d > 0xFFFFu ? 0xFFFFu : in_d),
                 static_cast<uint16_t>(out_d > 0xFFFFu ? 0xFFFFu : out_d),
@@ -1529,11 +1531,14 @@ PatternGraph::match_index ( ) const
         {
             const uint64_t h = tagged[i].type_hash;
             const uint32_t start = static_cast<uint32_t>(i);
+            const NodeType * uniform_type = tagged[i].type;
             uint32_t mol_cnt = 0;
             while ( i < pb && tagged[i].type_hash == h )
             {
+                if ( tagged[i].type != uniform_type ) uniform_type = nullptr;
                 built->entries[i] = PatternGraphMatchIndex::NodeEntry{
                     tagged[i].node,
+                    tagged[i].type,
                     tagged[i].b_idx,
                     tagged[i].in_deg,
                     tagged[i].out_deg
@@ -1544,7 +1549,7 @@ PatternGraph::match_index ( ) const
             if ( h == bond_hash )
                 built->bond_bucket_idx = static_cast<int32_t>(built->buckets.size());
             built->buckets.push_back( PatternGraphMatchIndex::TypeBucket{
-                h, start, static_cast<uint32_t>(i), mol_cnt
+                h, uniform_type, start, static_cast<uint32_t>(i), mol_cnt
             } );
         }
     }

@@ -711,17 +711,19 @@ namespace BNGcore
     {
         struct NodeEntry
         {
-            const Node * node;
-            uint32_t     b_idx;
-            uint16_t     in_deg;
-            uint16_t     out_deg;
+            const Node *     node;
+            const NodeType * type;
+            uint32_t         b_idx;
+            uint16_t         in_deg;
+            uint16_t         out_deg;
         };
         struct TypeBucket
         {
-            uint64_t type_hash;
-            uint32_t start;
-            uint32_t end;
-            uint32_t mol_count;
+            uint64_t         type_hash;
+            const NodeType * uniform_type; // non-null if all entries in [start,end) share this exact NodeType*
+            uint32_t         start;
+            uint32_t         end;
+            uint32_t         mol_count;
         };
         struct AdjBits
         {

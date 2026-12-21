@@ -2025,6 +2025,8 @@ struct ReactionRule::ExecutionState::Impl {
     bool synthesisApplied = false;
     std::size_t lastSpeciesListCapacity = 0;
     std::vector<std::size_t> lastProcessedInIteration;
+    std::vector<std::uint32_t> alreadySearchedEpoch;
+    std::uint32_t searchEpoch = 0;
     std::unique_ptr<ReactionRule> reverseRule;
     std::unique_ptr<ExecutionState> reverseState;
 };
@@ -3387,12 +3389,23 @@ std::vector<ReactionRule::EmbeddingResult> ReactionRule::findEmbeddingsForSpecie
     const auto& plan = patternCache_->reactantMatchPlans.at(patternIndex);
     const bool debug = std::getenv("BNG_DEBUG_EMBEDDINGS") != nullptr;
 
-    // Build flat bitset of species already in cache to avoid re-searching them
-    std::vector<unsigned char> alreadySearched(speciesList.size(), 0);
+    // Reuse epoch-stamped searched-species array to avoid O(speciesList.size())
+    // allocation and zero-fill on every findEmbeddingsForSpecies call.
+    if (execution.alreadySearchedEpoch.size() < speciesList.size()) {
+        execution.alreadySearchedEpoch.resize(speciesList.size(), 0);
+    }
+    if (++execution.searchEpoch == 0) {
+        std::fill(execution.alreadySearchedEpoch.begin(),
+                  execution.alreadySearchedEpoch.end(), 0);
+        execution.searchEpoch = 1;
+    }
+    const std::uint32_t curEpoch = execution.searchEpoch;
+    auto* epochArr = execution.alreadySearchedEpoch.data();
+    const std::size_t epochLen = execution.alreadySearchedEpoch.size();
     if (patternIndex < execution.patternMatches.size()) {
         for (const auto& existing : execution.patternMatches[patternIndex]) {
-            if (existing.speciesIndex < alreadySearched.size()) {
-                alreadySearched[existing.speciesIndex] = 1;
+            if (existing.speciesIndex < epochLen) {
+                epochArr[existing.speciesIndex] = curEpoch;
             }
         }
     }
@@ -3404,8 +3417,14 @@ std::vector<ReactionRule::EmbeddingResult> ReactionRule::findEmbeddingsForSpecie
     const bool hasPreFilter =
         !patternMoleculeReqs.empty() || needsAnyBoundBond || !requiredStatefulComps.empty();
 
-    std::vector<std::size_t> sortedCandidates(candidateSpecies.begin(), candidateSpecies.end());
-    std::sort(sortedCandidates.begin(), sortedCandidates.end());
+    std::vector<std::size_t> sortedCandidatesStorage;
+    const std::vector<std::size_t>* sortedCandidatesPtr = &candidateSpecies;
+    if (!std::is_sorted(candidateSpecies.begin(), candidateSpecies.end())) {
+        sortedCandidatesStorage.assign(candidateSpecies.begin(), candidateSpecies.end());
+        std::sort(sortedCandidatesStorage.begin(), sortedCandidatesStorage.end());
+        sortedCandidatesPtr = &sortedCandidatesStorage;
+    }
+    const auto& sortedCandidates = *sortedCandidatesPtr;
 
     // Precompute rule/pattern-constant flags outside the species loop.
     const bool speciesLevelTransport = reactantPattern.isCompartmentPrefix() &&
@@ -3559,10 +3578,10 @@ std::vector<ReactionRule::EmbeddingResult> ReactionRule::findEmbeddingsForSpecie
 
         // Skip species that have already been searched in previous iterations
         // (or repeated entries in candidateSpecies).
-        if (alreadySearched[speciesIndex]) {
+        if (epochArr[speciesIndex] == curEpoch) {
             continue;
         }
-        alreadySearched[speciesIndex] = 1;
+        epochArr[speciesIndex] = curEpoch;
 
         // Apply include/exclude reactant filters
         const auto& speciesObj = speciesList.get(speciesIndex);
@@ -3596,11 +3615,15 @@ std::vector<ReactionRule::EmbeddingResult> ReactionRule::findEmbeddingsForSpecie
                     prefilterOk = false;
                     break;
                 }
+                if (bucket->uniform_type == req.type && !req.type->is_bond_type()) {
+                    // Uniform bucket: bucket->mol_count is already the exact count of req.type molecules.
+                    continue;
+                }
                 std::size_t matched = 0;
                 for (uint32_t k = bucket->start; k < bucket->end; ++k) {
                     const auto& ent = entries[k];
                     if (ent.in_deg != 0) continue;
-                    const BNGcore::NodeType* tt = &ent.node->get_type();
+                    const BNGcore::NodeType* tt = ent.type;
                     if (tt->is_bond_type()) continue;
                     if (req.type == tt || req.type->equals_slow(*tt)) {
                         if (++matched >= req.needed) break;
@@ -3643,11 +3666,11 @@ std::vector<ReactionRule::EmbeddingResult> ReactionRule::findEmbeddingsForSpecie
                     break;
                 }
                 bool found = false;
+                const bool uniformSame = (bucket->uniform_type == req.type);
                 for (uint32_t k = bucket->start; k < bucket->end; ++k) {
                     const auto& ent = entries[k];
                     if (ent.in_deg == 0) continue;
-                    const BNGcore::NodeType* tt = &ent.node->get_type();
-                    if (req.type == tt || req.type->equals_slow(*tt)) {
+                    if (uniformSame || req.type == ent.type || req.type->equals_slow(*ent.type)) {
                         const auto& ts = ent.node->get_state();
                         const bool stEq = (req.labelState != nullptr && &ts.get_type() == req.stateType)
                             ? req.labelState->equals_same_type(static_cast<const BNGcore::LabelState&>(ts))
