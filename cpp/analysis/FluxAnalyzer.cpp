@@ -5,6 +5,9 @@
 #include <sstream>
 #include <stdexcept>
 
+#include "ast/Model.hpp"
+#include "engine/NetworkGenerator.hpp"
+#include "engine/OdeIntegrator.hpp"
 #include "io/JsonUtils.hpp"
 
 namespace bng::analysis {

@@ -9,6 +9,8 @@
 #include <unordered_map>
 #include <unordered_set>
 
+#include "ast/Model.hpp"
+#include "engine/NetworkGenerator.hpp"
 #include "io/JsonUtils.hpp"
 
 namespace bng::engine {

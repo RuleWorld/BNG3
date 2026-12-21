@@ -5,8 +5,8 @@
 #include <string>
 #include <vector>
 
-#include "ast/Model.hpp"
-#include "engine/NetworkGenerator.hpp"
+namespace bng::ast { class Model; }
+namespace bng::engine { struct GeneratedNetwork; }
 
 namespace bng::analysis {
 

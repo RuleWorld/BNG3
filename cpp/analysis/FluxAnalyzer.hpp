@@ -4,9 +4,11 @@
 #include <string>
 #include <vector>
 
-#include "ast/Model.hpp"
-#include "engine/NetworkGenerator.hpp"
-#include "engine/OdeIntegrator.hpp"
+namespace bng::ast { class Model; }
+namespace bng::engine {
+struct GeneratedNetwork;
+struct OdeResult;
+}
 
 namespace bng::analysis {
 
