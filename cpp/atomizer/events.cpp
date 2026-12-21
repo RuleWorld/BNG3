@@ -6,6 +6,7 @@
 #include <array>
 #include <cctype>
 #include <charconv>
+#include "atomizer/double_format.hpp"
 #include <cmath>
 #include <cstdio>
 #include <cstdlib>
@@ -259,15 +260,15 @@ std::string format_python_float_str(double value) {
     if (std::isinf(value)) return value > 0.0 ? "1e309" : "-1e309";
     if (value == 0.0) return std::signbit(value) ? "-0.0" : "0.0";
     char buf[64];
-    auto r = std::to_chars(buf, buf + sizeof(buf), value, std::chars_format::scientific);
-    std::string_view sci(buf, static_cast<std::size_t>(r.ptr - buf));
+    std::size_t len = format_double_scientific(buf, sizeof(buf), value);
+    std::string_view sci(buf, len);
     bool negative = false;
     if (!sci.empty() && sci.front() == '-') {
         negative = true;
         sci.remove_prefix(1);
     }
     std::size_t epos = sci.find('e');
-    if (epos == std::string_view::npos) return std::string(buf, r.ptr);
+    if (epos == std::string_view::npos) return std::string(buf, len);
     std::string_view mant = sci.substr(0, epos);
     std::string_view exp_sv = sci.substr(epos + 1);
     if (!exp_sv.empty() && exp_sv.front() == '+') exp_sv.remove_prefix(1);

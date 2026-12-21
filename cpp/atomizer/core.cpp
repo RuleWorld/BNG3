@@ -3,6 +3,7 @@
 #include <algorithm>
 #include <cctype>
 #include <charconv>
+#include "atomizer/double_format.hpp"
 #include <cmath>
 #include <cstdint>
 #include <cstdlib>
@@ -172,8 +173,8 @@ std::string format_python_float(double value) {
     if (std::isinf(value)) return value > 0.0 ? "inf" : "-inf";
 
     char buf[64];
-    auto r = std::to_chars(buf, buf + sizeof(buf), value, std::chars_format::scientific);
-    std::string_view sci(buf, static_cast<std::size_t>(r.ptr - buf));
+    std::size_t len = format_double_scientific(buf, sizeof(buf), value);
+    std::string_view sci(buf, len);
 
     bool negative = false;
     if (!sci.empty() && sci.front() == '-') {
