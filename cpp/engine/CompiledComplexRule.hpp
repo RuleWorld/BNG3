@@ -173,7 +173,7 @@ public:
         }
 
         // Only support reactant-side local scopes here; product-side scopes or
-        // zero-rate structural pruning with local scopes stay on legacy.
+        // vanishing rate structural pruning with local scopes stay on legacy.
         if (!direction.localScopes.empty()) {
             if (pruneZeroRates) return std::nullopt;
             for (const auto& sc : direction.localScopes) {
@@ -510,12 +510,12 @@ public:
         SpeciesListT& speciesList,
         RxnListT& reactions,
         const ProductFilterT& productFilter,
-        std::size_t speciesBoundary,
+        std::size_t speciesLimit,
         CompiledSpeciesIndex& speciesIndex) {
-        const std::size_t boundary = std::min(speciesBoundary, speciesList.size());
-        if (boundary <= processedUpTo_) return 0;
+        const std::size_t limit = std::min(speciesLimit, speciesList.size());
+        if (limit <= processedUpTo_) return 0;
 
-        speciesIndex.sync(speciesList, boundary);
+        speciesIndex.sync(speciesList, limit);
 
         const std::size_t nR = reactants_.size();
         const std::size_t nMatchPats = (nR == 2 && reactantsSymmetric_) ? 1 : nR;
@@ -526,14 +526,14 @@ public:
             firstNew[p] = cachedMatches_[p].size();
             const auto& pat = reactants_[p];
 
-            // Pick the smallest inverted-index posting slice in [processedUpTo_, boundary).
+            // Pick the smallest inverted-index posting slice in [processedUpTo_, limit).
             const std::vector<std::size_t>* bestPosting = nullptr;
             std::vector<std::size_t>::const_iterator bestLo, bestHi;
-            std::size_t bestCount = boundary - processedUpTo_;
+            std::size_t bestCount = limit - processedUpTo_;
 
             const auto considerPosting = [&](const std::vector<std::size_t>& posting) {
                 const auto lo = std::lower_bound(posting.begin(), posting.end(), processedUpTo_);
-                const auto hi = std::lower_bound(lo, posting.end(), boundary);
+                const auto hi = std::lower_bound(lo, posting.end(), limit);
                 const std::size_t cnt = static_cast<std::size_t>(hi - lo);
                 if (cnt < bestCount) {
                     bestCount = cnt;
@@ -565,7 +565,7 @@ public:
                     findPatternEmbeddings(p, spIdx, cs, cachedMatches_[p]);
                 }
             } else {
-                for (std::size_t spIdx = processedUpTo_; spIdx < boundary; ++spIdx) {
+                for (std::size_t spIdx = processedUpTo_; spIdx < limit; ++spIdx) {
                     if (speciesList.get(spIdx).rulesApplied()) continue;
                     const auto& cs = speciesIndex.get(spIdx);
                     if (!cs.valid) continue;
@@ -576,7 +576,7 @@ public:
             if (cachedMatches_[p].size() > firstNew[p]) anyNew = true;
         }
 
-        processedUpTo_ = boundary;
+        processedUpTo_ = limit;
         if (!anyNew) return 0;
         for (std::size_t p = 0; p < nMatchPats; ++p) {
             if (cachedMatches_[p].empty()) return 0;
