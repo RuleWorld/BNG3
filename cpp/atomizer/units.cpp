@@ -4,6 +4,7 @@
 #include <bit>
 #include <cctype>
 #include <cerrno>
+#include "atomizer/to_chars_compat.hpp"
 #include <charconv>
 #include <cmath>
 #include <cstdio>
@@ -647,7 +648,7 @@ std::optional<Decimal60> Decimal60::from_double_repr(double value) {
     if (!std::isfinite(value)) return std::nullopt;
     if (value == 0.0) return zero();
     char buf[64];
-    auto res = std::to_chars(buf, buf + sizeof(buf), value);
+    auto res = bng::atomizer::double_to_chars_general(buf, buf + sizeof(buf), value);
     if (res.ec != std::errc{}) return std::nullopt;
     return from_string(std::string_view(buf, static_cast<std::size_t>(res.ptr - buf)));
 }

@@ -13,6 +13,9 @@ namespace bng::ast { class SpeciesGraph; class SpeciesList; class RxnList; }
 
 namespace bng::engine {
 
+struct CompiledModelSchema;
+class CompiledSpeciesIndex;
+
 // Backend-specific lowering of one resolved BioNetGen rule direction into the
 // mature native network-expansion engine. The semantic input is CompiledRule;
 // ast::ReactionRule is retained only as a private execution implementation.
@@ -23,7 +26,8 @@ public:
                     const compile::CompiledModel& model,
                     compile::BNGcoreLoweringContext& loweringContext,
                     bool reverseDirection = false,
-                    bool pruneZeroRates = false);
+                    bool pruneZeroRates = false,
+                    const CompiledModelSchema* sharedSchema = nullptr);
     ~NetworkRulePlan();
     NetworkRulePlan(NetworkRulePlan&&) noexcept;
     NetworkRulePlan& operator=(NetworkRulePlan&&) noexcept;
@@ -40,7 +44,8 @@ public:
         ast::RxnList& reactions,
         std::size_t currentIteration,
         const std::function<bool(const ast::SpeciesGraph&)>& productFilter,
-        std::size_t speciesBoundary);
+        std::size_t speciesBoundary,
+        CompiledSpeciesIndex* speciesIndex = nullptr);
 
 private:
     struct Impl;
@@ -50,6 +55,7 @@ private:
 std::vector<NetworkRulePlan> lowerNetworkRules(
     const compile::CompiledModel& model,
     compile::BNGcoreLoweringContext& loweringContext,
-    bool pruneZeroRates = false);
+    bool pruneZeroRates = false,
+    const CompiledModelSchema* sharedSchema = nullptr);
 
 } // namespace bng::engine

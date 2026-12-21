@@ -1,4 +1,5 @@
 #include "CppExportWriter.hpp"
+#include "engine/NetworkGenerator.hpp"
 
 #include "EnergyExportGuard.hpp"
 #include "NetWriter.hpp"

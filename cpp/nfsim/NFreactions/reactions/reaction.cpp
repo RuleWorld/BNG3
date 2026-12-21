@@ -1173,7 +1173,7 @@ void BasicRxnClass::remove(Molecule *m, unsigned int reactantPos)
 
 
 
-void BasicRxnClass::notifyRateFactorChange(Molecule * m, int reactantIndex, int rxnListIndex)
+void BasicRxnClass::notifyRateFactorChange(Molecule* /*m*/, int /*reactantIndex*/, int /*rxnListIndex*/)
 {
 	cerr<<"You are trying to notify a Basic Reaction of a rate Factor Change!!! You should only use this"<<endl;
 	cerr<<"function for DORrxnClass rules!  For this offense, I must abort now."<<endl;
@@ -1709,7 +1709,7 @@ void BasicRxnClass::printFullDetails() const
 }
 
 
-void BasicRxnClass::pickRuleMonkeyMappingSets(double random_A_number) const
+void BasicRxnClass::pickRuleMonkeyMappingSets(double /*random_A_number*/) const
 {
 	NfsimRNG& rng = system->getMappingRNG();
 	if (dynamicCompartmentVolumeScaling && n_reactants == 2 && !this->totalRateFlag) {

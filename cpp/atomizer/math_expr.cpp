@@ -1,5 +1,6 @@
 #include "atomizer/math_expr.hpp"
 
+#include "atomizer/to_chars_compat.hpp"
 #include <charconv>
 #include <cmath>
 #include <cstdlib>
@@ -21,7 +22,7 @@ MathExprPtr make_number(double value, std::string raw, bool is_int) {
             is_int = true;
         } else {
             char buf[64];
-            auto r = std::to_chars(buf, buf + sizeof(buf), value);
+            auto r = bng::atomizer::double_to_chars_general(buf, buf + sizeof(buf), value);
             raw.assign(buf, r.ptr);
         }
     }
@@ -490,7 +491,7 @@ std::string format_python_float(double value) {
     if (value == 0.0) return std::signbit(value) ? "-0.0" : "0.0";
 
     char buf[64];
-    auto r = std::to_chars(buf, buf + sizeof(buf), value, std::chars_format::scientific);
+    auto r = bng::atomizer::double_to_chars_scientific(buf, buf + sizeof(buf), value);
     std::string_view sci(buf, static_cast<std::size_t>(r.ptr - buf));
 
     bool negative = false;

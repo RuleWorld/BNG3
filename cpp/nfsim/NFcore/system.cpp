@@ -1100,7 +1100,7 @@ void System::prepareForSimulation()
 				"        \"typeID\": " + to_string(allMoleculeTypes.at(mt)->getTypeID()) + ",\n" <<
 				"        \"components\": [";
 			//deal with components
-			for (unsigned int mtci=0; mtci<allMoleculeTypes.at(mt)->getNumOfComponents(); mtci++) {
+			for (int mtci=0; mtci<allMoleculeTypes.at(mt)->getNumOfComponents(); mtci++) {
 				// we enter every component and a list of states
 				this->getReactionFileStream() << "\"" <<
 					  allMoleculeTypes.at(mt)->getComponentName(mtci) << "\"";
@@ -1113,7 +1113,7 @@ void System::prepareForSimulation()
 			this->getReactionFileStream() << "],\n        \"componentStates\": [";
 			//deal with components
 			vector < vector < string > > comp_states = allMoleculeTypes.at(mt)->getPossibleCompStates();
-			for (unsigned int mtci=0; mtci<allMoleculeTypes.at(mt)->getNumOfComponents(); mtci++) {
+			for (int mtci=0; mtci<allMoleculeTypes.at(mt)->getNumOfComponents(); mtci++) {
 				// we enter every component and a list of states
 				this->getReactionFileStream() << "[";
 				for (unsigned int mtcpsi=0; mtcpsi<comp_states[mtci].size(); mtcpsi++) {
@@ -3040,7 +3040,7 @@ void System::outputAllObservableCounts(double cSampleTime, int eventCounter)
 
 
 	if(useBinaryOutput) {
-		double count=0.0; int oTot=0;
+		double count=0.0;
 
 		outputFileStream.write((char *)&cSampleTime, sizeof(double));
 		for(obsIter = obsToOutput.begin(); obsIter != obsToOutput.end(); obsIter++) {

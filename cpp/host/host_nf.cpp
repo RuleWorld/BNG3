@@ -43,6 +43,7 @@ namespace {
 
 static constexpr const char* kModuleName = "bng3_nf";
 
+using bng::host::HostBuffer;
 using bng::host::JsonParser;
 using bng::host::JsonValue;
 using bng::host::JsonWriter;
@@ -62,7 +63,7 @@ using bng::host::jsonString;
 // ---------------------------------------------------------------------------
 
 struct ResponseObject {
-    std::vector<std::vector<uint8_t>> buffers;
+    std::vector<HostBuffer> buffers;
 };
 
 struct HostContext {
@@ -94,21 +95,16 @@ uint32_t storeResponse(HostContext& ctx, std::unique_ptr<ResponseObject> resp) {
     return handle;
 }
 
-std::unique_ptr<ResponseObject> makeJsonResponse(const std::string& json) {
+std::unique_ptr<ResponseObject> makeJsonResponse(std::string json) {
     auto resp = std::make_unique<ResponseObject>();
-    resp->buffers.emplace_back(json.begin(), json.end());
+    resp->buffers.push_back(HostBuffer::fromString(std::move(json)));
     return resp;
 }
 
-std::vector<uint8_t> packDoublesLE(const std::vector<double>& values) {
-    if (values.size() > (std::numeric_limits<std::size_t>::max() / sizeof(double))) {
-        throw std::overflow_error("Buffer size overflow");
-    }
-    std::vector<uint8_t> bytes(values.size() * sizeof(double));
-    if (!values.empty()) {
-        std::memcpy(bytes.data(), values.data(), bytes.size());
-    }
-    return bytes;
+std::unique_ptr<ResponseObject> makeStaticJsonResponse(std::string_view json) {
+    auto resp = std::make_unique<ResponseObject>();
+    resp->buffers.push_back(HostBuffer::fromStatic(json));
+    return resp;
 }
 
 std::string lowercase(std::string s) {
@@ -391,7 +387,7 @@ struct CoutCaptureGuard {
 // Request handlers
 // ---------------------------------------------------------------------------
 
-std::unique_ptr<ResponseObject> handleHello() {
+BNG_HOST_NOINLINE std::unique_ptr<ResponseObject> handleHello() {
     static const std::string cachedHello = []() {
         Provenance prov;
         prov.networkFree = true;
@@ -432,10 +428,10 @@ std::unique_ptr<ResponseObject> handleHello() {
         oss << "}";
         return oss.takeString();
     }();
-    return makeJsonResponse(cachedHello);
+    return makeStaticJsonResponse(cachedHello);
 }
 
-std::unique_ptr<ResponseObject> handleNfRun(const JsonValue& req) {
+BNG_HOST_NOINLINE std::unique_ptr<ResponseObject> handleNfRun(const JsonValue& req) {
     Provenance prov;
     prov.networkFree = true;
     prov.engineCore = "nfcore";
@@ -482,7 +478,7 @@ std::unique_ptr<ResponseObject> handleNfRun(const JsonValue& req) {
 
     if (const JsonValue* stopIfVal = getField(req, "stop_if");
         stopIfVal && !stopIfVal->isNull() &&
-        (!stopIfVal->isString() || !stopIfVal->strVal.empty())) {
+        (!stopIfVal->isString() || !stopIfVal->asString().empty())) {
         return makeJsonResponse(buildErrorJson(
             "nf_run", "unsupported", "capability", "UNSUPPORTED_OPTION",
             "stop_if is not supported on network-free (NFsim) simulation",
@@ -491,7 +487,7 @@ std::unique_ptr<ResponseObject> handleNfRun(const JsonValue& req) {
 
     if (const JsonValue* sampleTimesVal = getField(req, "sample_times");
         sampleTimesVal && !sampleTimesVal->isNull() &&
-        (!sampleTimesVal->isArray() || !sampleTimesVal->arrVal.empty())) {
+        (!sampleTimesVal->isArray() || !sampleTimesVal->asArray().empty())) {
         return makeJsonResponse(buildErrorJson(
             "nf_run", "unsupported", "capability", "UNSUPPORTED_OPTION",
             "sample_times is not supported on network-free (NFsim) simulation",
@@ -606,14 +602,14 @@ std::unique_ptr<ResponseObject> handleNfRun(const JsonValue& req) {
         }
         try {
             auto& plist = model->getParameters();
-            for (const auto& [name, val] : paramOverrides->objVal) {
-                if (!val.isNumber() || !std::isfinite(val.numVal)) {
+            for (const auto& [name, val] : paramOverrides->asObject()) {
+                if (!val.isNumber() || !std::isfinite(val.asNumber())) {
                     return makeJsonResponse(buildErrorJson(
                         "nf_run", "failed", "capability", "INVALID_NUMERIC_OPTION",
                         "Non-finite or non-numeric parameter override for '" + name + "'",
                         prov));
                 }
-                plist.add(bng::ast::Parameter(name, bng::ast::Expression::number(val.numVal)));
+                plist.add(bng::ast::Parameter(name, bng::ast::Expression::number(val.asNumber())));
             }
             plist.evaluateAll(tStart);
             model->refreshParameterDependentCompartments();
@@ -631,8 +627,8 @@ std::unique_ptr<ResponseObject> handleNfRun(const JsonValue& req) {
                 "nf_run", "failed", "transport", "INVALID_ARG",
                 "compartment_overrides must be a JSON object", prov));
         }
-        for (const auto& [name, val] : compOverrides->objVal) {
-            if (!val.isNumber() || !std::isfinite(val.numVal) || val.numVal <= 0.0) {
+        for (const auto& [name, val] : compOverrides->asObject()) {
+            if (!val.isNumber() || !std::isfinite(val.asNumber()) || val.asNumber() <= 0.0) {
                 return makeJsonResponse(buildErrorJson(
                     "nf_run", "failed", "capability", "INVALID_NUMERIC_OPTION",
                     "Compartment override for '" + name + "' must be positive finite number",
@@ -641,7 +637,7 @@ std::unique_ptr<ResponseObject> handleNfRun(const JsonValue& req) {
             bool found = false;
             for (auto& comp : model->getCompartments()) {
                 if (comp.getName() == name) {
-                    comp.setVolume(val.numVal);
+                    comp.setVolume(val.asNumber());
                     found = true;
                     break;
                 }
@@ -663,14 +659,14 @@ std::unique_ptr<ResponseObject> handleNfRun(const JsonValue& req) {
                 "nf_run", "failed", "transport", "INVALID_ARG",
                 "species_overrides must be a JSON object", prov));
         }
-        for (const auto& [pattern, val] : spOverrides->objVal) {
-            if (!val.isNumber() || !std::isfinite(val.numVal) || val.numVal < 0.0) {
+        for (const auto& [pattern, val] : spOverrides->asObject()) {
+            if (!val.isNumber() || !std::isfinite(val.asNumber()) || val.asNumber() < 0.0) {
                 return makeJsonResponse(buildErrorJson(
                     "nf_run", "failed", "capability", "INVALID_NUMERIC_OPTION",
                     "Species override for '" + pattern + "' must be non-negative finite number",
                     prov));
             }
-            seedAmountOverrides[pattern] = val.numVal;
+            seedAmountOverrides[pattern] = val.asNumber();
         }
     }
 
@@ -952,9 +948,9 @@ std::unique_ptr<ResponseObject> handleNfRun(const JsonValue& req) {
     appendProvenanceJson(oss, prov);
     oss << "}";
 
-    auto resp = makeJsonResponse(oss.str());
-    resp->buffers.push_back(packDoublesLE(timePoints));
-    resp->buffers.push_back(packDoublesLE(obsCols));
+    auto resp = makeJsonResponse(oss.takeString());
+    resp->buffers.push_back(HostBuffer::fromDoublesLE(std::move(timePoints)));
+    resp->buffers.push_back(HostBuffer::fromDoublesLE(std::move(obsCols)));
     return resp;
 }
 

@@ -12,8 +12,8 @@ using namespace std;
 bool NFinput::FindReactionRuleSymmetry(
 		TiXmlElement * pRxnRule,
 		System * s,
-		map <string,double> &parameter,
-		map<string,int> &allowedStates,
+		map <string,double>& /*parameter*/,
+		map<string,int>& /*allowedStates*/,
 		map <string, component> &symComps,
 		map <string, component> &symRxnCenter,
 		bool verbose)
@@ -395,7 +395,8 @@ void assembleFullSymmetryList(
 
 			for(unsigned int i=0; i<moleculeIds.size(); i++) {
 				if(moleculeIds.at(i).compare(thisMoleculeId)==0)
-					moleculeIndex = i; break;
+					moleculeIndex = i;
+				break;
 			}
 			if(moleculeIndex==-1) {
 				moleculeIndex = moleculeIds.size();
@@ -491,9 +492,9 @@ bool isMoleculePermuationValid(
 		int mId,
 		vector <vector <vector <component> > > &symmetries,
 		vector <vector <int> > &originalPosition,
-		vector <string> &uniqueComponents,
+		vector <string>& /*uniqueComponents*/,
 		vector <int> &currentPosition,
-		vector <map <string,component> > &thisMoleculeSymMap
+		vector <map <string,component> >& /*thisMoleculeSymMap*/
 		)
 {
 	//First check if this permutation is self consistent (meaning each
@@ -639,7 +640,7 @@ void assembleOffRxnCenterSymClasses(
 
 
 bool NFinput::generateRxnPermutations(vector<map<string,component> > &permutations,
-		map<string,component> &symComps,
+		map<string,component>& /*symComps*/,
 		map<string,component> &symRxnCenter,
 		bool verbose)
 {
@@ -818,7 +819,7 @@ bool NFinput::readPatternForSymmetry(
 		string patternName,
 		map <string, component> &comps,
 		map <string, component> &symComps,
-		bool verbose)
+		bool /*verbose*/)
 {
 	TiXmlElement *pMol;
 	for ( pMol = pListOfMol->FirstChildElement("Molecule"); pMol != 0; pMol = pMol->NextSiblingElement("Molecule"))
@@ -876,10 +877,9 @@ bool NFinput::readPatternForSymmetry(
 				//Make sure the number of binding sites makes sense here
 				if(pComp->Attribute("numberOfBonds")) {
 					string numOfBonds = pComp->Attribute("numberOfBonds");
-					int numOfBondsInt = -1;
 					if(numOfBonds!="+" && numOfBonds!="*" &&numOfBonds!="?") {
 						try {
-							numOfBondsInt = NFutil::convertToInt(numOfBonds);
+							(void)NFutil::convertToInt(numOfBonds);
 						} catch (std::runtime_error e) {
 							cerr<<"I couldn't parse the numberOfBonds value when creating pattern: "<<patternName<<endl;
 							cerr<<e.what()<<endl;

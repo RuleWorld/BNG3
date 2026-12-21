@@ -1,5 +1,9 @@
 #include <catch2/catch_test_macros.hpp>
 
+#include <atomic>
+#include <thread>
+#include <vector>
+
 #include "parser/BNGAstVisitor.hpp"
 #include "engine/NetworkGenerator.hpp"
 #include "core/Ullmann.hpp"
@@ -187,4 +191,345 @@ end actions
         BNGcore::List<BNGcore::Map> maps;
         REQUIRE(selfMatcher.find_maps(maps) == 2);
     }
+
+    // 4. find_maps preserves Gb's canonical Nauty node indices across matches.
+    dimerGraph.get_label();
+    std::vector<int> canonicalIndices;
+    for (auto it = dimerGraph.begin(); it != dimerGraph.end(); ++it) {
+        canonicalIndices.push_back((*it)->get_index());
+    }
+    {
+        BNGcore::UllmannSGIso matcher(dimerGraph, dimerGraph);
+        BNGcore::List<BNGcore::Map> maps;
+        REQUIRE(matcher.find_maps(maps) == 2);
+    }
+    std::vector<int> afterIndices;
+    for (auto it = dimerGraph.begin(); it != dimerGraph.end(); ++it) {
+        afterIndices.push_back((*it)->get_index());
+    }
+    REQUIRE(afterIndices == canonicalIndices);
+
+    // 5. find_first_map stops immediately on first accepted map and respects predicate rejection.
+    {
+        BNGcore::UllmannSGIso matcher(dimerGraph, dimerGraph);
+        std::size_t visited = 0;
+        REQUIRE(matcher.find_first_map([&](const BNGcore::Map&) {
+            ++visited;
+            return true;
+        }));
+        REQUIRE(visited == 1);
+    }
+    {
+        BNGcore::UllmannSGIso matcher(dimerGraph, dimerGraph);
+        std::size_t visited = 0;
+        REQUIRE_FALSE(matcher.find_first_map([&](const BNGcore::Map&) {
+            ++visited;
+            return false;
+        }));
+        REQUIRE(visited == 2);
+    }
+    {
+        BNGcore::UllmannSGIso matcher(dimerGraph, dimerGraph);
+        matcher.set_max_maps(1);
+        BNGcore::List<BNGcore::Map> maps;
+        REQUIRE(matcher.find_maps(maps) == 1);
+        REQUIRE(maps.size() == 1);
+    }
+}
+
+TEST_CASE("Ullmann: multi-word bitset path for graphs with >64 nodes", "[Ullmann]") {
+    // Build a chain of 16 A(l,r,x~0) molecules linked l-r:
+    // 16 molecules + 48 components + 15 bound bonds + 2 unbound markers = 81 nodes (> 64).
+    std::string chain;
+    for (int i = 0; i < 16; ++i) {
+        if (i > 0) chain += ".";
+        chain += "A(l";
+        if (i > 0) chain += "!" + std::to_string(i);
+        chain += ",r";
+        if (i + 1 < 16) chain += "!" + std::to_string(i + 1);
+        chain += ",x~0)";
+    }
+    auto model = parseModel(
+        "begin parameters\n  k 1.0\nend parameters\n"
+        "begin molecule types\n  A(l,r,x~0~1)\nend molecule types\n"
+        "begin seed species\n  " + chain + " 1\n"
+        "  A(l,r!1,x~0).A(l!1,r,x~0) 1\n"
+        "end seed species\n"
+        "begin reaction rules\n  A(r!1,x~0).A(l!1,x~0) -> A(r!1,x~1).A(l!1,x~0) k\nend reaction rules\n"
+        "begin actions\n  generate_network({overwrite=>1,max_iter=>1})\nend actions\n");
+
+    engine::NetworkGenerator gen(*model);
+    auto network = gen.generate(std::filesystem::path("test_ullmann_gt64.bngl"));
+    const auto& chainGraph = network.species.get(0).getSpeciesGraph().getGraph();
+    REQUIRE(chainGraph.size() > 64);
+
+    // Self-isomorphism on a directed asymmetric l-r chain of 16 A's has exactly 1 automorphism.
+    {
+        BNGcore::UllmannSGIso selfMatcher(chainGraph, chainGraph);
+        BNGcore::List<BNGcore::Map> maps;
+        REQUIRE(selfMatcher.find_maps(maps) == 1);
+        REQUIRE(maps.size() == 1);
+    }
+    {
+        BNGcore::UllmannSGIso selfMatcher(chainGraph, chainGraph);
+        REQUIRE(selfMatcher.find_first_map([](const BNGcore::Map&) { return true; }));
+    }
+    // 15 internal l-r bonds in the 16-mer chain -> 15 distinct single-step chain matches -> 15 new chain species + 1 dimer product + 2 seeds = 18 species.
+    REQUIRE(network.species.size() == 18);
+}
+
+TEST_CASE("Ullmann: concurrent find_maps on shared const PatternGraphs is thread-safe", "[Ullmann]") {
+    auto model = parseModel(R"(
+begin parameters
+    k 1.0
+end parameters
+begin molecule types
+    A(b,x~0~1)
+    B(a)
+end molecule types
+begin seed species
+    A(b!1,x~0).B(a!1) 1
+end seed species
+begin reaction rules
+    A(b!1,x~0).B(a!1) -> A(b!1,x~1).B(a!1) k
+end reaction rules
+begin actions
+    generate_network({overwrite=>1})
+end actions
+)");
+    engine::NetworkGenerator gen(*model);
+    auto network = gen.generate(std::filesystem::path("test_ullmann_mt.bngl"));
+    const auto& speciesGraph = network.species.get(0).getSpeciesGraph().getGraph();
+    speciesGraph.get_label();
+    std::vector<int> expectedIndices;
+    for (auto it = speciesGraph.begin(); it != speciesGraph.end(); ++it) {
+        expectedIndices.push_back((*it)->get_index());
+    }
+
+    std::atomic<int> failures{0};
+    std::vector<std::thread> threads;
+    for (int t = 0; t < 8; ++t) {
+        threads.emplace_back([&]() {
+            for (int iter = 0; iter < 500; ++iter) {
+                BNGcore::UllmannSGIso matcher(speciesGraph, speciesGraph);
+                BNGcore::List<BNGcore::Map> maps;
+                if (matcher.find_maps(maps) != 1) {
+                    failures.fetch_add(1, std::memory_order_relaxed);
+                }
+            }
+        });
+    }
+    for (auto& th : threads) th.join();
+    REQUIRE(failures.load() == 0);
+
+    std::vector<int> afterIndices;
+    for (auto it = speciesGraph.begin(); it != speciesGraph.end(); ++it) {
+        afterIndices.push_back((*it)->get_index());
+    }
+    REQUIRE(afterIndices == expectedIndices);
+}
+
+TEST_CASE("Ullmann: reusable reset_target, constrain_node, for_each_match, and Map move", "[Ullmann]") {
+    // 16-molecule chain (>64 nodes) plus a 2-molecule dimer (<=64 nodes) to exercise
+    // both multi-word and single-word dirty-row/singleton refinement and target reuse.
+    std::string chain;
+    for (int i = 0; i < 16; ++i) {
+        if (i > 0) chain += ".";
+        chain += "A(l";
+        if (i > 0) chain += "!" + std::to_string(i);
+        chain += ",r";
+        if (i + 1 < 16) chain += "!" + std::to_string(i + 1);
+        chain += ",x~0)";
+    }
+    auto model = parseModel(
+        "begin parameters\n  k 1.0\nend parameters\n"
+        "begin molecule types\n  A(l,r,x~0~1)\nend molecule types\n"
+        "begin seed species\n  " + chain + " 1\n"
+        "  A(l,r!1,x~0).A(l!1,r,x~0) 1\n"
+        "  A(l,r,x~1) 1\n"
+        "end seed species\n"
+        "begin reaction rules\n"
+        "  A(r!1,x~0).A(l!1,x~0) -> A(r!1,x~1).A(l!1,x~0) k\n"
+        "end reaction rules\n"
+        "begin actions\n  generate_network({overwrite=>1,max_iter=>1})\nend actions\n");
+
+    engine::NetworkGenerator gen(*model);
+    auto network = gen.generate(std::filesystem::path("test_ullmann_reuse.bngl"));
+    const auto& pattern = model->getReactionRules()[0].getReactantPatterns()[0].getGraph();
+    const auto& chainGraph = network.species.get(0).getSpeciesGraph().getGraph();
+    const auto& dimerGraph = network.species.get(1).getSpeciesGraph().getGraph();
+    const auto& monomerGraph = network.species.get(2).getSpeciesGraph().getGraph();
+    REQUIRE(chainGraph.size() > 64);
+    REQUIRE(dimerGraph.size() <= 64);
+
+    // Find first molecule node in pattern
+    const BNGcore::Node* firstPatMol = nullptr;
+    size_t firstPatMolIdx = 0;
+    const auto& pNodes = pattern.node_vector();
+    for (size_t i = 0; i < pNodes.size(); ++i) {
+        if (pNodes[i]->in_degree() == 0 && !pNodes[i]->get_type().is_bond_type()) {
+            firstPatMol = pNodes[i];
+            firstPatMolIdx = i;
+            break;
+        }
+    }
+    REQUIRE(firstPatMol != nullptr);
+
+    // Reuse a single matcher across 3 different target graphs (multi-word, single-word, infeasible).
+    BNGcore::UllmannSGIso reusable(pattern);
+
+    reusable.reset_target(chainGraph);
+    size_t chainMatches = 0;
+    std::vector<const BNGcore::Node*> matchedAnchors;
+    reusable.for_each_match([&](BNGcore::Node* const* cur, size_t n) {
+        REQUIRE(n == pattern.size());
+        ++chainMatches;
+        matchedAnchors.push_back(cur[firstPatMolIdx]);
+        return true;
+    });
+    REQUIRE(chainMatches == 15);
+
+    // Anchor to a specific molecule in the >64-node chain -> exactly 1 match.
+    reusable.constrain_node(firstPatMol, matchedAnchors[7]);
+    size_t anchoredMatches = 0;
+    reusable.for_each_match([&](BNGcore::Node* const* cur, size_t) {
+        REQUIRE(cur[firstPatMolIdx] == matchedAnchors[7]);
+        ++anchoredMatches;
+        return true;
+    });
+    REQUIRE(anchoredMatches == 1);
+
+    // Switch target to monomer (infeasible) -> clears constraint and returns 0.
+    reusable.reset_target(monomerGraph);
+    REQUIRE(reusable.for_each_match([](BNGcore::Node* const*, size_t) { return true; }) == 0);
+
+    // Switch target to dimer (<=64 nodes) -> exactly 1 match, verify move of materialized Map.
+    reusable.reset_target(dimerGraph);
+    BNGcore::Map movedMap;
+    size_t dimerMatches = reusable.for_each_match([&](BNGcore::Node* const*, size_t) {
+        BNGcore::Map tmp = reusable.materialize_map();
+        movedMap = std::move(tmp);
+        return true;
+    });
+    REQUIRE(dimerMatches == 1);
+    REQUIRE(movedMap.size() == pattern.size());
+    REQUIRE(movedMap.get_source_graph() == &pattern);
+    REQUIRE(movedMap.get_target_graph() == &dimerGraph);
+}
+
+TEST_CASE("PatternMatching: anchored countPatternMatchesForScopedMolecule and wildcard bond dedup", "[Ullmann][PatternMatching]") {
+    auto model = parseModel(R"(
+begin parameters
+    k 1.0
+end parameters
+begin molecule types
+    S(n,s,x~U~D)
+end molecule types
+begin seed species
+    S(n!1,s!2,x~U).S(n!3,s!1,x~D).S(n!2,s!3,x~U) 1
+end seed species
+begin reaction rules
+    S(n!1,x~U).S(s!1,x~D) -> S(n!1,x~D).S(s!1,x~D) k
+    S(n!+,x~U) -> S(n!+,x~D) k
+    S(n!?,x~U) -> S(n!?,x~D) k
+end reaction rules
+begin actions
+    generate_network({overwrite=>1,max_iter=>1})
+end actions
+)");
+    engine::NetworkGenerator gen(*model);
+    auto network = gen.generate(std::filesystem::path("test_pattern_matching_scoped.bngl"));
+    const auto& species = network.species.get(0).getSpeciesGraph();
+    const auto& rules = model->getReactionRules();
+    const auto& exactBondPat = rules[0].getReactantPatterns()[0];
+    const auto& boundWildPat = rules[1].getReactantPatterns()[0];
+    const auto& anyWildPat = rules[2].getReactantPatterns()[0];
+
+    // Collect the 3 S molecule nodes in the 3-ring (2 in state U, 1 in state D).
+    std::vector<const BNGcore::Node*> uMols;
+    std::vector<const BNGcore::Node*> dMols;
+    for (const BNGcore::Node* node : species.getGraph().node_vector()) {
+        if (node->in_degree() != 0 || node->get_type().is_bond_type()) continue;
+        bool isU = false;
+        for (auto it = node->edges_out_begin(); it != node->edges_out_end(); ++it) {
+            if ((*it)->get_type().get_type_name() == "x" &&
+                (*it)->get_state().get_BNG2_string() == "~U") {
+                isU = true;
+            }
+        }
+        if (isU) uMols.push_back(node);
+        else dMols.push_back(node);
+    }
+    REQUIRE(uMols.size() == 2);
+    REQUIRE(dMols.size() == 1);
+
+    // Unscoped counts across the 3-ring:
+    REQUIRE(core::patternMatchesSpecies(exactBondPat, species));
+    REQUIRE(core::countPatternMatches(exactBondPat, species) == 1);
+    REQUIRE(core::countPatternMatches(boundWildPat, species) == 2);
+    REQUIRE(core::countPatternMatches(anyWildPat, species) == 2);
+
+    // Scoped counts summed across all molecules must equal unscoped counts,
+    // and D-state anchor must yield 0 for U-anchored patterns.
+    std::size_t sumExact = 0;
+    std::size_t sumBoundWild = 0;
+    std::size_t sumAnyWild = 0;
+    for (const BNGcore::Node* m : uMols) {
+        sumExact += core::countPatternMatchesForScopedMolecule(exactBondPat, species, m);
+        sumBoundWild += core::countPatternMatchesForScopedMolecule(boundWildPat, species, m);
+        sumAnyWild += core::countPatternMatchesForScopedMolecule(anyWildPat, species, m);
+    }
+    REQUIRE(sumExact == 1);
+    REQUIRE(sumBoundWild == 2);
+    REQUIRE(sumAnyWild == 2);
+    REQUIRE(core::countPatternMatchesForScopedMolecule(exactBondPat, species, dMols[0]) == 0);
+    REQUIRE(core::countPatternMatchesForScopedMolecule(boundWildPat, species, dMols[0]) == 0);
+    REQUIRE(core::countPatternMatchesForScopedMolecule(anyWildPat, species, dMols[0]) == 0);
+}
+
+TEST_CASE("Core: NodeType hash equality and LabelState fast comparison semantics", "[Ullmann][Core]") {
+    BNGcore::LabelStateType stType1("S", "0");
+    stType1.add_state("P");
+    stType1.add_state("PP");
+    BNGcore::LabelStateType stType2("S", "0");
+    stType2.add_state("P");
+    stType2.add_state("PP");
+
+    // Distinct NodeType instances with identical name+parent must compare equal;
+    // same name with different parent (molecule vs component) must compare unequal.
+    BNGcore::EntityType molA1("X", BNGcore::ENTITY_NODE_TYPE, BNGcore::NULL_STATE_TYPE);
+    BNGcore::EntityType molA2("X", BNGcore::ENTITY_NODE_TYPE, BNGcore::NULL_STATE_TYPE);
+    BNGcore::EntityType compX("X", molA1, stType1);
+    REQUIRE(molA1 == molA2);
+    REQUIRE(molA1.type_hash() == molA2.type_hash());
+    REQUIRE(molA1 != compX);
+    REQUIRE(BNGcore::BOND_NODE_TYPE.is_bond_type());
+    REQUIRE(BNGcore::BOND_NODE_TYPE == BNGcore::BOND_NODE_TYPE);
+
+    // LabelState wildcard transitions via set_state and 1-char/multi-char equality.
+    // Compare through const BNGcore::State& to match virtual State::operator==
+    // and avoid C++20 reversed-operator ambiguity on Clang 15.
+    BNGcore::LabelState s0(stType1, "0");
+    BNGcore::LabelState sP(stType1, "P");
+    BNGcore::LabelState sPP(stType1, "PP");
+    BNGcore::LabelState sWild(stType2, "?");
+    const BNGcore::State& bs0 = s0;
+    const BNGcore::State& bsP = sP;
+    const BNGcore::State& bsPP = sPP;
+    const BNGcore::State& bsWild = sWild;
+    REQUIRE_FALSE(s0.is_wildcard());
+    REQUIRE(sWild.is_wildcard());
+    REQUIRE(bs0 == bsWild);
+    REQUIRE(bsWild == bsPP);
+    REQUIRE(bs0 != bsP);
+    REQUIRE(bsP != bsPP);
+    REQUIRE(s0.less(sP));
+    REQUIRE(sP.less(sPP));
+    REQUIRE(s0.set_state("?"));
+    REQUIRE(s0.is_wildcard());
+    REQUIRE(bs0 == bsP);
+    REQUIRE(s0.set_state("PP"));
+    REQUIRE_FALSE(s0.is_wildcard());
+    REQUIRE(bs0 == bsPP);
+    REQUIRE(bs0 != bsP);
 }

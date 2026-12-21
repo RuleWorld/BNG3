@@ -1,0 +1,22 @@
+---
+Checks: >
+  -*,
+  bugprone-*,
+  -bugprone-easily-swappable-parameters,
+  -bugprone-narrowing-conversions,
+  -bugprone-implicit-widening-of-multiplication-result,
+  -bugprone-branch-clone,
+  performance-*,
+  modernize-*,
+  -modernize-use-trailing-return-type,
+  -modernize-avoid-c-arrays,
+  readability-function-cognitive-complexity
+WarningsAsErrors: ''
+HeaderFilterRegex: '^(.*/)?cpp/(actions|analysis|ast|atomizer|bindings|cli|compile|core|engine|host|io|nfnext|parser)/.*\.(hpp|hh|h)$'
+ExcludeHeaderFilterRegex: '^(.*/)?(third_party|cpp/parser/generated|cpp/nfsim)/.*'
+CheckOptions:
+  - key: readability-function-cognitive-complexity.Threshold
+    value: '35'
+  - key: readability-function-cognitive-complexity.IgnoreMacros
+    value: 'true'
+FormatStyle: none

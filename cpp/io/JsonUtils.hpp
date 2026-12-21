@@ -1,5 +1,6 @@
 #pragma once
 
+#include <charconv>
 #include <cmath>
 #include <cstdio>
 #include <string>
@@ -52,6 +53,12 @@ inline std::string formatJsonDouble(double val) {
         return "null";
     }
     char buf[32];
+#if defined(__cpp_lib_to_chars) && __cpp_lib_to_chars >= 201611L
+    auto [ptr, ec] = std::to_chars(buf, buf + sizeof(buf), val, std::chars_format::general, 15);
+    if (ec == std::errc{}) {
+        return std::string(buf, static_cast<std::size_t>(ptr - buf));
+    }
+#endif
     const int n = std::snprintf(buf, sizeof(buf), "%.15g", val);
     return n > 0 ? std::string(buf, static_cast<std::size_t>(n)) : std::string("0");
 }

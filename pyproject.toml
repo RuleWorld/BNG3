@@ -146,8 +146,14 @@ extend-exclude = [
 ]
 
 [tool.ruff.lint]
+# Repo-wide blocking gate (unused imports/vars, undefined names).
+# Expanded complexity, simplification, and bug-pattern rules (E, F, B, SIM, C90, UP)
+# are enforced on changed PR files in CI and configured via mccabe below.
 select = ["F401", "F821", "F841"]
-ignore = []
+ignore = ["E501"]
+
+[tool.ruff.lint.mccabe]
+max-complexity = 15
 
 [tool.ruff.lint.per-file-ignores]
 "**/__init__.py" = ["F401"]

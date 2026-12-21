@@ -129,6 +129,7 @@ struct PythonExportHelpers {
     bool needRem = false;
     bool needArrhenius = false;
     std::vector<std::size_t> hillSubstrateSpecies;
+    std::vector<double> tfunStepKnots;
     std::filesystem::path modelSourcePath;
     std::filesystem::path tfunBaseDir;
 };
@@ -363,6 +364,22 @@ std::string renderExprToPython(
             throw std::invalid_argument("Python export cannot lower malformed table function");
         }
         helpers.needTfun = true;
+        if (expr.tableMethod() == "step") {
+            const auto& counterExpr = expr.args().front();
+            const bool isTimeCounter =
+                (counterExpr.kind() == Kind::Identifier ||
+                 ((counterExpr.kind() == Kind::Function ||
+                   counterExpr.kind() == Kind::ObservableRef) &&
+                  counterExpr.args().empty())) &&
+                (counterExpr.name() == "time" || counterExpr.name() == "t");
+            if (isTimeCounter) {
+                for (std::size_t i = 1; i < xs.size(); ++i) {
+                    if (std::isfinite(xs[i]) && ys[i] != ys[i - 1]) {
+                        helpers.tfunStepKnots.push_back(xs[i]);
+                    }
+                }
+            }
+        }
         const std::string counter = renderExprToPython(expr.args().front(), paramIndex, obsIndex, helpers);
         std::ostringstream out;
         out << std::setprecision(17) << "_bng_tfun([";
@@ -875,9 +892,49 @@ std::string PythonExportWriter::write(
     }
     pyFuncs << "    return ratelaws\n\n";
 
+    // Render reaction delay expressions before emitting helper definitions so
+    // any helper functions referenced in delay= expressions are included.
+    std::vector<std::string> lagExprs;
+    std::vector<int> rxnLagIdx(nRxns, -1);
+    if (hasDelayedRxns) {
+        std::map<std::string, int> lagExprMap;
+        for (std::size_t r = 0; r < nRxns; ++r) {
+            if (rxnHasDelaySlot[r]) {
+                const auto& rxn = network.reactions.all()[r];
+                std::string exprPy;
+                if (rxn.getDelayExpression()) {
+                    const auto expandedDelay = ast::partialEvaluate(*rxn.getDelayExpression(), model.getFunctions());
+                    exprPy = renderExprToPython(expandedDelay, paramIndex, {}, helpers);
+                } else {
+                    std::ostringstream ds;
+                    ds << std::setprecision(17) << rxnDelays[r];
+                    exprPy = ds.str();
+                }
+                auto it = lagExprMap.find(exprPy);
+                if (it == lagExprMap.end()) {
+                    const int idx = static_cast<int>(lagExprs.size());
+                    lagExprMap.emplace(exprPy, idx);
+                    lagExprs.push_back(exprPy);
+                    rxnLagIdx[r] = idx;
+                } else {
+                    rxnLagIdx[r] = it->second;
+                }
+            }
+        }
+    }
+
+    if (!helpers.tfunStepKnots.empty()) {
+        std::sort(helpers.tfunStepKnots.begin(), helpers.tfunStepKnots.end());
+        helpers.tfunStepKnots.erase(
+            std::unique(helpers.tfunStepKnots.begin(), helpers.tfunStepKnots.end()),
+            helpers.tfunStepKnots.end());
+    }
+
+    bool emittedSolveIvpImport = hasDelayedRxns || !opts.stiff;
     if (helpers.needHill) {
-        if (!hasDelayedRxns && opts.stiff && !helpers.hillSubstrateSpecies.empty()) {
+        if (!emittedSolveIvpImport && !helpers.hillSubstrateSpecies.empty()) {
             py << "from scipy.integrate import solve_ivp\n\n";
+            emittedSolveIvpImport = true;
         }
         py << "_HILL_SUBSTRATE_SPECIES = (";
         for (std::size_t i = 0; i < helpers.hillSubstrateSpecies.size(); ++i) {
@@ -1127,38 +1184,21 @@ std::string PythonExportWriter::write(
            << "        alpha = (0.5 * x - half_lo) / (half_hi - half_lo)\n"
            << "    return (1.0 - alpha) * ys[i] + alpha * ys[lo]\n\n";
     }
+    if (!helpers.tfunStepKnots.empty()) {
+        if (!emittedSolveIvpImport) {
+            py << "from scipy.integrate import solve_ivp\n\n";
+            emittedSolveIvpImport = true;
+        }
+        py << "_TFUN_STEP_KNOTS = (";
+        for (std::size_t i = 0; i < helpers.tfunStepKnots.size(); ++i) {
+            py << std::setprecision(17) << helpers.tfunStepKnots[i] << ",";
+        }
+        py << ")\n\n";
+    }
     py << pyFuncs.str();
 
     // ===== dydt / DDE RHS and simulation =====
     if (hasDelayedRxns) {
-        // Group positive delays into unique lag slots.
-        std::vector<std::string> lagExprs;
-        std::vector<int> rxnLagIdx(nRxns, -1);
-        std::map<std::string, int> lagExprMap;
-        for (std::size_t r = 0; r < nRxns; ++r) {
-            if (rxnHasDelaySlot[r]) {
-                const auto& rxn = network.reactions.all()[r];
-                std::string exprPy;
-                if (rxn.getDelayExpression()) {
-                    const auto expandedDelay = ast::partialEvaluate(*rxn.getDelayExpression(), model.getFunctions());
-                    exprPy = renderExprToPython(expandedDelay, paramIndex, {}, helpers);
-                } else {
-                    std::ostringstream ds;
-                    ds << std::setprecision(17) << rxnDelays[r];
-                    exprPy = ds.str();
-                }
-                auto it = lagExprMap.find(exprPy);
-                if (it == lagExprMap.end()) {
-                    const int idx = static_cast<int>(lagExprs.size());
-                    lagExprMap.emplace(exprPy, idx);
-                    lagExprs.push_back(exprPy);
-                    rxnLagIdx[r] = idx;
-                } else {
-                    rxnLagIdx[r] = it->second;
-                }
-            }
-        }
-
         // Split stoichiometry into immediate (current state) and delayed (lag k) terms.
         // Ordinary (delay==0): both reactants (-) and products (+) are immediate.
         // Consuming delayed: reactants (-) are immediate; products (+) are delayed at lag k.
@@ -1236,6 +1276,13 @@ std::string PythonExportWriter::write(
         py << "    min_lag = pos_lags[0]\n";
         py << "    pts = {t0, t_end}\n";
         py << "    frontier = [t0]\n";
+        if (!helpers.tfunStepKnots.empty()) {
+            py << "    for _k in _TFUN_STEP_KNOTS:\n";
+            py << "        if t0 + 1e-12 < _k < t_end - 1e-12:\n";
+            py << "            if all(abs(_k - existing) > 1e-12 for existing in pts):\n";
+            py << "                pts.add(_k)\n";
+            py << "                frontier.append(_k)\n";
+        }
         py << "    while frontier and len(pts) < 4096:\n";
         py << "        cur = frontier.pop(0)\n";
         py << "        for lag in pos_lags:\n";
@@ -1289,7 +1336,11 @@ std::string PythonExportWriter::write(
         py << "            seg_mid = 0.5 * (seg_a + seg_b)\n";
         py << "            active_lags = [seg_mid >= t0 + float(lag) for lag in lags]\n";
         py << "            sol = solve_ivp(\n";
-        py << "                lambda t, y, _al=active_lags: dydt_dde(t, y, history_fn, parameters, lags, _al),\n";
+        if (!helpers.tfunStepKnots.empty()) {
+            py << "                lambda t, y, _al=active_lags, _sa=seg_a, _sb=seg_b: dydt_dde(math.nextafter(_sb, _sa) if t >= _sb else t, y, history_fn, parameters, lags, _al),\n";
+        } else {
+            py << "                lambda t, y, _al=active_lags: dydt_dde(t, y, history_fn, parameters, lags, _al),\n";
+        }
         py << "                (seg_a, seg_b),\n";
         py << "                y_curr,\n";
         py << "                method='RK45',\n";
@@ -1455,6 +1506,43 @@ std::string PythonExportWriter::write(
             py << "    finally:\n";
             py << "        _hill_mode_active = False\n";
             py << "        _hill_exhausted = set()\n";
+        } else if (!helpers.tfunStepKnots.empty()) {
+            const std::string ivpMethod = opts.stiff ? "BDF" : "RK45";
+            py << "    species_out = np.zeros((len(timepoints), N_SPECIES))\n";
+            py << "    if len(timepoints) > 0:\n";
+            py << "        species_out[0, :] = species_init\n";
+            py << "    t_curr = float(timepoints[0]) if len(timepoints) > 0 else 0.0\n";
+            py << "    t_final = float(timepoints[-1]) if len(timepoints) > 0 else t_curr\n";
+            py << "    y_curr = species_init.copy()\n";
+            py << "    seg_knots = [t_curr] + [k for k in _TFUN_STEP_KNOTS if t_curr < k < t_final] + ([t_final] if t_final > t_curr else [])\n";
+            py << "    idx = 1\n";
+            py << "    n_times = len(timepoints)\n";
+            py << "    for seg_a, seg_b in zip(seg_knots[:-1], seg_knots[1:]):\n";
+            py << "        seg_eval = []\n";
+            py << "        seg_indices = []\n";
+            py << "        while idx < n_times and float(timepoints[idx]) <= seg_b:\n";
+            py << "            seg_eval.append(float(timepoints[idx]))\n";
+            py << "            seg_indices.append(idx)\n";
+            py << "            idx += 1\n";
+            py << "        t_eval_arg = seg_eval + ([seg_b] if (not seg_eval or seg_eval[-1] < seg_b) else [])\n";
+            py << "        sol = solve_ivp(\n";
+            py << "            lambda t, y, _sa=seg_a, _sb=seg_b: dydt(y, math.nextafter(_sb, _sa) if t >= _sb else t, parameters),\n";
+            py << "            (seg_a, seg_b),\n";
+            py << "            y_curr,\n";
+            py << "            method='" << ivpMethod << "',\n";
+            py << "            t_eval=t_eval_arg,\n";
+            py << "            atol=" << std::scientific << opts.atol << ",\n";
+            py << "            rtol=" << opts.rtol << ",\n";
+            if (opts.maxStep > 0.0) {
+                py << "            max_step=" << opts.maxStep << ",\n";
+            }
+            py << std::defaultfloat;
+            py << "        )\n";
+            py << "        if not sol.success:\n";
+            py << "            raise RuntimeError(f'ODE integration failed: {sol.message}')\n";
+            py << "        for k_i, out_i in enumerate(seg_indices):\n";
+            py << "            species_out[out_i, :] = sol.y[:, k_i]\n";
+            py << "        y_curr = sol.y[:, -1].copy()\n";
         } else if (!opts.stiff) {
             py << "    sol = solve_ivp(\n";
             py << "        lambda t, y: dydt(y, t, parameters),\n";

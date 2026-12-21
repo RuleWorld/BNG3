@@ -130,6 +130,10 @@ public:
     // before ordinary mass-action species factors are applied. This supports
     // independent parity checks of the runtime expression evaluator.
     std::vector<double> evaluateRateCoefficients(double t, const double* y) const;
+    // Direct-method analyses need discrete rate laws and availability checks,
+    // including for absolute fluxes. The output buffer is reused between events.
+    void evaluateSsaPropensities(double time, const std::vector<double>& state,
+                                std::vector<double>& propensities) const;
     // CVODE integrates a scaled state to keep very small SBML amounts and
     // very large converted rate constants numerically well-conditioned.
     void cvodeDerivs(double t, const double* y, double* dydt) const;
@@ -377,6 +381,24 @@ private:
             Sat,
             MM4,
             Hill,
+            Abs,
+            Floor,
+            Ceil,
+            Rint,
+            Sign,
+            Not,
+            Eq,
+            Ne,
+            Lt,
+            Le,
+            Gt,
+            Ge,
+            And,
+            Or,
+            Xor,
+            Min,
+            Max,
+            If,
         };
         Op op = Op::Const;
         bool dependsOnState = false;
@@ -392,15 +414,18 @@ private:
         std::vector<std::size_t> obsDeps;
         std::vector<std::size_t> speciesDeps;
         bool dependsOnState = false;
+        bool hasConditional = false;
     };
     struct AnalyticalDiffCache {
         std::uint64_t odeGeneration = 0;
         bool odeAnalyzed = false;
         bool odeSupported = false;
+        bool odeHasConditional = false;
         std::vector<CompiledDiffExpr> functionalExprs;
         std::uint64_t algebraicGeneration = 0;
         bool idaAnalyzed = false;
         bool idaSupported = false;
+        bool idaHasConditional = false;
         std::vector<CompiledDiffExpr> algebraicExprs;
         mutable std::vector<double> nodeVals;
         mutable std::vector<double> nodeDots;

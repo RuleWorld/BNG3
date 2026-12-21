@@ -115,7 +115,7 @@ int MoleculeList::create(Molecule *&m)
 }
 
 
-void MoleculeList::remove(int listId, Molecule *m)
+void MoleculeList::remove(int listId, Molecule* /*m*/)
 {
 	// I think this is redundant (see below).  --Justin
 	//Make sure this mappingSet is not empty

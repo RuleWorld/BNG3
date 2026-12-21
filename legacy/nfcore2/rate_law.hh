@@ -51,11 +51,11 @@ struct RateExpressionBinding {
         : kind(RATE_EXPRESSION_CONSTANT), target(0), component(0),
           state_component(std::numeric_limits<std::uint32_t>::max()), state_value(-1),
           bond_component(std::numeric_limits<std::uint32_t>::max()), bond_state(-1),
-          molecule_type(std::numeric_limits<std::uint32_t>::max()), scope(-1),
+          molecule_type(std::numeric_limits<std::uint32_t>::max()),
           partner_molecule_type(std::numeric_limits<std::uint32_t>::max()),
           partner_component(std::numeric_limits<std::uint32_t>::max()),
           partner_state_component(std::numeric_limits<std::uint32_t>::max()),
-          partner_state_value(-1),
+          partner_state_value(-1), scope(-1),
           compartment(std::numeric_limits<std::uint32_t>::max()), compartment_ancestry(false),
           destination_compartment(std::numeric_limits<std::uint32_t>::max()), value(0.0) {}
 
@@ -74,10 +74,10 @@ struct RateExpressionFunction {
     std::vector<std::string> arguments;
     // NFsim TFUN metadata. Empty tables retain ordinary expression-function
     // behavior; populated tables are interpolated at evaluation time.
-    std::vector<double> table_x;
-    std::vector<double> table_y;
-    std::string table_method;
-    std::string table_counter;
+    std::vector<double> table_x{};
+    std::vector<double> table_y{};
+    std::string table_method{};
+    std::string table_counter{};
 };
 
 // Bounded, source-derived rate descriptors. Constant rates retain the old
