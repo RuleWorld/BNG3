@@ -533,3 +533,111 @@ TEST_CASE("Core: NodeType hash equality and LabelState fast comparison semantics
     REQUIRE(bs0 == bsPP);
     REQUIRE(bs0 != bsP);
 }
+
+TEST_CASE("PatternGraph MatchIndex invalidates on mutation and survives move", "[ullmann][core]") {
+    BNGcore::LabelStateType stType("S", "0");
+    stType.add_state("P");
+    BNGcore::EntityType molA("A", BNGcore::ENTITY_NODE_TYPE, BNGcore::NULL_STATE_TYPE);
+    BNGcore::EntityType compX("x", molA, stType);
+
+    // Pattern: A(x~P!+) — molecule A with component x~P bound to a bond node.
+    BNGcore::PatternGraph pat;
+    auto* pMol = pat.add_node(*std::make_unique<BNGcore::Node>(molA));
+    auto* pComp = pat.add_node(*std::make_unique<BNGcore::Node>(compX));
+    pat.set_node_state(pComp, BNGcore::LabelState(stType, "P"));
+    auto* pBond = pat.add_node(*std::make_unique<BNGcore::Node>(BNGcore::BOND_NODE_TYPE));
+    pat.set_node_state(pBond, BNGcore::BOUND_STATE);
+    pat.add_edge(pMol, pComp);
+    pat.add_edge(pComp, pBond);
+
+    // Target starts without bond -> 0 matches (populates MatchIndex).
+    BNGcore::PatternGraph target;
+    auto* tMol = target.add_node(*std::make_unique<BNGcore::Node>(molA));
+    auto* tComp = target.add_node(*std::make_unique<BNGcore::Node>(compX));
+    target.set_node_state(tComp, BNGcore::LabelState(stType, "P"));
+    target.add_edge(tMol, tComp);
+
+    BNGcore::UllmannSGIso matcher(pat, target);
+    BNGcore::List<BNGcore::Map> maps;
+    REQUIRE(matcher.find_maps(maps) == 0);
+
+    // Mutate target by adding bound bond node & edge -> MatchIndex must invalidate.
+    auto* tBond = target.add_node(*std::make_unique<BNGcore::Node>(BNGcore::BOND_NODE_TYPE));
+    target.set_node_state(tBond, BNGcore::BOUND_STATE);
+    target.add_edge(tComp, tBond);
+
+    matcher.reset_target(target);
+    maps.clear();
+    REQUIRE(matcher.find_maps(maps) == 1);
+
+    // Move target into a new graph and verify cached MatchIndex & adjacency remain valid.
+    BNGcore::PatternGraph movedTarget(std::move(target));
+    matcher.reset_target(movedTarget);
+    maps.clear();
+    REQUIRE(matcher.find_maps(maps) == 1);
+
+    // Delete edge -> MatchIndex must invalidate and match count drops to 0.
+    movedTarget.delete_edge(tComp, tBond);
+    matcher.reset_target(movedTarget);
+    maps.clear();
+    REQUIRE(matcher.find_maps(maps) == 0);
+}
+
+TEST_CASE("Node SmallNodeVector spill and inline/shared State copy-on-write", "[ullmann][core]") {
+    BNGcore::LabelStateType stType("S", "0");
+    stType.add_state("P");
+    BNGcore::EntityType molA("A", BNGcore::ENTITY_NODE_TYPE, BNGcore::NULL_STATE_TYPE);
+    BNGcore::EntityType compX("x", molA, stType);
+
+    // Inline LabelState construction, copy, state update, and destruction.
+    BNGcore::Node c1(compX);
+    REQUIRE(c1.get_state().get_BNG2_string() == "~0");
+    REQUIRE(c1.set_state(BNGcore::LabelState(stType, "P")));
+    REQUIRE(c1.get_state().get_BNG2_string() == "~P");
+    BNGcore::Node c2(c1);
+    REQUIRE(c2.get_state().get_BNG2_string() == "~P");
+    REQUIRE(c2.set_state(BNGcore::LabelState(stType, "0")));
+    REQUIRE(c1.get_state().get_BNG2_string() == "~P");
+    REQUIRE(c2.get_state().get_BNG2_string() == "~0");
+
+    // Shared static BondState isolation through set_state().
+    BNGcore::Node b1(BNGcore::BOND_NODE_TYPE);
+    REQUIRE(b1.get_state() == BNGcore::UNBOUND_STATE);
+    REQUIRE(b1.set_state(BNGcore::BOUND_STATE));
+    REQUIRE(b1.get_state() == BNGcore::BOUND_STATE);
+    BNGcore::Node b2(b1);
+    REQUIRE(b2.set_state(BNGcore::UNBOUND_STATE));
+    REQUIRE(b2.get_state() == BNGcore::UNBOUND_STATE);
+    REQUIRE(b1.get_state() == BNGcore::BOUND_STATE);
+    REQUIRE(BNGcore::BOUND_STATE.get_BNG2_string() == "!+");
+
+    // SmallNodeVector heap spill (>2 in-edges, >8 out-edges) and swap-remove delete.
+    BNGcore::Node hub(molA);
+    std::vector<std::unique_ptr<BNGcore::Node>> children;
+    for (int i = 0; i < 12; ++i) {
+        children.push_back(std::make_unique<BNGcore::Node>(compX));
+        hub.add_edge_out(children.back().get());
+        hub.add_edge_in(children.back().get());
+    }
+    REQUIRE(hub.out_degree() == 12);
+    REQUIRE(hub.in_degree() == 12);
+    REQUIRE(hub.find_out_edge(children[9].get()) != hub.edges_out_end());
+    REQUIRE(hub.delete_edge_out(children[9].get()));
+    REQUIRE(hub.delete_edge_in(children[3].get()));
+    REQUIRE(hub.out_degree() == 11);
+    REQUIRE(hub.in_degree() == 11);
+    REQUIRE(hub.find_out_edge(children[9].get()) == hub.edges_out_end());
+    REQUIRE(hub.find_in_edge(children[3].get()) == hub.edges_in_end());
+
+    // Process-wide singleton identity across TUs: Node constructed in Node.cpp
+    // shares the exact same BOUND_STATE / UNBOUND_STATE / BOND_NODE_TYPE /
+    // NULL_STATE_TYPE addresses visible to callers in other TUs.
+    BNGcore::Node bondCheck(BNGcore::BOND_NODE_TYPE);
+    REQUIRE(&bondCheck.get_type() == &BNGcore::BOND_NODE_TYPE);
+    REQUIRE(&bondCheck.get_state() == &BNGcore::UNBOUND_STATE);
+    REQUIRE(&bondCheck.get_state().get_type() == &BNGcore::BOND_STATE_TYPE);
+    REQUIRE(bondCheck.set_state(BNGcore::BOUND_STATE));
+    REQUIRE(&bondCheck.get_state() == &BNGcore::BOUND_STATE);
+    BNGcore::Node molCheck(molA);
+    REQUIRE(&molCheck.get_state().get_type() == &BNGcore::NULL_STATE_TYPE);
+}

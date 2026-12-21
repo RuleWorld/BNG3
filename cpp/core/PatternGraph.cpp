@@ -84,7 +84,8 @@ PatternGraph::PatternGraph ( PatternGraph && source ) noexcept
   : nodes( std::move(source.nodes) ),
     label( std::move(source.label) ),
     canonical_flag( source.canonical_flag ),
-    rawString_( std::move(source.rawString_) )
+    rawString_( std::move(source.rawString_) ),
+    match_index_( source.match_index_.exchange( nullptr, std::memory_order_acq_rel ) )
 {
     source.canonical_flag = false;
 }
@@ -94,6 +95,7 @@ PatternGraph & PatternGraph::operator= ( PatternGraph && source ) noexcept
 {
     if ( this != &source )
     {
+        invalidate_match_index();
         // delete existing nodes
         for ( auto * node : nodes )
             delete node;
@@ -101,6 +103,9 @@ PatternGraph & PatternGraph::operator= ( PatternGraph && source ) noexcept
         label = std::move(source.label);
         canonical_flag = source.canonical_flag;
         rawString_ = std::move(source.rawString_);
+        match_index_.store(
+            source.match_index_.exchange( nullptr, std::memory_order_acq_rel ),
+            std::memory_order_release );
         source.canonical_flag = false;
     }
     return *this;
@@ -109,6 +114,7 @@ PatternGraph & PatternGraph::operator= ( PatternGraph && source ) noexcept
 // Destructor
 PatternGraph::~PatternGraph ( )
 {
+    invalidate_match_index();
     //std::cout << "PatternGraph destructor" << std::endl;
     // delete nodes explicitly
     node_iter_t  node_iter;
@@ -129,7 +135,8 @@ PatternGraph::copy_from_source ( const PatternGraph & source )
     // don't set source graph, so we preserve const-ness of source
     copy_map->set_target_graph ( this );
 
-    node_const_iter_t  node_iter, edge_iter, edges_end; 
+    node_const_iter_t  node_iter;
+    edge_const_iter_t  edge_iter, edges_end;
     Node               *orig_node, *copy_node, *orig_edge;
 
     // copy nodes and build map from original nodes to copied nodes    
@@ -191,6 +198,7 @@ Node *
 PatternGraph::add_node ( Node & node )
 {
     canonical_flag = false;
+    invalidate_match_index();
     nodes.push_back(node.clone());
     return nodes.back();
 }
@@ -201,6 +209,7 @@ bool
 PatternGraph::delete_node ( Node * node )
 {
     canonical_flag = false;
+    invalidate_match_index();
 
     auto node_iter = std::find( begin(), end(), node );
     if ( node_iter == end() )
@@ -227,6 +236,7 @@ bool
 PatternGraph::add_edge ( Node * node1, Node * node2 )
 {
     canonical_flag = false;
+    invalidate_match_index();
     // add out edge to node1
     node1->add_edge_out ( node2 ); 
     // add in edge to node2
@@ -240,6 +250,7 @@ size_t
 PatternGraph::delete_edge ( Node * node1, Node * node2 )
 {
     canonical_flag = false;
+    invalidate_match_index();
     // delete out edge from node1
     node1->delete_edge_out ( node2 );
     // delete in edge to node2
@@ -266,6 +277,7 @@ void
 PatternGraph::add_node ( Node * node )
 {
     canonical_flag = false;
+    invalidate_match_index();
     nodes.push_back( node );
 }
 
@@ -273,6 +285,7 @@ node_container_t
 PatternGraph::release_nodes ( ) noexcept
 {
     canonical_flag = false;
+    invalidate_match_index();
     label.clear();
     node_container_t released;
     released.swap( nodes );
@@ -825,14 +838,14 @@ PatternGraph::find_canonical_order ( bool preserve_prior_order ) const
         sg.v[v_index] = e_index;
 
         #if BNGCORE_NAUTY_DIGRAPH!=1
-        for ( node_const_iter_t edge_iter = curr_node->edges_in_begin();
+        for ( edge_const_iter_t edge_iter = curr_node->edges_in_begin();
               edge_iter != curr_node->edges_in_end(); ++edge_iter )
         {
             sg.e[e_index++] = (*edge_iter)->get_index();
         }
         #endif
 
-        for ( node_const_iter_t edge_iter = curr_node->edges_out_begin();
+        for ( edge_const_iter_t edge_iter = curr_node->edges_out_begin();
               edge_iter != curr_node->edges_out_end(); ++edge_iter )
         {
             sg.e[e_index++] = (*edge_iter)->get_index();
@@ -872,7 +885,8 @@ PatternGraph::reset_index ( ) const
 void
 PatternGraph::print ( ) const
 {
-    node_const_iter_t  node_const_iter, edge_iter;
+    node_const_iter_t  node_const_iter;
+    edge_const_iter_t  edge_iter;
 
     std::cout << "/// PatternGraph::print_graph : " << this << " ///" << std::endl;
     std::cout << "number of nodes: " << nodes.size() << std::endl;
@@ -919,7 +933,7 @@ PatternGraph::computeFingerprint ( ) const
         std::vector<std::string> compSigs;
 
         // Iterate over component children (out-edges of molecule)
-        for ( node_const_iter_t compIter = mol->edges_out_begin();
+        for ( edge_const_iter_t compIter = mol->edges_out_begin();
               compIter != mol->edges_out_end(); ++compIter )
         {
             Node* comp = *compIter;
@@ -932,7 +946,7 @@ PatternGraph::computeFingerprint ( ) const
                 sig += stLabel;
 
             // Describe bond connectivity
-            for ( node_const_iter_t bondIter = comp->edges_out_begin();
+            for ( edge_const_iter_t bondIter = comp->edges_out_begin();
                   bondIter != comp->edges_out_end(); ++bondIter )
             {
                 Node* bond = *bondIter;
@@ -951,13 +965,13 @@ PatternGraph::computeFingerprint ( ) const
                     else
                     {
                         // Find partner component (other in-edge of bond node)
-                        for ( node_const_iter_t partnerIter = bond->edges_in_begin();
+                        for ( edge_const_iter_t partnerIter = bond->edges_in_begin();
                               partnerIter != bond->edges_in_end(); ++partnerIter )
                         {
                             Node* partner = *partnerIter;
                             if ( partner == comp ) continue;
                             // Get partner's parent molecule (in-edge of partner component)
-                            for ( node_const_iter_t pmIter = partner->edges_in_begin();
+                            for ( edge_const_iter_t pmIter = partner->edges_in_begin();
                                   pmIter != partner->edges_in_end(); ++pmIter )
                             {
                                 sig += "!" + (*pmIter)->get_type().get_type_name()
@@ -1005,6 +1019,22 @@ PatternGraph::computeFingerprint ( ) const
     return fingerprint;
 }
 
+bool
+PatternGraph::has_nauty_complete_label ( ) const noexcept
+{
+    if ( !rawString_.empty() ) return false;
+    for ( const Node * u : nodes )
+    {
+        const NodeType & ut = u->get_type();
+        for ( edge_const_iter_t it = u->edges_out_begin(); it != u->edges_out_end(); ++it )
+        {
+            if ( compareNodeTypesStrict( ut, (*it)->get_type() ) == 0 )
+                return false;
+        }
+    }
+    return true;
+}
+
 
 // splice g2 onto this graph according to overlap map.
 //  NOTE: overlap_map: g2 -> g1.
@@ -1020,7 +1050,7 @@ PatternGraph::splice ( PatternGraph & g2, Map & overlap_map )
     // local variables
     Node               *node1, *node2;
     node_iter_t        node_iter;
-    node_const_iter_t  node_const_iter;
+    edge_const_iter_t  edge_const_iter;
     // a map from nodes in g2 to their copy in g1. 
     Map                  node_map;
     // a vector of nodes added to g1 from g2.
@@ -1065,11 +1095,11 @@ PatternGraph::splice ( PatternGraph & g2, Map & overlap_map )
         // get overlap node in graph1
         node1 = node_map.mapf( node2 );  
         // add inbound edges
-        for ( node_const_iter = node2->edges_in_begin();  node_const_iter != node2->edges_in_end();  ++node_const_iter )
-            g1.add_edge ( node_map.mapf( *node_const_iter ), node1 );
+        for ( edge_const_iter = node2->edges_in_begin();  edge_const_iter != node2->edges_in_end();  ++edge_const_iter )
+            g1.add_edge ( node_map.mapf( *edge_const_iter ), node1 );
         // add outbound edges
-        for ( node_const_iter = node2->edges_out_begin();  node_const_iter != node2->edges_out_end();  ++node_const_iter )
-            g1.add_edge ( node1, node_map.mapf( *node_const_iter ) );
+        for ( edge_const_iter = node2->edges_out_begin();  edge_const_iter != node2->edges_out_end();  ++edge_const_iter )
+            g1.add_edge ( node1, node_map.mapf( *edge_const_iter ) );
         // NOTE: some edges may be added twice, but this won't cause any problems (edges will simply be
         //  ignored when added the second time).
     }
@@ -1132,8 +1162,8 @@ PatternGraph::validate_instance_types ( ) const
     const Node *       child_node;
     const Node *       bond_neighbor;
     node_const_iter_t  node_iter;
-    node_const_iter_t  child_iter;
-    node_const_iter_t  neighbor_iter;
+    edge_const_iter_t  child_iter;
+    edge_const_iter_t  neighbor_iter;
 
     // loop over nodes
     for ( node_iter = nodes.begin();  node_iter != nodes.end();  ++node_iter )
@@ -1241,9 +1271,11 @@ PatternGraph::quick_merge ( patterngraph_container_t & graphs )
     node_iter_t    node_iter;
     
     canonical_flag = false;    
+    invalidate_match_index();
     while ( !graphs.empty() )
     {   // remove graph from back of graphs
         curr_graph = graphs.withdraw_back();
+        curr_graph->invalidate_match_index();
         // insert nodes of this graph into aggregate graph
         for ( node_iter = curr_graph->nodes.begin();  node_iter != curr_graph->nodes.end();  ++node_iter )
             nodes.push_back( *node_iter );
@@ -1263,6 +1295,7 @@ PatternGraph::split_connected ( patterngraph_container_t & split_graphs )
     node_iter_t       node_iter;
 
     canonical_flag = false;
+    invalidate_match_index();
     while ( !nodes.empty() )
     {   // start new graph
         split_graphs.push_back_default_element();
@@ -1278,5 +1311,211 @@ PatternGraph::split_connected ( patterngraph_container_t & split_graphs )
         }
         connected_nodes.clear();
     }
+}
+
+const PatternGraphMatchIndex::AdjBits &
+PatternGraphMatchIndex::ensure_adjacency ( const node_container_t & gb_nodes ) const
+{
+    if ( AdjBits * existing = adj_bits.load( std::memory_order_acquire ) )
+        return *existing;
+
+    auto * built = new AdjBits();
+    const size_t pb = gb_nodes.size();
+    const size_t nWords = (pb + 63) / 64;
+    const size_t half = pb * nWords;
+    built->nWords = nWords;
+    built->half_words = half;
+    built->bits.assign( half * 2, 0ULL );
+
+    if ( pb > 0 )
+    {
+        constexpr size_t kCanonStackMax = 128;
+        int canon_stack[kCanonStackMax];
+        std::vector<int> canon_heap;
+        int * canon_to_b = canon_stack;
+        if ( pb > kCanonStackMax )
+        {
+            canon_heap.resize( pb );
+            canon_to_b = canon_heap.data();
+        }
+        std::memset( canon_to_b, -1, pb * sizeof(int) );
+        bool dense_canon = true;
+        for ( size_t b = 0; b < pb; ++b )
+        {
+            const int ci = gb_nodes[b]->get_index();
+            if ( ci < 0 || static_cast<size_t>(ci) >= pb || canon_to_b[ci] != -1 )
+            {
+                dense_canon = false;
+                break;
+            }
+            canon_to_b[ci] = static_cast<int>(b);
+        }
+
+        auto populate = [&]( auto && find_idx ) {
+            uint64_t * out_base = built->bits.data();
+            uint64_t * in_base = built->bits.data() + half;
+            if ( nWords == 1 )
+            {
+                for ( size_t b = 0; b < pb; ++b )
+                {
+                    const Node * node_b = gb_nodes[b];
+                    uint64_t ob = 0;
+                    for ( auto it = node_b->edges_out_begin(); it != node_b->edges_out_end(); ++it )
+                    {
+                        const int idx = find_idx( *it );
+                        if ( idx >= 0 ) ob |= (1ULL << static_cast<unsigned>(idx));
+                    }
+                    uint64_t ib = 0;
+                    for ( auto it = node_b->edges_in_begin(); it != node_b->edges_in_end(); ++it )
+                    {
+                        const int idx = find_idx( *it );
+                        if ( idx >= 0 ) ib |= (1ULL << static_cast<unsigned>(idx));
+                    }
+                    out_base[b] = ob;
+                    in_base[b] = ib;
+                }
+            }
+            else
+            {
+                for ( size_t b = 0; b < pb; ++b )
+                {
+                    const Node * node_b = gb_nodes[b];
+                    uint64_t * out_row = out_base + b * nWords;
+                    uint64_t * in_row = in_base + b * nWords;
+                    for ( auto it = node_b->edges_out_begin(); it != node_b->edges_out_end(); ++it )
+                    {
+                        const int idx = find_idx( *it );
+                        if ( idx >= 0 )
+                            out_row[static_cast<size_t>(idx) >> 6] |= (1ULL << (static_cast<size_t>(idx) & 63));
+                    }
+                    for ( auto it = node_b->edges_in_begin(); it != node_b->edges_in_end(); ++it )
+                    {
+                        const int idx = find_idx( *it );
+                        if ( idx >= 0 )
+                            in_row[static_cast<size_t>(idx) >> 6] |= (1ULL << (static_cast<size_t>(idx) & 63));
+                    }
+                }
+            }
+        };
+
+        if ( dense_canon )
+        {
+            populate( [&]( const Node * nb ) -> int {
+                const int ci = nb->get_index();
+                if ( ci < 0 || static_cast<size_t>(ci) >= pb ) return -1;
+                const int b = canon_to_b[ci];
+                return (b >= 0 && gb_nodes[static_cast<size_t>(b)] == nb) ? b : -1;
+            } );
+        }
+        else
+        {
+            std::vector<std::pair<const Node*, int>> sorted;
+            sorted.reserve( pb );
+            for ( size_t b = 0; b < pb; ++b )
+                sorted.emplace_back( gb_nodes[b], static_cast<int>(b) );
+            std::sort( sorted.begin(), sorted.end(),
+                []( const auto & a, const auto & b ) { return a.first < b.first; } );
+            populate( [&]( const Node * nb ) -> int {
+                auto it = std::lower_bound( sorted.begin(), sorted.end(), nb,
+                    []( const auto & p, const Node * key ) { return p.first < key; } );
+                return (it != sorted.end() && it->first == nb) ? it->second : -1;
+            } );
+        }
+    }
+
+    AdjBits * expected = nullptr;
+    if ( !adj_bits.compare_exchange_strong( expected, built,
+            std::memory_order_release, std::memory_order_acquire ) )
+    {
+        delete built;
+        return *expected;
+    }
+    return *built;
+}
+
+const PatternGraphMatchIndex &
+PatternGraph::match_index ( ) const
+{
+    if ( PatternGraphMatchIndex * existing = match_index_.load( std::memory_order_acquire ) )
+        return *existing;
+
+    auto * built = new PatternGraphMatchIndex();
+    const size_t pb = nodes.size();
+    if ( pb > 0 )
+    {
+        struct TaggedEntry
+        {
+            uint64_t     type_hash;
+            const Node * node;
+            uint32_t     b_idx;
+            uint16_t     in_deg;
+            uint16_t     out_deg;
+            bool         is_mol;
+        };
+        constexpr size_t kStackMax = 64;
+        TaggedEntry stack_buf[kStackMax];
+        std::vector<TaggedEntry> heap_buf;
+        TaggedEntry * tagged = stack_buf;
+        if ( pb > kStackMax )
+        {
+            heap_buf.resize( pb );
+            tagged = heap_buf.data();
+        }
+        for ( size_t b = 0; b < pb; ++b )
+        {
+            const Node * n = nodes[b];
+            const NodeType & nt = n->get_type();
+            const size_t in_d = n->in_degree();
+            const size_t out_d = n->out_degree();
+            tagged[b] = TaggedEntry{
+                nt.type_hash(),
+                n,
+                static_cast<uint32_t>(b),
+                static_cast<uint16_t>(in_d > 0xFFFFu ? 0xFFFFu : in_d),
+                static_cast<uint16_t>(out_d > 0xFFFFu ? 0xFFFFu : out_d),
+                (!nt.is_bond_type() && in_d == 0)
+            };
+        }
+        std::sort( tagged, tagged + pb, []( const TaggedEntry & a, const TaggedEntry & b ) {
+            if ( a.type_hash != b.type_hash ) return a.type_hash < b.type_hash;
+            return a.b_idx < b.b_idx;
+        } );
+
+        built->entries.resize( pb );
+        built->buckets.reserve( pb < 16 ? pb : 16 );
+        const uint64_t bond_hash = BOND_NODE_TYPE.type_hash();
+        size_t i = 0;
+        while ( i < pb )
+        {
+            const uint64_t h = tagged[i].type_hash;
+            const uint32_t start = static_cast<uint32_t>(i);
+            uint32_t mol_cnt = 0;
+            while ( i < pb && tagged[i].type_hash == h )
+            {
+                built->entries[i] = PatternGraphMatchIndex::NodeEntry{
+                    tagged[i].node,
+                    tagged[i].b_idx,
+                    tagged[i].in_deg,
+                    tagged[i].out_deg
+                };
+                if ( tagged[i].is_mol ) ++mol_cnt;
+                ++i;
+            }
+            if ( h == bond_hash )
+                built->bond_bucket_idx = static_cast<int32_t>(built->buckets.size());
+            built->buckets.push_back( PatternGraphMatchIndex::TypeBucket{
+                h, start, static_cast<uint32_t>(i), mol_cnt
+            } );
+        }
+    }
+
+    PatternGraphMatchIndex * expected = nullptr;
+    if ( !match_index_.compare_exchange_strong( expected, built,
+            std::memory_order_release, std::memory_order_acquire ) )
+    {
+        delete built;
+        return *expected;
+    }
+    return *built;
 }
 
