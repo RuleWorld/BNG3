@@ -158,15 +158,20 @@ def test_integration_checks_precede_python_fanout_and_sdist():
     matrix = jobs["python-test"]["strategy"]["matrix"]
     assert set(matrix["os"]) == {"ubuntu-22.04", "macos-15", "windows-2022"}
     assert matrix["python-version"] == ["3.9", "3.10", "3.11", "3.12", "3.13", "3.14"]
-    py_if = jobs["python-test"].get("if", "")
-    assert "matrix.os == 'ubuntu-22.04'" in py_if
-    assert "matrix.python-version == '3.12'" in py_if
-    assert "github.event_name != 'pull_request'" in py_if
-    assert "full-matrix" in py_if
-    val_if = jobs["validation"].get("if", "")
-    assert "matrix.os == 'ubuntu-22.04'" in val_if
-    assert "github.event_name != 'pull_request'" in val_if
-    assert "full-matrix" in val_if
+    py_exclude = str(matrix.get("exclude", ""))
+    assert "fromJSON(" in py_exclude
+    assert "github.event_name != 'pull_request'" in py_exclude
+    assert "full-matrix" in py_exclude
+    assert '"macos-15"' in py_exclude and '"windows-2022"' in py_exclude
+    assert '"3.12"' not in py_exclude
+    val_include = str(jobs["validation"]["strategy"]["matrix"].get("include", ""))
+    assert "fromJSON(" in val_include
+    assert "github.event_name != 'pull_request'" in val_include
+    assert "full-matrix" in val_include
+    for job_id, job in jobs.items():
+        assert "matrix." not in str(
+            job.get("if", "")
+        ), f"ci.yml:{job_id} job-level `if` cannot reference matrix.*"
 
 
 @pytest.mark.parametrize("job_id", ["cpp-build", "python-test", "validation"])
