@@ -8345,7 +8345,7 @@ BngExecutionResult executeFromBioNetGen(const bng::compile::CompiledModel& sourc
         }
 
         // Incremental ConnectedPatternList backing for general connected fallback rules
-        // (e.g. multi-node local-function rules like ANx, or cyclic product-molecularity rules like blbr).
+        // (e.g. multi-node scoped-observable rules or cyclic product-molecularity rules).
         if (nNodes >= 2 && !rule.pattern.bonds.empty()) {
             const std::vector<bool>* rnPtr =
                 ruleNeedsUnmodDedup[index] ? &ruleRelevantNodes[index] : nullptr;
@@ -10987,8 +10987,8 @@ BngExecutionResult executeFromBioNetGen(const bng::compile::CompiledModel& sourc
                     }
 
                     // Zero-alloc fast path for ConnectedPatternList-backed fallback rules (e.g.
-                    // multi-node local-function rules like ANx and cyclic product-molecularity rules
-                    // like blbr): evaluates filtering & local rates directly over cl.flat_particles
+                    // multi-node scoped-observable rules and cyclic product-molecularity rules):
+                    // evaluates filtering & scoped rates directly over cl.flat_particles
                     // and materializes at most 1 sampled Embedding per active rule.
                     if (ruleFallbackConnList[index] != IncrementalRuleIndex::kNone &&
                         !populationMap && !rule.match_once && rule.filters.empty() &&
