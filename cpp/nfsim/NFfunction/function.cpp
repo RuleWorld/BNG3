@@ -131,7 +131,7 @@ GlobalFunction::GlobalFunction(string name,
 		vector <string> &varRefNames,
 		vector <string> &varRefTypes,
 		vector <string> &paramNames,
-		System *s)
+		System* /*s*/)
 {
 	if(varRefNames.size()!=varRefTypes.size()) {
 		throw std::runtime_error("GlobalFunction '" + name + "': variable reference vectors do not match in size");
@@ -260,7 +260,7 @@ void GlobalFunction::updateParameters(System *s) {
 
 
 
-void GlobalFunction::attatchRxn(ReactionClass *r)
+void GlobalFunction::attatchRxn(ReactionClass* /*r*/)
 {
 	//unsigned int n_rxns;
 	//ReactionClass *rxns;

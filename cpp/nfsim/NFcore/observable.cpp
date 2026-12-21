@@ -907,7 +907,7 @@ Observable * SpeciesObservable::clone() {
 	return cloned;
 }
 
-int SpeciesObservable::isObservable(Molecule *m) const
+int SpeciesObservable::isObservable(Molecule* /*m*/) const
 {
 	cerr<<"Comparing a Species observable '"<<obsName<<"' to a molecule!"<<endl;
 	cerr<<"You can only compare Species observable to a complex!"<<endl;
@@ -978,19 +978,18 @@ int SpeciesObservable::isObservableMembers(const list<Molecule *> &members) cons
 					}
 				}
 			}
-			bool termMatched = false;
 			if (relation[t] == EQUALS) {
-				if (localMatches == quantity[t]) { matches += pop; termMatched = true; }
+				if (localMatches == quantity[t]) { matches += pop; }
 			} else if (relation[t] == NOT_EQUALS) {
-				if (localMatches != quantity[t]) { matches += pop; termMatched = true; }
+				if (localMatches != quantity[t]) { matches += pop; }
 			} else if (relation[t] == GREATER_THAN) {
-				if (localMatches > quantity[t]) { matches += pop; termMatched = true; }
+				if (localMatches > quantity[t]) { matches += pop; }
 			} else if (relation[t] == LESS_THAN) {
-				if (localMatches < quantity[t]) { matches += pop; termMatched = true; }
+				if (localMatches < quantity[t]) { matches += pop; }
 			} else if (relation[t] == GREATOR_OR_EQUAL_TO) {
-				if (localMatches >= quantity[t]) { matches += pop; termMatched = true; }
+				if (localMatches >= quantity[t]) { matches += pop; }
 			} else if (relation[t] == LESS_THAN_OR_EQUAL_TO) {
-				if (localMatches <= quantity[t]) { matches += pop; termMatched = true; }
+				if (localMatches <= quantity[t]) { matches += pop; }
 			}
 			if (countUnique) break;
 		}

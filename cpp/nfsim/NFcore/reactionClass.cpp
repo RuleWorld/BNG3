@@ -448,8 +448,8 @@ bool ReactionClass::isReactionConnected(ReactionClass * rxn) {
 	if (isReactionConnectedDirect(rxn)) return true;
 	if (rxn->hasSiblingComplexCounts()) {
 		const auto &siblings = rxn->getPermutationSiblings();
-		for (unsigned int k = 0; k < rxn->getNumOfReactants(); ++k) {
-			if (!rxn->nonlinearCountsOncePerComplex(k) || k >= siblings.size()) continue;
+		for (int k = 0; k < rxn->getNumOfReactants(); ++k) {
+			if (!rxn->nonlinearCountsOncePerComplex(k) || static_cast<size_t>(k) >= siblings.size()) continue;
 			for (ReactionClass *sib : siblings[k]) {
 				if (sib != nullptr && isReactionConnectedDirect(sib)) return true;
 			}
@@ -817,12 +817,6 @@ void ReactionClass::recycleProductNodes()
 
 void ReactionClass::printDetails() const {
 	cout<< name <<"  (id="<<this->rxnId<<", baseRate="<<baseRate<<",  a="<<a<<", fired="<<fireCounter<<" times )"<<endl;
-	// added by rasi to look at only nonzero mapping reactions
-	int n_mappings = 0;
-	for(unsigned int r=0; r<n_reactants; r++)
-	{
-		n_mappings += this->getReactantCount(r);
-	}
 //	if (n_mappings == 0) return;
 
 	cout << name << "  (id=" << this->rxnId << ", baseRate=" << baseRate

@@ -32,11 +32,31 @@ NodeType::~NodeType ( )
 }
 
 
+namespace {
+
+uint64_t computeNodeTypeHash(const std::string& type_name, const char* parent_name) {
+    uint64_t h = hashTypeString(type_name);
+    h ^= static_cast<unsigned char>(0xFF);
+    h *= 1099511628211ULL;
+    if (parent_name != nullptr) {
+        h ^= 1ULL;
+        h *= 1099511628211ULL;
+        for (const unsigned char* p = reinterpret_cast<const unsigned char*>(parent_name); *p != 0; ++p) {
+            h ^= *p;
+            h *= 1099511628211ULL;
+        }
+    }
+    return h;
+}
+
+} // namespace
+
 // Constructor 
 NodeType::NodeType  ( const std::string & _type_name, const StateType & _state_type )
   : is_entity_subtype_( _type_name == "Entity" ),
     is_link_subtype_( _type_name == "Link" ),
     is_bond_type_( false ),
+    type_hash_( computeNodeTypeHash( _type_name, nullptr ) ),
     type_name( _type_name ),
     parent_type( 0 ),
     state_type( &_state_type ),
@@ -50,6 +70,7 @@ NodeType::NodeType  ( const std::string & _type_name, const NodeType & _parent_t
   : is_entity_subtype_( _type_name == "Component" || _parent_type.is_entity_subtype_ ),
     is_link_subtype_( _parent_type.is_link_subtype_ ),
     is_bond_type_( _type_name == "!" && _parent_type.parent_type == 0 && _parent_type.is_link_subtype_ ),
+    type_hash_( computeNodeTypeHash( _type_name, _parent_type.type_name.c_str() ) ),
     type_name( _type_name ),
     parent_type( &_parent_type ),
     state_type( &_state_type ),
@@ -65,6 +86,7 @@ NodeType::NodeType  ( const std::string & _type_name, const NodeType & _parent_t
   : is_entity_subtype_( is_entity_subtype ),
     is_link_subtype_( is_link_subtype ),
     is_bond_type_( is_bond_type ),
+    type_hash_( computeNodeTypeHash( _type_name, is_bond_type ? "Link" : nullptr ) ),
     type_name( _type_name ),
     parent_type( &_parent_type ),
     state_type( &_state_type ),
@@ -86,11 +108,10 @@ NodeType::get_label ( ) const
 }
 
 
-// nodetype equal operator
+// nodetype equal slow path (invoked only after pointer & 64-bit hash checks)
 bool
-NodeType::operator== ( const NodeType & type2 ) const
+NodeType::equals_slow ( const NodeType & type2 ) const
 {
-    if ( this == &type2 )  return true;
     if ( type_name != type2.type_name )  return false;
     // Also compare parent type to distinguish molecule nodes from component
     // nodes.  Without this check, a component named "X" on one molecule can

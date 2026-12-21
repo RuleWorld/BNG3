@@ -25,6 +25,10 @@ std::string SpeciesGraph::canonicalLabel() const {
     return graph_.get_label();
 }
 
+const std::string& SpeciesGraph::canonicalLabelRef() const {
+    return graph_.get_label_ref();
+}
+
 std::string SpeciesGraph::fingerprint() const {
     return graph_.computeFingerprint();
 }

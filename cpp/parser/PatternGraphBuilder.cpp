@@ -1,4 +1,6 @@
 ﻿#include "PatternGraphBuilder.hpp"
+#include "ParseBngl.hpp"
+#include "generated/BNGLexer.h"
 
 #include <algorithm>
 #include <stdexcept>
@@ -367,6 +369,58 @@ std::string extractSpeciesCompartment(BNGParser::Species_defContext* ctx) {
 bool isSpeciesCompartmentPrefix(BNGParser::Species_defContext* ctx) {
     if (ctx == nullptr) return false;
     return ctx->species_compartment_prefix() != nullptr;
+}
+
+std::optional<ParsedSpeciesPattern> parseSpeciesPattern(
+    const std::string& text, ast::Model& model,
+    const SpeciesPatternParseOptions& options) {
+    const std::string normalizedText = normalizeSpeciesPatternForParser(text);
+    antlr4::ANTLRInputStream input(normalizedText);
+    BNGLexer lexer(&input);
+    if (!options.reportSyntaxErrors) lexer.removeErrorListeners();
+    antlr4::CommonTokenStream tokens(&lexer);
+    BNGParser parser(&tokens);
+    if (!options.reportSyntaxErrors) parser.removeErrorListeners();
+    auto* species = parser.species_def();
+    if (species == nullptr || parser.getNumberOfSyntaxErrors() != 0 ||
+        (options.requireFullInput && tokens.LA(1) != antlr4::Token::EOF)) {
+        return std::nullopt;
+    }
+    // Braced initialization evaluates left to right: graph construction
+    // (which may infer molecule types into `model`) runs first.
+    return ParsedSpeciesPattern{
+        buildPatternGraph(species, model, options.treatUnspecifiedBondAsWildcard),
+        extractSpeciesCompartment(species),
+        isSpeciesCompartmentPrefix(species)};
+}
+
+std::optional<ObservablePatternSyntax> parseObservablePatternSyntax(
+    const std::string& text, ast::Model& model) {
+    const std::string normalizedText = normalizeSpeciesPatternForParser(text);
+    antlr4::ANTLRInputStream input(normalizedText);
+    BNGLexer lexer(&input);
+    antlr4::CommonTokenStream tokens(&lexer);
+    BNGParser parser(&tokens);
+    auto* pattern = parser.observable_pattern();
+    if (pattern == nullptr || parser.getNumberOfSyntaxErrors() != 0) {
+        return std::nullopt;
+    }
+    ObservablePatternSyntax syntax;
+    if (auto* species = pattern->species_def(); species != nullptr) {
+        syntax.species = ParsedSpeciesPattern{
+            buildPatternGraph(species, model, false),
+            extractSpeciesCompartment(species),
+            isSpeciesCompartmentPrefix(species)};
+    }
+    if (pattern->STRING() != nullptr) syntax.moleculeName = unmangleKeywordIdentifier(pattern->STRING()->getText());
+    if (pattern->INT() != nullptr) syntax.quantity = pattern->INT()->getText();
+    if (pattern->EQUALS() != nullptr) syntax.relation = "==";
+    else if (pattern->NOT_EQUALS() != nullptr) syntax.relation = "!=";
+    else if (pattern->GTE() != nullptr) syntax.relation = ">=";
+    else if (pattern->GT() != nullptr) syntax.relation = ">";
+    else if (pattern->LTE() != nullptr) syntax.relation = "<=";
+    else if (pattern->LT() != nullptr) syntax.relation = "<";
+    return syntax;
 }
 
 } // namespace bng::parser

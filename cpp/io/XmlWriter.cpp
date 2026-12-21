@@ -2,6 +2,7 @@
 #include "compile/CompiledModel.hpp"
 #include "compile/TotalRate.hpp"
 #include "XmlWriter.hpp"
+#include "engine/NetworkGenerator.hpp"
 #include "engine/DelayedSemanticsGuard.hpp"
 
 #include "compile/energy/BarrierCompiler.hpp"

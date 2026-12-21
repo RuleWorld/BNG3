@@ -69,15 +69,10 @@
 
 #include "parser/antlr_compat.hpp"
 
-#include "PatternGraphBuilder.hpp"
-#include "ParseBngl.hpp"
-#include "BNGLexer.h"
-#include "BNGParser.h"
+#include "parser/ParseBngl.hpp"
 #include "../NFreactions/transformations/moleculeCreator.hh"
 #include "../NFreactions/transformations/transformation.hh"
 #include "../NFreactions/transformations/transformationSet.hh"
-
-#include <antlr4-runtime.h>
 
 #include <algorithm>
 #include <array>
@@ -2237,35 +2232,26 @@ bool parseObservablePattern(const std::string& text,
                             const bng::ast::Model& model,
                             ParsedObservablePattern& result,
                             std::string& diagnostic) {
-    const std::string normalizedText =
-        bng::parser::normalizeSpeciesPatternForParser(text);
-    antlr4::ANTLRInputStream input(normalizedText);
-    BNGLexer lexer(&input);
-    antlr4::CommonTokenStream tokens(&lexer);
-    BNGParser parser(&tokens);
-    auto* pattern = parser.observable_pattern();
-    if (pattern == nullptr || parser.getNumberOfSyntaxErrors() != 0) {
+    auto& mutableModel = const_cast<bng::ast::Model&>(model);
+    auto pattern = bng::parser::parseObservablePatternSyntax(text, mutableModel);
+    if (!pattern) {
         diagnostic = "could not parse observable pattern '" + text + "'";
         return false;
     }
 
-    auto& mutableModel = const_cast<bng::ast::Model&>(model);
-    if (pattern->species_def() != nullptr) {
-        result.graph = bng::parser::buildPatternGraph(
-            pattern->species_def(), mutableModel, false);
-        result.compartment = bng::parser::extractSpeciesCompartment(
-            pattern->species_def());
+    if (pattern->species) {
+        result.graph = std::move(pattern->species->graph);
+        result.compartment = std::move(pattern->species->compartment);
     } else {
         // The legacy observable grammar also accepts a bare molecule type in
         // a stoichiometric comparison, for example `R==2`.  Parse a synthetic
         // empty-site pattern so it enters the same template construction path
         // as `R()` while retaining the relation from the original text.
-        if (pattern->STRING() == nullptr || pattern->INT() == nullptr) {
+        if (pattern->moleculeName.empty() || pattern->quantity.empty()) {
             diagnostic = "invalid stoichiometric observable pattern '" + text + "'";
             return false;
         }
-        const std::string moleculeName =
-            bng::parser::unmangleKeywordIdentifier(pattern->STRING()->getText());
+        const std::string moleculeName = pattern->moleculeName;
         const bool knownMolecule = std::any_of(
             model.getMoleculeTypes().begin(), model.getMoleculeTypes().end(),
             [&](const auto& moleculeType) {
@@ -2277,43 +2263,26 @@ bool parseObservablePattern(const std::string& text,
             return false;
         }
 
-        const std::string syntheticText =
-            bng::parser::normalizeSpeciesPatternForParser(moleculeName + "()");
-        antlr4::ANTLRInputStream syntheticInput(syntheticText);
-        BNGLexer syntheticLexer(&syntheticInput);
-        antlr4::CommonTokenStream syntheticTokens(&syntheticLexer);
-        BNGParser syntheticParser(&syntheticTokens);
-        auto* syntheticSpecies = syntheticParser.species_def();
-        if (syntheticSpecies == nullptr ||
-            syntheticParser.getNumberOfSyntaxErrors() != 0) {
+        auto syntheticSpecies =
+            bng::parser::parseSpeciesPattern(moleculeName + "()", mutableModel);
+        if (!syntheticSpecies) {
             diagnostic = "could not construct stoichiometric molecule pattern '" +
                          text + "'";
             return false;
         }
-        result.graph = bng::parser::buildPatternGraph(
-            syntheticSpecies, mutableModel, false);
-        if (pattern->EQUALS() != nullptr) result.relation = "==";
-        else if (pattern->NOT_EQUALS() != nullptr) result.relation = "!=";
-        else if (pattern->GTE() != nullptr) result.relation = ">=";
-        else if (pattern->GT() != nullptr) result.relation = ">";
-        else if (pattern->LTE() != nullptr) result.relation = "<=";
-        else if (pattern->LT() != nullptr) result.relation = "<";
+        result.graph = std::move(syntheticSpecies->graph);
+        result.relation = pattern->relation;
     }
     if (result.graph.empty()) {
         diagnostic = "observable pattern '" + text + "' contains no molecule graph";
         return false;
     }
-    if (result.relation.empty() && pattern->INT() != nullptr) {
-        if (pattern->EQUALS() != nullptr) result.relation = "==";
-        else if (pattern->NOT_EQUALS() != nullptr) result.relation = "!=";
-        else if (pattern->GTE() != nullptr) result.relation = ">=";
-        else if (pattern->GT() != nullptr) result.relation = ">";
-        else if (pattern->LTE() != nullptr) result.relation = "<=";
-        else if (pattern->LT() != nullptr) result.relation = "<";
+    if (result.relation.empty() && !pattern->quantity.empty()) {
+        result.relation = pattern->relation;
     }
-    if (!result.relation.empty() && pattern->INT() != nullptr) {
+    if (!result.relation.empty() && !pattern->quantity.empty()) {
         try {
-            result.quantity = std::stoi(pattern->INT()->getText());
+            result.quantity = std::stoi(pattern->quantity);
         } catch (const std::exception&) {
             diagnostic = "invalid stoichiometric quantity in observable pattern '" + text + "'";
             return false;
@@ -2433,24 +2402,18 @@ bool parseSpeciesFilterPattern(const std::string& text,
                                const bng::ast::Model& model,
                                bng::ast::SpeciesGraph& result,
                                std::string& diagnostic) {
-    const std::string normalizedText =
-        bng::parser::normalizeSpeciesPatternForParser(text);
-    antlr4::ANTLRInputStream input(normalizedText);
-    BNGLexer lexer(&input);
-    antlr4::CommonTokenStream tokens(&lexer);
-    BNGParser parser(&tokens);
-    auto* species = parser.species_def();
-    if (species == nullptr || parser.getNumberOfSyntaxErrors() != 0 ||
-        tokens.LA(1) != antlr4::Token::EOF) {
+    auto& mutableModel = const_cast<bng::ast::Model&>(model);
+    bng::parser::SpeciesPatternParseOptions options;
+    options.treatUnspecifiedBondAsWildcard = true;
+    options.requireFullInput = true;
+    auto species = bng::parser::parseSpeciesPattern(text, mutableModel, options);
+    if (!species) {
         diagnostic = "could not parse reaction filter pattern '" + text + "'";
         return false;
     }
 
-    auto& mutableModel = const_cast<bng::ast::Model&>(model);
-    result = bng::ast::SpeciesGraph(
-        bng::parser::buildPatternGraph(species, mutableModel, true),
-        bng::parser::extractSpeciesCompartment(species));
-    result.setCompartmentIsPrefix(bng::parser::isSpeciesCompartmentPrefix(species));
+    result = bng::ast::SpeciesGraph(std::move(species->graph), species->compartment);
+    result.setCompartmentIsPrefix(species->compartmentPrefix);
     if (result.getGraph().empty()) {
         diagnostic = "reaction filter pattern '" + text + "' contains no molecule graph";
         return false;

@@ -278,7 +278,7 @@ TEST_CASE("bng3_interchange analyze supports all 12 analysis kinds", "[host][int
         std::string parseErr;
         REQUIRE(bng::host::JsonParser(r.json).parseRootObject(root, parseErr));
         const auto findMember = [](const bng::host::JsonValue& obj, const char* key) -> const bng::host::JsonValue* {
-            for (const auto& m : obj.objVal) {
+            for (const auto& m : obj.asObject()) {
                 if (m.first == key) return &m.second;
             }
             return nullptr;
@@ -290,7 +290,7 @@ TEST_CASE("bng3_interchange analyze supports all 12 analysis kinds", "[host][int
         const auto* paramNames = findMember(*resultObj, "parameterNames");
         REQUIRE(paramNames != nullptr);
         REQUIRE(paramNames->isArray());
-        const std::size_t P = paramNames->arrVal.size();
+        const std::size_t P = paramNames->asArray().size();
         REQUIRE(P >= 1);
 
         const auto* fisher = findMember(*resultObj, "fisherMatrix");
@@ -308,24 +308,24 @@ TEST_CASE("bng3_interchange analyze supports all 12 analysis kinds", "[host][int
         REQUIRE(normEigs != nullptr);
         REQUIRE(nullVecs != nullptr);
         REQUIRE(vif->isArray());
-        REQUIRE(vif->arrVal.size() == P);
+        REQUIRE(vif->asArray().size() == P);
         REQUIRE(normEigs->isArray());
-        REQUIRE(normEigs->arrVal.size() == P);
+        REQUIRE(normEigs->asArray().size() == P);
         REQUIRE(nullVecs->isArray());
 
         for (const auto* mat : {fisher, corr, cov, evecs}) {
             REQUIRE(mat->isArray());
-            REQUIRE(mat->arrVal.size() == P);
+            REQUIRE(mat->asArray().size() == P);
             for (std::size_t i = 0; i < P; ++i) {
-                REQUIRE(mat->arrVal[i].isArray());
-                REQUIRE(mat->arrVal[i].arrVal.size() == P);
+                REQUIRE(mat->asArray()[i].isArray());
+                REQUIRE(mat->asArray()[i].asArray().size() == P);
             }
         }
         for (std::size_t i = 0; i < P; ++i) {
-            CHECK(corr->arrVal[i].arrVal[i].numVal == Catch::Approx(1.0).margin(1e-9));
+            CHECK(corr->asArray()[i].asArray()[i].asNumber() == Catch::Approx(1.0).margin(1e-9));
             for (std::size_t j = 0; j < P; ++j) {
-                CHECK(fisher->arrVal[i].arrVal[j].numVal == Catch::Approx(fisher->arrVal[j].arrVal[i].numVal).margin(1e-9));
-                CHECK(corr->arrVal[i].arrVal[j].numVal == Catch::Approx(corr->arrVal[j].arrVal[i].numVal).margin(1e-9));
+                CHECK(fisher->asArray()[i].asArray()[j].asNumber() == Catch::Approx(fisher->asArray()[j].asArray()[i].asNumber()).margin(1e-9));
+                CHECK(corr->asArray()[i].asArray()[j].asNumber() == Catch::Approx(corr->asArray()[j].asArray()[i].asNumber()).margin(1e-9));
             }
         }
     }
@@ -340,6 +340,26 @@ TEST_CASE("bng3_interchange analyze supports all 12 analysis kinds", "[host][int
             bnglEsc + R"(,"options":{"parameter_name":"k1","param_min":0.1,"param_max":0.5,"num_steps":5}})");
         REQUIRE(r.json.find("\"ok\":true") != std::string::npos);
         REQUIRE(r.json.find("\"forwardCount\"") != std::string::npos);
+    }
+    {
+        // Issue #1217 regression: strictly monostable reversible binding (2 conservation laws)
+        // must not emit spurious SADDLE_NODE bifurcations through host interchange.
+        const std::string bindingBngl =
+            "begin model\n"
+            "begin parameters\n  kf 0.1\n  kr 0.5\nend parameters\n"
+            "begin molecule types\n  A(b)\n  B(a)\nend molecule types\n"
+            "begin seed species\n  A(b) 100\n  B(a) 80\nend seed species\n"
+            "begin observables\n  Molecules C A(b!1).B(a!1)\nend observables\n"
+            "begin reaction rules\n  A(b) + B(a) <-> A(b!1).B(a!1) kf, kr\nend reaction rules\n"
+            "end model\n";
+        auto r = client.call(
+            std::string(R"({"op":"analyze","analysis":"bifurcation_stability","bngl_source":)") +
+            jsonEscapeRaw(bindingBngl) +
+            R"(,"options":{"parameter_name":"kf","param_min":0.01,"param_max":1.0,"num_steps":40,"bidirectional":true}})");
+        REQUIRE(r.json.find("\"ok\":true") != std::string::npos);
+        REQUIRE(r.json.find("\"hasSaddleNode\": false") != std::string::npos);
+        REQUIRE(r.json.find("\"hasBistability\": false") != std::string::npos);
+        REQUIRE(r.json.find("SADDLE_NODE") == std::string::npos);
     }
     {
         auto r = client.call(std::string(R"({"op":"analyze","analysis":"network_metrics","bngl_source":)") + bnglEsc + "}");

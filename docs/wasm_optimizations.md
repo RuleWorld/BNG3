@@ -159,3 +159,62 @@ Chronological ledger of profile-guided WebAssembly binary size, cold-init, and J
 - `scripts/wasm/build_hosted_modules.sh` + `scripts/wasm/smoke_node_v1.mjs`: **ALL CHECKS PASSED** across `bng3_finite`, `bng3_nf`, `bng3_interchange`, and `bng3-wasm-manifest.json` (with zero ANTLR stderr noise).
 - Native Release `cmake --build build-native && ctest --test-dir build-native --output-on-failure`: **956/956 tests passed (0 failures)**, including all `host::` C++ ABI contract tests.
 - Native hosted smoke (`SKIP_WASM=1 bash scripts/wasm/build_host_smoke.sh`): **passed**.
+
+---
+
+## 2026-12-20 — Daily WASM Optimization Pass (`perf/daily-wasm-2026-12-20`)
+
+- **Base**: `origin/main` (`a9beab2a`)
+- **Toolchain**: `emcc 6.0.10-git` (matches `scripts/wasm/versions.json` CI pin `6.0.10`), `node v26.10.0`, `Ninja`, `Release` + `-Oz -flto -fwasm-exceptions --closure=1`
+
+### Profiling Findings
+1. **ANTLR Static Tables**: `BNGLexer.cpp` / `BNGParser.cpp` (ANTLR 4.13.2 output) store the serialized ATN as `static const int32_t` arrays — 22,354 + 15,663 values (152 KB of data in every module) whose range is `[-1, 2718]` — and build their rule/literal/symbolic name tables from `std::vector<std::string>{...}` initializer lists, emitting per-element string construction plus WasmEH cleanup code (`bnglexerLexerInitialize` 12.5 KB, `bngparserParserInitialize` 10.1 KB of code per module).
+2. **Remaining RTTI Holdouts**: `OdeIntegrator.cpp`, `InMemoryActionExecutor.cpp`, `PopulationMappingRule.cpp`, and `NFinput_fromAst.cpp` stayed RTTI-enabled only because each re-implemented ANTLR `species_def` / `observable_pattern` parsing inline (`NetWriter.cpp` was still excluded although it no longer included ANTLR). These TUs contributed ~30 KB of mangled typeinfo names (mostly `std::function` lambda targets) to `bng3_finite` / `bng3_interchange` and ~6.5 KB to `bng3_nf`.
+3. **Cold-start split** (Node, `bng3_finite`): `WebAssembly.compile` scales ~1.15 ms/MB of `.wasm`; the remainder is instantiation, static constructors (libc++ iostream/locale init), and data-segment initialization.
+
+### Optimizations Implemented
+1. **`perf(wasm): compact ANTLR serialized ATN to int16 and name tables to const char* lists`** (`scripts/compact_antlr_generated.py`, `cpp/parser/generated/BNGLexer.cpp`, `cpp/parser/generated/BNGParser.cpp`)
+   - ATN segments are stored as `int16_t` (any out-of-range literal is a C++ narrowing compile error) and widened once at first parser use into a `std::vector<int32_t>` owned by the generator static data, so `getSerializedATN()` remains valid for the process lifetime.
+   - Name tables are built from `std::initializer_list<const char*>` (the generated names contain no embedded NULs); resulting strings are identical.
+   - The rewrite is a small idempotent script (`--check` mode) to reapply after regenerating the parser; `tests/python/test_compact_antlr_generated.py` fails if regenerated sources are committed uncompacted.
+2. **`perf(wasm): route species/observable pattern parsing through ParseBngl.hpp and drop RTTI holdouts`** (`cpp/parser/ParseBngl.hpp`, `cpp/parser/PatternGraphBuilder.cpp`, `cpp/engine/OdeIntegrator.cpp`, `cpp/actions/InMemoryActionExecutor.cpp`, `cpp/ast/PopulationMappingRule.cpp`, `cpp/nfsim/NFinput/NFinput_fromAst.cpp`, `cpp/CMakeLists.txt`)
+   - Added ANTLR-free `bng::parser::parseSpeciesPattern` (options preserve each call site's console-error-listener, trailing-token/EOF, and bond-wildcard behaviour exactly) and `bng::parser::parseObservablePatternSyntax`, replacing six duplicated inline ANTLR parse blocks.
+   - Every `bng_hosted_core`, `bng_ast`, and `nfsim_hosted_core` TU is now compiled with `-fno-rtti` in hosted WASM builds; only the ANTLR runtime and `bng_parser` keep RTTI (the generated visitor `accept()` uses `dynamic_cast`).
+
+### Rejected / Deferred Experiments
+- **`-fno-c++-static-destructors`**: Rejected — only `-372 B` (`bng3_finite`) because `EXIT_RUNTIME=0` already leaves few reachable static destructors.
+- **`-fno-threadsafe-statics`**: Rejected — byte-identical output (Emscripten already omits guard locking without `-pthread`).
+- **Removing iostream/locale (~84–98 KB per module incl. wide-char facets)**: Deferred — pulled in by any `std::ostringstream` / `std::locale` use across core writers; not surgical.
+
+### Measured Results (Baseline `a9beab2a` vs. Candidate `perf/daily-wasm-2026-12-20`)
+
+#### Binary & JS Glue Sizes
+| Module | Artifact | Baseline Raw | Candidate Raw | Delta Raw | Baseline Gzip-9 | Candidate Gzip-9 | Delta Gzip-9 |
+| --- | --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| `bng3_finite` | `.wasm` | 2,261,967 B | 2,161,779 B | **-4.43%** (-100,188 B) | 842,828 B | 822,196 B | **-2.45%** (-20,632 B) |
+| `bng3_finite` | `.mjs` | 6,401 B | 6,401 B | 0.00% | 3,045 B | 3,045 B | 0.00% |
+| `bng3_nf` | `.wasm` | 2,029,688 B | 1,957,661 B | **-3.55%** (-72,027 B) | 769,598 B | 753,777 B | **-2.06%** (-15,821 B) |
+| `bng3_nf` | `.mjs` | 6,361 B | 6,361 B | 0.00% | 3,034 B | 3,034 B | 0.00% |
+| `bng3_interchange` | `.wasm` | 4,669,439 B | 4,571,937 B | **-2.09%** (-97,502 B) | 1,757,236 B | 1,737,105 B | **-1.15%** (-20,131 B) |
+| `bng3_interchange` | `.mjs` | 6,371 B | 6,371 B | 0.00% | 3,036 B | 3,036 B | 0.00% |
+| **Total WASM** | **3 `.wasm`** | **8,961,094 B** | **8,691,377 B** | **-3.01%** (-269,717 B) | **3,369,662 B** | **3,313,078 B** | **-1.68%** (-56,584 B) |
+
+Per optimization (raw `.wasm`): ANTLR table compaction `-197,950 B` (`-65,974` / `-65,990` / `-65,986`); RTTI holdout removal `-71,767 B` (`-34,214` / `-6,037` / `-31,516`).
+
+#### Interleaved Node.js Cold-Init, Host ABI & First-Parse Timings (21 alternating subprocess pairs, median)
+| Module | Cold Total (import + init + open/close) | `hello` × 500 | First BNGL parse call (ATN deserialization) |
+| --- | ---: | ---: | ---: |
+| `bng3_finite` | 5.086 ms → 4.855 ms (**-4.5%**) | 0.721 → 0.721 ms (0.0%) | 21.27 → 20.74 ms (**-2.5%**, `session_open`) |
+| `bng3_nf` | 4.901 ms → 4.822 ms (**-1.6%**) | 0.713 → 0.714 ms (+0.1%) | 34.93 → 34.79 ms (-0.4%, `nf_run`) |
+| `bng3_interchange` | 8.418 ms → 8.223 ms (**-2.3%**) | 0.689 → 0.686 ms (-0.4%) | 28.85 → 28.58 ms (-0.9%, `bngl_to_export` sbml) |
+
+Initial linear memory unchanged (4 MiB); the widened ATN vectors (152 KB) are heap-allocated only on first parse, replacing 152 KB of always-resident static data.
+
+### Pre-Existing CI Fix Included
+- **`fix(ci): resolve pre-existing test_host_interchange build break against compact JsonValue`** (`tests/host/test_host_interchange.cpp`): #1197 added FIM matrix assertions using `JsonValue`'s former `objVal` / `arrVal` / `numVal` members, which #1209 replaced with `asObject()` / `asArray()` / `asNumber()`; every C++ CI job on `origin/main` (`a9beab2a`) failed to compile the test. Assertions unchanged.
+
+### Verification
+- Clean `scripts/wasm/build_hosted_modules.sh` + `scripts/wasm/smoke_node_v1.mjs`: **ALL CHECKS PASSED** across `bng3_finite`, `bng3_nf`, `bng3_interchange`, and `bng3-wasm-manifest.json`.
+- Native Release `cmake --build build && ctest --test-dir build --output-on-failure`: **1034/1034 tests passed (0 failures)**.
+- Native hosted smoke (`SKIP_WASM=1 bash scripts/wasm/build_host_smoke.sh`): **passed**.
+- Targeted pytest (99 files covering population maps, setConcentration targets, NFsim observables/reaction filters): 2528 passed; 2 local-environment failures unrelated to this change (JAX float32 underflow guard; notebook kernel resolving a different interpreter).

@@ -988,7 +988,7 @@ void LocalFunction::printDetails(System *s)
 	}
 
 	cout<<"   -Type II Molecules (this function depends on these molecules):"<<endl;
-	for(unsigned int i=0; i<this->n_typeIImolecules; i++) {
+	for(int i=0; i<this->n_typeIImolecules; i++) {
 		cout<<"         "<<typeII_mol[i]->getName()<<endl;
 	}
 

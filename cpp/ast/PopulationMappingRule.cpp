@@ -16,13 +16,9 @@
 #include <vector>
 
 #include "core/BNGcore.hpp"
-#include "PatternGraphBuilder.hpp"
-#include "ParseBngl.hpp"
-
+#include "parser/ParseBngl.hpp"
 #include "parser/antlr_compat.hpp"
-#include <antlr4-runtime.h>
-#include "BNGLexer.h"
-#include "BNGParser.h"
+
 
 namespace bng::ast {
 
@@ -69,18 +65,14 @@ bool isMoleculeNode(const BNGcore::Node& node) {
 // Parse a species pattern from text using the ANTLR parser.
 // Returns a SpeciesGraph. On error, returns an empty graph and sets err.
 SpeciesGraph parseSpeciesPattern(const std::string& text, Model& model, std::string& err) {
-    const std::string normalizedText = bng::parser::normalizeSpeciesPatternForParser(text);
-    antlr4::ANTLRInputStream input(normalizedText);
-    BNGLexer lexer(&input);
-    antlr4::CommonTokenStream tokens(&lexer);
-    BNGParser parser(&tokens);
-    auto* species = parser.species_def();
-    if (parser.getNumberOfSyntaxErrors() != 0) {
+    bng::parser::SpeciesPatternParseOptions options;
+    options.treatUnspecifiedBondAsWildcard = true;
+    auto parsed = bng::parser::parseSpeciesPattern(text, model, options);
+    if (!parsed) {
         err = "Syntax error parsing species pattern: " + text;
         return SpeciesGraph();
     }
-    BNGcore::PatternGraph graph = bng::parser::buildPatternGraph(species, model, true);
-    return SpeciesGraph(graph);
+    return SpeciesGraph(parsed->graph);
 }
 
 // Count molecule nodes in a PatternGraph

@@ -15,6 +15,7 @@
 #include <filesystem>
 #include <fstream>
 #include <iomanip>
+#include <iostream>
 #include <limits>
 #include <optional>
 #include <queue>
@@ -32,9 +33,6 @@
 #include "engine/gpu/GpuSsaBackend.hpp"
 #endif
 
-#include "BNGLexer.h"
-#include "BNGParser.h"
-#include "antlr4-runtime.h"
 #include "ast/ExpressionBuiltins.hpp"
 #include "ast/Function.hpp"
 #include "ast/ReactionRule.hpp"
@@ -45,8 +43,6 @@
 #include "core/PatternMatching.hpp"
 #include "core/Ullmann.hpp"
 #include "io/NetWriter.hpp"
-#include "parser/BNGAstVisitor.hpp"
-#include "parser/PatternGraphBuilder.hpp"
 #include "parser/ParseBngl.hpp"
 #include "parser/antlr_compat.hpp"
 
@@ -4292,20 +4288,14 @@ void OdeIntegrator::compileGroups() {
 
                 auto cacheIt = parsedObservableCache.find(cleanPattern);
                 if (cacheIt == parsedObservableCache.end()) {
-                    const std::string normalizedPattern =
-                        bng::parser::normalizeSpeciesPatternForParser(cleanPattern);
-                    antlr4::ANTLRInputStream input(normalizedPattern);
-                    BNGLexer lexer(&input);
-                    antlr4::CommonTokenStream tokens(&lexer);
-                    BNGParser parser(&tokens);
-                    auto* species = parser.species_def();
-                    if (parser.getNumberOfSyntaxErrors() != 0) {
+                    auto parsedPattern = bng::parser::parseSpeciesPattern(cleanPattern, mutableModel);
+                    if (!parsedPattern) {
                         throw std::runtime_error("Could not parse observable pattern: " + patternText);
                     }
 
-                    auto graph = bng::parser::buildPatternGraph(species, mutableModel, false);
-                    auto compartment = bng::parser::extractSpeciesCompartment(species);
-                    const bool isCompPrefix = bng::parser::isSpeciesCompartmentPrefix(species);
+                    auto graph = std::move(parsedPattern->graph);
+                    auto compartment = std::move(parsedPattern->compartment);
+                    const bool isCompPrefix = parsedPattern->compartmentPrefix;
                     bool hasMolComp = false;
                     std::string surfaceComp;
                     for (auto it = graph.begin(); it != graph.end(); ++it) {
@@ -15208,12 +15198,15 @@ OdeResult OdeIntegrator::integrateSSA(const OdeOptions& opts) {
                 reactionCompletionApplied = true;
                 if (reaction.nonConsuming) {
                     for (const auto idx : reaction.reactantIndices) {
-                        if (!fixedSpecies_[idx]) y[idx] -= 1.0;
+                        if (!fixedSpecies_[idx]) {
+                            y[idx] -= pending.count;
+                            if (y[idx] < 0.0) y[idx] = 0.0;
+                        }
                     }
                 }
                 for (const auto idx : reaction.productIndices) {
                     if (!fixedSpecies_[idx]) {
-                        y[idx] += 1.0;
+                        y[idx] += pending.count;
                         everPopulated[idx] = true;
                     }
                 }

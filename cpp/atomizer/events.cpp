@@ -10436,6 +10436,12 @@ EventLoweringResult lower_events_impl(
     ctx.resolve_native_state = resolve_native_state;
     ctx.resolve_native_parameter = resolve_native_parameter;
     ctx.resolve_native_assignment_function = [&](const std::string& id) -> std::optional<std::string> {
+        // A reaction id denotes its instantaneous flux (SBML L3 Core 4.11).
+        // Use the writer's actual function name, including any collision suffix.
+        auto rate = model.reaction_rate_functions.find(id);
+        if (rate != model.reaction_rate_functions.end()) {
+            return rate->second + "()";
+        }
         std::string std_id = standardize_name(id);
         if (lowerable_sp_ar_std.count(std_id) > 0) {
             return (observable_rule_variables.count(id) > 0 || observable_rule_variables.count(std_id) > 0)
@@ -10471,6 +10477,11 @@ EventLoweringResult lower_events_impl(
     ctx.delayed_volume_snapshots = delayed_volume_snapshots;
     ctx.or_trigger_vars = or_trigger_vars;
     ctx.resolve_assignment_rule_expression = [&](const std::string& id) -> std::optional<std::string> {
+        // Check the kinetic law for state/time dependencies and root safety
+        // just as we check the body of an assignment function.
+        if (model.reaction_rate_functions.contains(id)) {
+            return _prepared_kinetic_math(model.reactions.at(id), std::as_const(model), true, id);
+        }
         std::string std_id = standardize_name(id);
         for (const auto& r : model.rules) {
             if (r.type == "assignment" && r.variable.has_value() &&
