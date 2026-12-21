@@ -20,11 +20,7 @@
 #include "io/RegulatoryGraphWriter.hpp"
 #include "io/RuleInfluenceGraphWriter.hpp"
 #include "parser/ParseBngl.hpp"
-#include "parser/PatternGraphBuilder.hpp"
 #include "parser/antlr_compat.hpp"
-#include <antlr4-runtime.h>
-#include "generated/BNGLexer.h"
-#include "generated/BNGParser.h"
 
 namespace bng::actions {
 
@@ -197,20 +193,15 @@ std::optional<ParsedTargetSpecies> tryParseTargetSpeciesGraph(
             cleanPattern.erase(cleanPattern.begin());
         }
 
-        antlr4::ANTLRInputStream input(cleanPattern);
-        BNGLexer lexer(&input);
-        lexer.removeErrorListeners();
-        antlr4::CommonTokenStream tokens(&lexer);
-        BNGParser parser(&tokens);
-        parser.removeErrorListeners();
-        auto* speciesCtx = parser.species_def();
-        if (speciesCtx == nullptr || parser.getNumberOfSyntaxErrors() != 0 ||
-            tokens.LA(1) != antlr4::Token::EOF) {
+        bng::parser::SpeciesPatternParseOptions parseOptions;
+        parseOptions.reportSyntaxErrors = false;
+        parseOptions.requireFullInput = true;
+        auto parsedPattern = bng::parser::parseSpeciesPattern(cleanPattern, model, parseOptions);
+        if (!parsedPattern) {
             return std::nullopt;
         }
-        auto parsedGraph = bng::parser::buildPatternGraph(speciesCtx, model, false);
-        auto parsedComp = bng::parser::extractSpeciesCompartment(speciesCtx);
-        ast::SpeciesGraph targetSg(std::move(parsedGraph), parsedComp);
+        auto parsedComp = std::move(parsedPattern->compartment);
+        ast::SpeciesGraph targetSg(std::move(parsedPattern->graph), parsedComp);
         std::string targetComp = parsedComp;
         if (targetComp.empty() && !model.getCompartments().empty()) {
             targetComp = targetSg.inferCompartment(model.getCompartments());
@@ -828,18 +819,13 @@ std::optional<std::size_t> InMemoryActionExecutor::findSpeciesIndex(
                 cleanPattern.erase(cleanPattern.begin());
             }
 
-            antlr4::ANTLRInputStream input(cleanPattern);
-            BNGLexer lexer(&input);
-            lexer.removeErrorListeners();
-            antlr4::CommonTokenStream tokens(&lexer);
-            BNGParser parser(&tokens);
-            parser.removeErrorListeners();
-            auto* speciesCtx = parser.species_def();
-            if (speciesCtx != nullptr && parser.getNumberOfSyntaxErrors() == 0 &&
-                tokens.LA(1) == antlr4::Token::EOF) {
-                auto parsedGraph = bng::parser::buildPatternGraph(speciesCtx, model, false);
-                auto parsedComp = bng::parser::extractSpeciesCompartment(speciesCtx);
-                ast::SpeciesGraph targetSg(std::move(parsedGraph), parsedComp);
+            bng::parser::SpeciesPatternParseOptions parseOptions;
+            parseOptions.reportSyntaxErrors = false;
+            parseOptions.requireFullInput = true;
+            auto parsedPattern = bng::parser::parseSpeciesPattern(cleanPattern, model, parseOptions);
+            if (parsedPattern) {
+                auto parsedComp = std::move(parsedPattern->compartment);
+                ast::SpeciesGraph targetSg(std::move(parsedPattern->graph), parsedComp);
                 std::string targetComp = parsedComp;
                 if (targetComp.empty() && !model.getCompartments().empty()) {
                     targetComp = targetSg.inferCompartment(model.getCompartments());

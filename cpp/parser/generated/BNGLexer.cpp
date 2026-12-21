@@ -16,6 +16,11 @@ using namespace antlr4;
 
 namespace {
 
+std::vector<std::string> bng3AntlrNames(std::initializer_list<const char*> names) {
+  return std::vector<std::string>(names.begin(), names.end());
+}
+
+
 struct BNGLexerStaticData final {
   BNGLexerStaticData(std::vector<std::string> ruleNames,
                           std::vector<std::string> channelNames,
@@ -40,6 +45,7 @@ struct BNGLexerStaticData final {
   const std::vector<std::string> literalNames;
   const std::vector<std::string> symbolicNames;
   const antlr4::dfa::Vocabulary vocabulary;
+  std::vector<int32_t> serializedATNStorage;
   antlr4::atn::SerializedATNView serializedATN;
   std::unique_ptr<antlr4::atn::ATN> atn;
 };
@@ -59,7 +65,7 @@ void bnglexerLexerInitialize() {
   assert(bnglexerLexerStaticData == nullptr);
 #endif
   auto staticData = std::make_unique<BNGLexerStaticData>(
-    std::vector<std::string>{
+    bng3AntlrNames({
       "LINE_COMMENT", "LB", "WS", "SEPARATOR_LINE", "MINUS_SEPARATOR_LINE",
       "BEGIN", "END", "MODEL", "PARAMETERS", "COMPARTMENTS", "MOLECULE",
       "MOLECULES", "COUNTER", "TYPES", "SEED", "SPECIES", "OBSERVABLES",
@@ -103,14 +109,14 @@ void bnglexerLexerInitialize() {
       "DIV", "TIMES", "MINUS", "PLUS", "POWER", "MOLECULE_TAG_TOKEN", "MOD",
       "PIPE", "QMARK", "EMARK", "AMPERSAND", "DIGIT", "LETTER", "EXPONENT",
       "EXPONENT_ALL", "VERSION_NUMBER", "ULB"
-    },
-    std::vector<std::string>{
+    }),
+    bng3AntlrNames({
       "DEFAULT_TOKEN_CHANNEL", "HIDDEN"
-    },
-    std::vector<std::string>{
+    }),
+    bng3AntlrNames({
       "DEFAULT_MODE"
-    },
-    std::vector<std::string>{
+    }),
+    bng3AntlrNames({
       "", "", "", "", "", "", "'begin'", "'end'", "'model'", "'parameters'",
       "'compartments'", "", "", "'Counter'", "'types'", "'seed'", "", "'observables'",
       "'functions'", "'reaction'", "", "'rules'", "'reaction_rules'", "'molecule_types'",
@@ -154,8 +160,8 @@ void bnglexerLexerInitialize() {
       "'~'", "'@'", "'>='", "'>'", "'<='", "'<'", "'=>'", "'=='", "", "'='",
       "'&&'", "'||'", "'^^'", "'/'", "'*'", "'-'", "'+'", "", "", "'%'",
       "'|'", "'\\u003F'", "'!'", "'&'"
-    },
-    std::vector<std::string>{
+    }),
+    bng3AntlrNames({
       "", "LINE_COMMENT", "LB", "WS", "SEPARATOR_LINE", "MINUS_SEPARATOR_LINE",
       "BEGIN", "END", "MODEL", "PARAMETERS", "COMPARTMENTS", "MOLECULE",
       "MOLECULES", "COUNTER", "TYPES", "SEED", "SPECIES", "OBSERVABLES",
@@ -198,9 +204,9 @@ void bnglexerLexerInitialize() {
       "NOT_EQUALS", "BECOMES", "LOGICAL_AND", "LOGICAL_OR", "LOGICAL_XOR",
       "DIV", "TIMES", "MINUS", "PLUS", "POWER", "MOLECULE_TAG_TOKEN", "MOD",
       "PIPE", "QMARK", "EMARK", "AMPERSAND", "VERSION_NUMBER", "ULB"
-    }
+    })
   );
-  static const int32_t serializedATNSegment[] = {
+  static const int16_t serializedATNSegment[] = {
 	4,0,244,2680,6,-1,2,0,7,0,2,1,7,1,2,2,7,2,2,3,7,3,2,4,7,4,2,5,7,5,2,6,
 	7,6,2,7,7,7,2,8,7,8,2,9,7,9,2,10,7,10,2,11,7,11,2,12,7,12,2,13,7,13,2,
 	14,7,14,2,15,7,15,2,16,7,16,2,17,7,17,2,18,7,18,2,19,7,19,2,20,7,20,2,
@@ -1150,7 +1156,8 @@ void bnglexerLexerInitialize() {
 	2593,2599,2605,2607,2610,2628,2633,2637,2642,2650,2656,2663,2666,2669,
 	2675,2,6,0,0,0,1,0
   };
-  staticData->serializedATN = antlr4::atn::SerializedATNView(serializedATNSegment, sizeof(serializedATNSegment) / sizeof(serializedATNSegment[0]));
+  staticData->serializedATNStorage.assign(std::begin(serializedATNSegment), std::end(serializedATNSegment));
+  staticData->serializedATN = antlr4::atn::SerializedATNView(staticData->serializedATNStorage);
 
   antlr4::atn::ATNDeserializer deserializer;
   staticData->atn = deserializer.deserialize(staticData->serializedATN);

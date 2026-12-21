@@ -93,10 +93,109 @@ bool dampedNewtonSolve(
     return outNorm < tol * 10.0;
 }
 
+using SteadyStateSolverFn = std::function<bool(
+    double paramVal,
+    const std::vector<double>& seedFullState,
+    std::vector<double>& outFullState)>;
+
+double stateDistance(const std::vector<double>& a, const std::vector<double>& b) {
+    double sq = 0.0;
+    const std::size_t n = std::min(a.size(), b.size());
+    for (std::size_t i = 0; i < n; ++i) {
+        const double d = b[i] - a[i];
+        sq += d * d;
+    }
+    return std::sqrt(sq);
+}
+
+double relativeStateJump(const std::vector<double>& a, const std::vector<double>& b) {
+    double refSq = 0.0;
+    for (const double v : a) {
+        refSq += v * v;
+    }
+    return stateDistance(a, b) / std::max(1.0, std::sqrt(refSq));
+}
+
+bool verifyFoldDiscontinuity(
+    double pPrev,
+    const std::vector<double>& yPrev,
+    double pCurr,
+    const std::vector<double>& yCurr,
+    const BifurcationOptions& opts,
+    const SteadyStateSolverFn& solver,
+    double& outFoldParam) {
+    const double initialDist = stateDistance(yPrev, yCurr);
+    if (initialDist <= opts.hysteresisJumpTol) {
+        return false;
+    }
+    if (!solver) {
+        outFoldParam = 0.5 * (pPrev + pCurr);
+        return true;
+    }
+
+    double pL = pPrev;
+    double pR = pCurr;
+    std::vector<double> yL = yPrev;
+    std::vector<double> yR = yCurr;
+    const double sameStateTol = std::max(1e-4 * initialDist, opts.hysteresisJumpTol);
+    constexpr int kMaxBisect = 10;
+
+    for (int iter = 0; iter < kMaxBisect; ++iter) {
+        const double pMid = 0.5 * (pL + pR);
+        std::vector<double> yMidL;
+        std::vector<double> yMidR;
+        const bool okL = solver(pMid, yL, yMidL);
+        const bool okR = solver(pMid, yR, yMidR);
+
+        if (okL && okR) {
+            const double midGap = stateDistance(yMidL, yMidR);
+            if (midGap > sameStateTol) {
+                // Two distinct equilibria coexist at pMid: yL's branch still exists here,
+                // so advance pL toward the fold where that branch terminates.
+                pL = pMid;
+                yL = std::move(yMidL);
+            } else {
+                // Both endpoints converged to the same equilibrium at pMid; refine the
+                // sub-interval carrying the larger state change.
+                const double dLeft = stateDistance(yL, yMidL);
+                const double dRight = stateDistance(yMidL, yR);
+                if (dLeft >= dRight) {
+                    pR = pMid;
+                    yR = std::move(yMidL);
+                } else {
+                    pL = pMid;
+                    yL = std::move(yMidL);
+                }
+            }
+        } else if (okL) {
+            pL = pMid;
+            yL = std::move(yMidL);
+        } else if (okR) {
+            pR = pMid;
+            yR = std::move(yMidR);
+        } else {
+            break;
+        }
+
+        if (relativeStateJump(yL, yR) < 0.15) {
+            return false;
+        }
+    }
+
+    const double finalDist = stateDistance(yL, yR);
+    const double finalRel = relativeStateJump(yL, yR);
+    if (finalRel >= 0.15 && finalDist >= 0.25 * initialDist) {
+        outFoldParam = 0.5 * (pL + pR);
+        return true;
+    }
+    return false;
+}
+
 void detectBranchBifurcations(
     const std::vector<ContinuationPoint>& branch,
     const std::string& branchName,
     const BifurcationOptions& opts,
+    const SteadyStateSolverFn& solver,
     std::vector<BifurcationEvent>& outEvents,
     bool& outHasHopf,
     bool& outHasSaddleNode) {
@@ -114,55 +213,72 @@ void detectBranchBifurcations(
         return {pt.eigenvalues[best].real(), std::abs(pt.eigenvalues[best].imag())};
     };
 
-    for (std::size_t i = 1; i < branch.size(); ++i) {
-        const auto& prev = branch[i - 1];
+    std::size_t lastDefiniteIdx = branch.size();
+    double lastDefiniteReal = 0.0;
+    double lastDefiniteImag = 0.0;
+
+    for (std::size_t i = 0; i < branch.size(); ++i) {
         const auto& curr = branch[i];
-        if (!prev.converged || !curr.converged || prev.eigenvalues.empty() || curr.eigenvalues.empty()) {
+        if (!curr.converged || curr.eigenvalues.empty()) {
             continue;
         }
-        const auto [rPrev, imPrev] = dominantRealPair(prev);
         const auto [rCurr, imCurr] = dominantRealPair(curr);
 
-        // Stability change across zero real part
-        if ((rPrev < -opts.stabilityTol && rCurr > opts.stabilityTol) ||
-            (rPrev > opts.stabilityTol && rCurr < -opts.stabilityTol) ||
-            (rPrev * rCurr < 0.0 && (std::abs(rPrev) > opts.stabilityTol || std::abs(rCurr) > opts.stabilityTol))) {
-            const double t = std::abs(rPrev) / (std::abs(rPrev) + std::abs(rCurr) + 1e-30);
-            const double pCrit = prev.paramValue + t * (curr.paramValue - prev.paramValue);
-            const double imCrit = 0.5 * (imPrev + imCurr);
-            BifurcationEvent ev;
-            ev.branch = branchName;
-            ev.paramValue = pCrit;
-            ev.pointIndex = i;
-            if (imCrit > opts.hopfImagTol) {
-                ev.type = "HOPF";
-                ev.frequency = imCrit;
-                outHasHopf = true;
-            } else {
-                ev.type = "SADDLE_NODE";
-                outHasSaddleNode = true;
+        bool emittedEigenCrossing = false;
+        if (std::abs(rCurr) > opts.stabilityTol) {
+            if (lastDefiniteIdx < branch.size() &&
+                ((lastDefiniteReal < -opts.stabilityTol && rCurr > opts.stabilityTol) ||
+                 (lastDefiniteReal > opts.stabilityTol && rCurr < -opts.stabilityTol))) {
+                const auto& prevDef = branch[lastDefiniteIdx];
+                const double t = std::abs(lastDefiniteReal) /
+                    (std::abs(lastDefiniteReal) + std::abs(rCurr) + 1e-30);
+                const double pCrit = prevDef.paramValue + t * (curr.paramValue - prevDef.paramValue);
+                const double imCrit = 0.5 * (lastDefiniteImag + imCurr);
+                BifurcationEvent ev;
+                ev.branch = branchName;
+                ev.paramValue = pCrit;
+                ev.pointIndex = i;
+                if (imCrit > opts.hopfImagTol) {
+                    ev.type = "HOPF";
+                    ev.frequency = imCrit;
+                    outHasHopf = true;
+                } else {
+                    ev.type = "SADDLE_NODE";
+                    outHasSaddleNode = true;
+                }
+                outEvents.push_back(std::move(ev));
+                emittedEigenCrossing = true;
             }
-            outEvents.push_back(std::move(ev));
+            lastDefiniteIdx = i;
+            lastDefiniteReal = rCurr;
+            lastDefiniteImag = imCurr;
+        }
+
+        if (emittedEigenCrossing || i == 0) {
             continue;
         }
 
-        // Also detect sudden fold-jump discontinuity along continuation branch
-        double jumpSq = 0.0;
-        double refNormSq = 0.0;
-        for (std::size_t s = 0; s < prev.state.size() && s < curr.state.size(); ++s) {
-            const double diff = curr.state[s] - prev.state[s];
-            jumpSq += diff * diff;
-            refNormSq += prev.state[s] * prev.state[s];
+        const auto& prev = branch[i - 1];
+        if (!prev.converged || prev.eigenvalues.empty()) {
+            continue;
         }
-        const double relJump = std::sqrt(jumpSq) / std::max(1.0, std::sqrt(refNormSq));
+
+        // Detect genuine fold-jump discontinuity along continuation branch,
+        // verified by bisection so steep smooth transitions are not misclassified.
+        const double relJump = relativeStateJump(prev.state, curr.state);
         if (relJump > 0.25 && branch.size() >= 10) {
-            BifurcationEvent ev;
-            ev.type = "SADDLE_NODE";
-            ev.branch = branchName;
-            ev.paramValue = 0.5 * (prev.paramValue + curr.paramValue);
-            ev.pointIndex = i;
-            outHasSaddleNode = true;
-            outEvents.push_back(std::move(ev));
+            double foldParam = 0.5 * (prev.paramValue + curr.paramValue);
+            if (verifyFoldDiscontinuity(
+                    prev.paramValue, prev.state, curr.paramValue, curr.state,
+                    opts, solver, foldParam)) {
+                BifurcationEvent ev;
+                ev.type = "SADDLE_NODE";
+                ev.branch = branchName;
+                ev.paramValue = foldParam;
+                ev.pointIndex = i;
+                outHasSaddleNode = true;
+                outEvents.push_back(std::move(ev));
+            }
         }
     }
 }
@@ -177,7 +293,10 @@ void detectHysteresis(
     for (std::size_t i = 0; i < fwd.size() && i < bwd.size(); ++i) {
         const auto& f = fwd[i];
         const auto& b = bwd[bwd.size() - 1 - i];
-        if (!f.converged || !b.converged || f.state.size() != b.state.size()) continue;
+        if (!f.converged || !b.converged || !f.isStable || !b.isStable ||
+            f.state.size() != b.state.size()) {
+            continue;
+        }
         double maxDiff = 0.0;
         for (std::size_t s = 0; s < f.state.size(); ++s) {
             maxDiff = std::max(maxDiff, std::abs(f.state[s] - b.state[s]));
@@ -371,14 +490,64 @@ BifurcationResult BifurcationAnalyzer::analyze(
         return pts;
     };
 
+    const SteadyStateSolverFn solveAtParam = [&](
+        double pVal,
+        const std::vector<double>& seedFullState,
+        std::vector<double>& outFullState) -> bool {
+        if (rDim == 0) {
+            outFullState = yRef;
+            return true;
+        }
+        model.getParameters().add(ast::Parameter(options.parameterName, ast::Expression::number(pVal)));
+        model.getParameters().evaluateAll();
+        model.refreshParameterDependentCompartments();
+
+        engine::GeneratedNetwork netCopy = network;
+        netCopy.resetSimulationSession();
+        engine::OdeIntegrator integ(model, netCopy);
+
+        std::vector<double> yI(rDim, 0.0);
+        for (std::size_t i = 0; i < rDim; ++i) {
+            const std::size_t idx = sub.independentIndices[i];
+            yI[i] = (idx < seedFullState.size()) ? seedFullState[idx] : yIRef[i];
+        }
+
+        std::vector<double> dydtFull(nS, 0.0);
+        const auto reducedRhs = [&](const std::vector<double>& yInd, std::vector<double>& fI) {
+            const auto yFull = liftFromReduced(yInd);
+            integ.derivs(0.0, yFull.data(), dydtFull.data());
+            fI.resize(rDim);
+            for (std::size_t i = 0; i < rDim; ++i) {
+                fI[i] = dydtFull[sub.independentIndices[i]];
+            }
+        };
+
+        double residualNorm = 0.0;
+        DenseMatrix J_I(rDim, rDim, 0.0);
+        const bool ok = dampedNewtonSolve(
+            reducedRhs, yI, options.newtonTol, options.maxNewtonIter,
+            options.jacobianStep, residualNorm, J_I);
+        if (!ok) {
+            return false;
+        }
+        auto lifted = liftFromReduced(yI);
+        if (std::any_of(lifted.begin(), lifted.end(), [](double v) { return v < -1e-6; })) {
+            return false;
+        }
+        outFullState = std::move(lifted);
+        return true;
+    };
+
     res.forwardBranch = runSweep(true);
     detectBranchBifurcations(
-        res.forwardBranch, "forward", options, res.bifurcations, res.hasHopf, res.hasSaddleNode);
+        res.forwardBranch, "forward", options, solveAtParam,
+        res.bifurcations, res.hasHopf, res.hasSaddleNode);
 
     if (options.bidirectional) {
         res.backwardBranch = runSweep(false);
         detectBranchBifurcations(
-            res.backwardBranch, "backward", options, res.bifurcations, res.hasHopf, res.hasSaddleNode);
+            res.backwardBranch, "backward", options, solveAtParam,
+            res.bifurcations, res.hasHopf, res.hasSaddleNode);
         detectHysteresis(res.forwardBranch, res.backwardBranch, options, res);
     }
 
@@ -427,13 +596,36 @@ BifurcationResult BifurcationAnalyzer::analyzeCustomRhs(
         return pts;
     };
 
+    const SteadyStateSolverFn solveAtParam = [&](
+        double pVal,
+        const std::vector<double>& seedState,
+        std::vector<double>& outState) -> bool {
+        std::vector<double> x = seedState;
+        const auto fn = [&](const std::vector<double>& state, std::vector<double>& f) {
+            f.assign(n, 0.0);
+            rhs(pVal, state, f);
+        };
+        double residualNorm = 0.0;
+        DenseMatrix J(n, n, 0.0);
+        const bool ok = dampedNewtonSolve(
+            fn, x, options.newtonTol, options.maxNewtonIter,
+            options.jacobianStep, residualNorm, J);
+        if (!ok) {
+            return false;
+        }
+        outState = std::move(x);
+        return true;
+    };
+
     res.forwardBranch = runSweep(true);
     detectBranchBifurcations(
-        res.forwardBranch, "forward", options, res.bifurcations, res.hasHopf, res.hasSaddleNode);
+        res.forwardBranch, "forward", options, solveAtParam,
+        res.bifurcations, res.hasHopf, res.hasSaddleNode);
     if (options.bidirectional) {
         res.backwardBranch = runSweep(false);
         detectBranchBifurcations(
-            res.backwardBranch, "backward", options, res.bifurcations, res.hasHopf, res.hasSaddleNode);
+            res.backwardBranch, "backward", options, solveAtParam,
+            res.bifurcations, res.hasHopf, res.hasSaddleNode);
         detectHysteresis(res.forwardBranch, res.backwardBranch, options, res);
     }
     return res;
@@ -658,11 +850,11 @@ HysteresisSummary BifurcationAnalyzer::quantifyHysteresis(
     diffs.reserve(result.forwardBranch.size());
 
     for (const auto& fp : result.forwardBranch) {
-        if (!fp.converged || fp.state.empty()) continue;
+        if (!fp.converged || !fp.isStable || fp.state.empty()) continue;
         const ContinuationPoint* bestBp = nullptr;
         double bestParamGap = std::numeric_limits<double>::infinity();
         for (const auto& bp : result.backwardBranch) {
-            if (!bp.converged || bp.state.size() != fp.state.size()) continue;
+            if (!bp.converged || !bp.isStable || bp.state.size() != fp.state.size()) continue;
             const double gap = std::abs(bp.paramValue - fp.paramValue);
             if (gap < bestParamGap) {
                 bestParamGap = gap;

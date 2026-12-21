@@ -53,7 +53,7 @@ SsaMemberSignature sig(RuleFamilyId f, std::uint32_t m, MoleculeTypeId root) {
     return s;
 }
 
-void seed(ExecutableModel& e, SsaDriver& d, MoleculeTypeId t, int n) {
+void seed(ExecutableModel& /*e*/, SsaDriver& d, MoleculeTypeId t, int n) {
     for (int i = 0; i < n; ++i)
         d.state().molecules(t).create();
 }

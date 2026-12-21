@@ -736,6 +736,16 @@ def load_petab(yaml_path: str | Path) -> PEtabProblem:
     return load_petab_from_strings(files, yaml_filename=path.name)
 
 
+def _model_param_env(model: Any) -> dict[str, float]:
+    """Return evaluated numeric values of all parameters declared in the BNGL model."""
+    env: dict[str, float] = {}
+    for p in getattr(model, "parameters", ()):
+        val = getattr(p, "value", None)
+        if val is not None:
+            env[p.name] = float(val)
+    return env
+
+
 def _apply_param_overrides(
     model: Any,
     param_values: Mapping[str, float],
@@ -757,6 +767,19 @@ def _apply_param_overrides(
                 f"Condition override '{name}' is not a BNGL parameter (species-level "
                 "condition overrides are not yet supported)"
             )
+
+
+def _nan_override_keys(condition: PEtabCondition | None) -> set[str]:
+    """Return override keys explicitly set to NaN (retain preequilibrated value)."""
+    if condition is None:
+        return set()
+    keys: set[str] = set()
+    for k, v in condition.overrides.items():
+        if isinstance(v, (int, float)) and math.isnan(float(v)):
+            keys.add(k)
+        elif isinstance(v, str) and v.strip().lower() == "nan":
+            keys.add(k)
+    return keys
 
 
 def _resolve_condition_params(
@@ -982,7 +1005,7 @@ def _evaluate_nll_v2(
                 model, current_params, pre_override_keys, problem.mappings
             )
             net = _cpp.generate_network(model)
-            pre_res = _cpp.simulate_ode(
+            _cpp.simulate_ode(
                 model,
                 net,
                 t_end=float(preequilibration_t_end),
@@ -993,8 +1016,11 @@ def _evaluate_nll_v2(
                 steady_state=True,
                 steady_state_tol=1e-9,
             )
-            t_offset = float(pre_res["time"][-1])
-            continue_sim = True
+            # Carry preequilibrated species amounts into initial state and reset
+            # the ODE time clock to t=0 so time-dependent rates evaluate at
+            # simulation time rather than preequilibration elapsed time.
+            _cpp.continue_simulation_from(net, net)
+            _cpp.reset_simulation(net)
 
         # Build finite periods covering [0.0, t_max]
         active_periods: list[PEtabExperimentPeriod] = []
@@ -1069,12 +1095,13 @@ def _evaluate_nll_v2(
             all_times_parts.append(p_times)
 
             if period_meas:
+                eval_params = {**current_params, **_model_param_env(model)}
                 p_nll, p_chi2, p_res = _evaluate_measurements_against_trajectory(
                     problem,
                     period_meas,
                     p_times,
                     p_cond_obs,
-                    current_params,
+                    eval_params,
                     sim_id=exp_id,
                     pre_id=",".join(pre_cids),
                 )
@@ -1179,12 +1206,13 @@ def evaluate_nll(
         t_offset = 0.0
         continue_sim = False
         if pre_id:
+            baseline_snapshot = model.snapshot_parameters()
             pre_params, pre_override_keys = _resolve_condition_params(
                 base_params, problem.conditions[pre_id]
             )
             _apply_param_overrides(model, pre_params, pre_override_keys)
             net = _cpp.generate_network(model)
-            pre_res = _cpp.simulate_ode(
+            _cpp.simulate_ode(
                 model,
                 net,
                 t_end=float(preequilibration_t_end),
@@ -1195,9 +1223,23 @@ def evaluate_nll(
                 steady_state=True,
                 steady_state_tol=1e-9,
             )
-            t_offset = float(pre_res["time"][-1])
-            continue_sim = True
+            # Carry preequilibrated species amounts into initial state and reset
+            # the ODE time clock to t=0 so time-dependent rates evaluate at
+            # simulation time rather than preequilibration elapsed time.
+            _cpp.continue_simulation_from(net, net)
+            _cpp.reset_simulation(net)
 
+            # Restore model baseline parameters (including derived formulas) so
+            # preequilibration overrides never leak into un-overridden simulation
+            # parameters, while preserving explicit NaN overrides from pre_id.
+            model.restore_parameters(baseline_snapshot)
+            retained_pre_params = {
+                k: pre_params[k]
+                for k in _nan_override_keys(problem.conditions[sim_id])
+                if k in pre_params
+            }
+            if retained_pre_params:
+                _apply_param_overrides(model, retained_pre_params)
             # Apply simulation condition parameters on the same network/session
             _apply_param_overrides(model, sim_params, sim_override_keys)
         else:
@@ -1225,25 +1267,30 @@ def evaluate_nll(
             cond_obs[name] = np.asarray(obs_dict[name], dtype=float)
         simulated_by_condition[(pre_id, sim_id)] = cond_obs
 
+        eval_params = {**sim_params, **_model_param_env(model)}
         for m in meas_list:
             if m.observable_id not in problem.observables:
                 raise PEtabError(f"Unknown observableId '{m.observable_id}'")
             obs_def = problem.observables[m.observable_id]
 
-            env: dict[str, float] = dict(sim_params)
+            env: dict[str, float] = dict(eval_params)
             env["time"] = m.time
             for name in obs_names:
                 env[name] = float(np.interp(m.time, sim_times, cond_obs[name]))
 
             for idx, raw_op in enumerate(m.observable_parameters, start=1):
                 val = (
-                    float(sim_params[raw_op]) if raw_op in sim_params else float(raw_op)
+                    float(eval_params[raw_op])
+                    if raw_op in eval_params
+                    else float(raw_op)
                 )
                 env[f"observableParameter{idx}_{obs_def.observable_id}"] = val
 
             for idx, raw_np in enumerate(m.noise_parameters, start=1):
                 val = (
-                    float(sim_params[raw_np]) if raw_np in sim_params else float(raw_np)
+                    float(eval_params[raw_np])
+                    if raw_np in eval_params
+                    else float(raw_np)
                 )
                 env[f"noiseParameter{idx}_{obs_def.observable_id}"] = val
 

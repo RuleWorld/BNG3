@@ -59,7 +59,7 @@ void SystemSnapshot::capture(System *s) {
     // Traverse every live molecule directly so the snapshot works whether or not
     // the complex list is being maintained.
     set<Molecule*> visited;
-    for (unsigned int mtIndex = 0; mtIndex < s->getNumOfMoleculeTypes(); ++mtIndex) {
+    for (int mtIndex = 0; mtIndex < s->getNumOfMoleculeTypes(); ++mtIndex) {
         MoleculeType *molType = s->getMoleculeType(mtIndex);
         for (int molIndex = 0; molIndex < molType->getMoleculeCount(); ++molIndex) {
             Molecule *mol = molType->getMolecule(molIndex);

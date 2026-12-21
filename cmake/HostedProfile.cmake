@@ -5,8 +5,8 @@
 
 include_guard(GLOBAL)
 
-set(BNG3_HOSTED_INITIAL_MEMORY "8388608" CACHE STRING
-    "Initial WebAssembly linear memory in bytes (default 8 MiB; grows dynamically)")
+set(BNG3_HOSTED_INITIAL_MEMORY "4194304" CACHE STRING
+    "Initial WebAssembly linear memory in bytes (default 4 MiB; grows dynamically)")
 set(BNG3_HOSTED_MAXIMUM_MEMORY "268435456" CACHE STRING
     "Maximum WebAssembly linear memory in bytes (default 256 MiB)")
 set(BNG3_HOSTED_STACK_SIZE "2097152" CACHE STRING

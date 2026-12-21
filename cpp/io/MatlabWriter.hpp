@@ -2,11 +2,12 @@
 
 #include <filesystem>
 #include <string>
-#include <vector>
 #include "ast/Model.hpp"
-#include "engine/NetworkGenerator.hpp"
+#include <vector>
 
 namespace bng::compile { class CompiledModel; }
+
+namespace bng::engine { struct GeneratedNetwork; }
 
 namespace bng::io {
 

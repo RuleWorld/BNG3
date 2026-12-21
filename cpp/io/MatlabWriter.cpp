@@ -1,6 +1,8 @@
 #include "compile/CompiledModel.hpp"
 #include "compile/TotalRate.hpp"
 #include "MatlabWriter.hpp"
+#include "ast/Model.hpp"
+#include "engine/NetworkGenerator.hpp"
 
 #include "EnergyExportGuard.hpp"
 #include "NetWriter.hpp"

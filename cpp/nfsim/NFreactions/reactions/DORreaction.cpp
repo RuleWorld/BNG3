@@ -1387,9 +1387,7 @@ bool EnergyRxnClass::canSkipIndirectMembership(
 	if (!simpleMembership || firedReaction == 0 ||
 			!firedReaction->usesIncrementalMembership())
 		return false;
-	const EnergyRxnClass *firedEnergy =
-		dynamic_cast<const EnergyRxnClass *>(firedReaction);
-	return firedEnergy != 0 && firedEnergy->simpleMembership;
+	return firedReaction->usesSimpleEnergyMembership();
 }
 
 bool EnergyRxnClass::canUseDirectProductList() const

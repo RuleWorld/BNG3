@@ -13,6 +13,8 @@
 #include "compile/CompiledModel.hpp"
 #include "compile/PatternLowering.hpp"
 #include "core/BNGcore.hpp"
+#include "engine/CompiledComplexRule.hpp"
+#include "engine/CompiledSpeciesIndex.hpp"
 
 namespace bng::engine {
 
@@ -57,6 +59,7 @@ private:
         // Particle-only Species terms must not evaluate against or terminate
         // CountUnique on population proxy species.
         bool targetsPopulation = false;
+        std::optional<CompiledComplexRule::CompiledPat> compiledPat;
     };
     struct Observable {
         std::string name;
@@ -86,6 +89,7 @@ private:
     CountMode speciesMode_ = CountMode::CountAll;
 
     compile::BNGcoreLoweringContext loweringContext_;
+    CompiledModelSchema schema_;
     std::map<std::string, compile::CompartmentId, std::less<>> compartmentIds_;
     std::unordered_set<std::string> populationTypeNames_;
     std::vector<Observable> observables_;

@@ -183,7 +183,6 @@ void MoleculeType::init(
 	this->defaultCompState = new int [numOfComponents];
 	this->isIntegerCompState = new bool [numOfComponents];
 
-	int nostate = Molecule::NOSTATE;
 	for(int c=0; c<numOfComponents; c++) {
 		this->compName[c]=compName.at(c);
 		this->compNameMap[compName.at(c)] = c;

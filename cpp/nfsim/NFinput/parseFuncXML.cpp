@@ -445,10 +445,10 @@ bool createLocalFunctionWithTfunCounter(string name,
 			vector <string> &refNames,
 			vector <string> &refTypes,
 			System *s,
-			map <string,double> &parameter,
-			TiXmlElement * pListOfObservables,
-			map<string,int> &allowedStates,
-			bool verbose,
+			map <string,double>& /*parameter*/,
+			TiXmlElement* /*pListOfObservables*/,
+			map<string,int>& /*allowedStates*/,
+			bool /*verbose*/,
 			const string &tfunLocalCounter)
 {
 

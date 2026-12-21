@@ -1214,31 +1214,6 @@ std::string replaceNamedReferences(
     return result;
 }
 
-bool addDynamicGlobalRate(const CompiledModel& model,
-                          const ResolvedExpression& expression,
-                          NFcore::System& system,
-                          const std::string& name,
-                          NFcore::GlobalFunction*& global,
-                          std::string& diagnostic) {
-    std::string text;
-    std::set<std::string> parameters, observables, functions, localNames;
-    bool usesTime = false;
-    if (!renderExpression(model, expression, text, parameters, observables,
-                          functions, localNames, usesTime, diagnostic) ||
-        !localNames.empty() || !functions.empty()) return false;
-    std::vector<std::string> refs(observables.begin(), observables.end());
-    std::vector<std::string> refTypes(refs.size(), "Observable");
-    std::vector<std::string> parameterNames(parameters.begin(), parameters.end());
-    global = new NFcore::GlobalFunction(name, text, refs, refTypes, parameterNames, &system);
-    if (!system.addGlobalFunction(global)) { delete global; global = nullptr; return false; }
-    if (usesTime) {
-        global->setCounterFromTime(&system);
-        system.setHasTimeDependentFunctions(true);
-    }
-    return true;
-}
-
-
 struct LocalRateOperand {
     const bng::compile::CompiledFunction* function = nullptr;
     std::string argument;
@@ -2528,8 +2503,8 @@ bool addCompiledArrheniusDirection(const CompiledModel& model,
         const auto& matchDir =
             (isRev && rule.reverse().has_value()) ? *rule.reverse() : direction;
         const bool ruleMatchOnce = hasModifier(rule, ModifierKind::MatchOnce);
-        for (std::size_t reactant = 0; reactant < reaction->getNumOfReactants(); ++reactant) {
-            if (matchDir.isReactantMatchOnce(reactant, ruleMatchOnce)) {
+        for (int reactant = 0; reactant < reaction->getNumOfReactants(); ++reactant) {
+            if (matchDir.isReactantMatchOnce(static_cast<std::size_t>(reactant), ruleMatchOnce)) {
                 reaction->setMatchOnce(static_cast<unsigned int>(reactant), true);
             }
         }

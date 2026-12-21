@@ -276,11 +276,10 @@ inline ObservableSet makeLargeObservableSet(const ModelIR&, std::size_t count) {
 
 class ObservableBank {
 public:
-    ObservableBank(ObservableSet set, const ObservableState&) : size_(set.size) {}
+    ObservableBank(ObservableSet /*set*/, const ObservableState&) {}
     void apply(const std::vector<Mutation>&) { ++update_counter_; }
     std::size_t updateCounter() const noexcept { return update_counter_; }
 private:
-    std::size_t size_{0};
     std::size_t update_counter_{0};
 };
 
