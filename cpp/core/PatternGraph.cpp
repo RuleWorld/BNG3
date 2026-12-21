@@ -31,8 +31,15 @@ inline void appendInt(std::string& out, int value) {
 // (g, canong, orbits, stats, defltwork, workperm, etc.). Serialize calls across
 // threads when independent models run under py::gil_scoped_release.
 std::mutex g_nautyMutex;
+std::atomic<uint64_t> g_nextPatternGraphVersion{ 1 };
 
 } // namespace
+
+uint64_t
+PatternGraph::next_structure_version ( ) noexcept
+{
+    return g_nextPatternGraphVersion.fetch_add( 1, std::memory_order_relaxed );
+}
 
 
 // Constructor
@@ -62,6 +69,7 @@ PatternGraph::PatternGraph ( PatternGraph && source ) noexcept
     match_index_( source.match_index_.exchange( nullptr, std::memory_order_acq_rel ) )
 {
     source.canonical_flag = false;
+    source.structure_version_ = next_structure_version();
 }
 
 // Move assignment
@@ -81,6 +89,7 @@ PatternGraph & PatternGraph::operator= ( PatternGraph && source ) noexcept
             source.match_index_.exchange( nullptr, std::memory_order_acq_rel ),
             std::memory_order_release );
         source.canonical_flag = false;
+        source.structure_version_ = next_structure_version();
     }
     return *this;
 }
@@ -240,6 +249,7 @@ PatternGraph::set_node_state ( Node * node, const State & state )
     if ( node->set_state ( state ) )
     {
         canonical_flag = false;
+        structure_version_ = next_structure_version();
         return true;
     }
     return false;

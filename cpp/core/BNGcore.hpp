@@ -845,6 +845,9 @@ namespace BNGcore
             const node_container_t & node_vector ( ) const { return nodes; };
             // Lazy, thread-safe structural index for fast subgraph matching.
             const PatternGraphMatchIndex & match_index ( ) const;
+            // Globally unique monotonic version bumped on construction and every mutation
+            // (enables ABA-free thread-local pattern matcher caching).
+            uint64_t structure_version ( ) const noexcept { return structure_version_; };
 
 		    // gather nodes for molecule and species deletions
 		    void  gather_subtree   ( Node * curr_node, node_container_t & visited, node_container_t & bonds );
@@ -877,8 +880,10 @@ namespace BNGcore
 		    void  find_canonical_order ( bool preserve_prior_order ) const;
             // build and cache canonical label directly into `label`
             void  build_canonical_label ( bool preserve_prior_order ) const;
+            static uint64_t next_structure_version ( ) noexcept;
             void  invalidate_match_index ( ) noexcept
             {
+                structure_version_ = next_structure_version();
                 PatternGraphMatchIndex * old = match_index_.exchange( nullptr, std::memory_order_acq_rel );
                 delete old;
             }
@@ -888,6 +893,7 @@ namespace BNGcore
             mutable std::string  label;
             mutable bool         canonical_flag;
             std::string          rawString_;  // raw string for species loaded from .net files
+            uint64_t             structure_version_{ next_structure_version() };
             mutable std::atomic<PatternGraphMatchIndex*> match_index_{ nullptr };
 
 		private:

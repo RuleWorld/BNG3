@@ -712,3 +712,48 @@ TEST_CASE("Strict node/state compare and stack/heap Nauty canonicalization prese
     auto gSmall2 = buildRing(4, true);
     REQUIRE(gSmall1.get_label_ref() == gSmall2.get_label());
 }
+
+TEST_CASE("PatternGraph::structure_version invalidates PatternMatching cache on mutation") {
+    BNGcore::LabelStateType stType("st", "0");
+    stType.add_state("1");
+    BNGcore::EntityType molA("A", BNGcore::ENTITY_NODE_TYPE, BNGcore::NULL_STATE_TYPE);
+    BNGcore::EntityType compX("x", molA, stType);
+
+    // Target: A(x~1)
+    BNGcore::PatternGraph target;
+    auto* tm = new BNGcore::Node(molA);
+    auto* tc = new BNGcore::Node(compX);
+    tc->set_state(BNGcore::LabelState(stType, "1"));
+    target.add_node(tm);
+    target.add_node(tc);
+    target.add_edge(tm, tc);
+
+    // Pattern: initially A(x~0) -> 0 matches
+    BNGcore::PatternGraph pattern;
+    auto* pm = new BNGcore::Node(molA);
+    auto* pc = new BNGcore::Node(compX);
+    pc->set_state(BNGcore::LabelState(stType, "0"));
+    pattern.add_node(pm);
+    pattern.add_node(pc);
+    pattern.add_edge(pm, pc);
+
+    const uint64_t v0 = pattern.structure_version();
+    REQUIRE(!bng::core::patternMatchesSpecies(pattern, target));
+    REQUIRE(bng::core::countPatternMatches(pattern, target) == 0);
+
+    // Mutate pattern state in-place to A(x~1) -> must bump structure_version and match!
+    REQUIRE(pattern.set_node_state(pc, BNGcore::LabelState(stType, "1")));
+    const uint64_t v1 = pattern.structure_version();
+    REQUIRE(v1 != v0);
+    REQUIRE(bng::core::patternMatchesSpecies(pattern, target));
+    REQUIRE(bng::core::countPatternMatches(pattern, target) == 1);
+
+    // Add a required bound bond node -> must bump structure_version and stop matching!
+    auto* pb = new BNGcore::Node(BNGcore::BOND_NODE_TYPE);
+    pb->set_state(BNGcore::BOUND_STATE);
+    pattern.add_node(pb);
+    pattern.add_edge(pc, pb);
+    REQUIRE(pattern.structure_version() != v1);
+    REQUIRE(!bng::core::patternMatchesSpecies(pattern, target));
+    REQUIRE(bng::core::countPatternMatches(pattern, target) == 0);
+}
