@@ -1,4 +1,5 @@
 #include "RegulatoryGraphWriter.hpp"
+#include "engine/NetworkGenerator.hpp"
 
 #include <algorithm>
 #include <cmath>

@@ -9,6 +9,7 @@
 #include <stack>
 #include <unordered_map>
 
+#include "engine/NetworkGenerator.hpp"
 #include "io/JsonUtils.hpp"
 
 namespace bng::analysis {

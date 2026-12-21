@@ -95,3 +95,63 @@ Tracks strictly behavior-preserving C++ and Python code-health, compiler-warning
 - Full C++ CTest: **1010/1010 passed** (`2.03s`).
 - Python architecture & affected suites (`test_architecture_dependencies.py`, `test_bionetgen.py`, `test_bng_parsing.py`, `test_nfsim_fixed_xml.py`, `test_nfsim_rnf_action.py`, `test_h_r1_parser_core.py`): **18 passed, 15 skipped, 0 failed** (`0.50s`).
 - `git diff --check`: clean.
+
+---
+
+## 2026-12-20 (`chore/daily-code-health-2026-12-20`, base: `main`)
+
+### Summary
+- **First-party `-Wall -Wextra` compiler warnings (all 344 first-party C++ TUs, excluding files touched by open PRs)**: **149 -> 5** (**-144 unique warnings, -96.6%**; sole remaining are 4 in the reference C validation fixture `tests/validation/Validate/DAT_validate/localfunc_mex_cvode.c` and 1 in the generic `requireEq` template in `tests/architecture_contracts/nfnext/future_contract/contract_test.hpp:57`; default Release build remains at **0** first-party warnings).
+- **Dead code removal**: deleted **1,106 lines** — the unreferenced, uncompilable legacy header `cpp/core/ReactionRule.hpp` (1,065 lines) and 2 dead internal (`anonymous`-namespace) helper functions (`addDynamicGlobalRate` in `cpp/nfsim/NFinput/NFinput_reactions_fromCompiled.cpp`, `speciesAtTimeZero` in `tests/cpp/test_correctness_regressions.cpp`), plus 2 unused private fields in `cpp/nfnext/include/nfnext/` (`MatchPlan::model_`, `ObservableBank::size_`).
+- **Header fan-out reduction**:
+  - Decoupled **12** `cpp/io/*Writer.hpp` headers (`BnglWriter`, `CppExportWriter`, `LatexWriter`, `MatlabWriter`, `MdlWriter`, `MexWriter`, `ProcessGraphWriter`, `ReactionNetworkGraphWriter`, `RegulatoryGraphWriter`, `RuleInfluenceGraphWriter`, `SscWriter`, `XmlWriter`) from `engine/NetworkGenerator.hpp` via forward declaration `namespace bng::engine { struct GeneratedNetwork; }`, preserving `provenance/architecture/ast_compat_allowlist.txt` untouched.
+  - Preprocessed line reduction: `ProcessGraphWriter.hpp` **102,617 -> 65,759** (**-36,858 lines / -35.9%**); `BnglWriter.hpp` **104,666 -> 97,441** (**-7,225 lines / -6.9%**).
+  - Clean full-tree Release build (`cmake -B build -G Ninja -DCMAKE_BUILD_TYPE=Release && cmake --build build`, 766 targets): baseline `79.97s` real / `975.67s` user; post-change `82.83s` real / `1029.09s` user (within host thermal/background variance across 766 targets).
+- **Open-PR conflict hygiene**: 0 overlapping files across all open PRs (105 touched files checked).
+
+### Changes
+1. **`chore(cpp): remove dead legacy core/ReactionRule.hpp and 2 unused helper functions`**
+   - Deleted unreferenced legacy header `cpp/core/ReactionRule.hpp` (-1,065 lines).
+   - Deleted unused `addDynamicGlobalRate` in `cpp/nfsim/NFinput/NFinput_reactions_fromCompiled.cpp` and `speciesAtTimeZero` in `tests/cpp/test_correctness_regressions.cpp`.
+2. **`chore(cpp): decouple 12 io/*Writer.hpp headers from NetworkGenerator.hpp via forward declarations`**
+   - Replaced `#include "engine/NetworkGenerator.hpp"` with `namespace bng::engine { struct GeneratedNetwork; }` in 12 `cpp/io/*Writer.hpp` headers and moved direct `#include "engine/NetworkGenerator.hpp"` into their corresponding `.cpp` files.
+3. **`chore(cpp): fix -Wall -Wextra warnings in nfnext, legacy nfcore2, and C++ tests`**
+   - `cpp/nfnext/include/nfnext/generic_matcher.hpp`, `observables.hpp`, `rate_laws.hpp`, `nfir.hpp`: removed 2 unused private fields (`model_`, `size_`), commented unused `reverse`, added `{}` default initializer on `PredicateIR::state_set`.
+   - `cpp/ast/MoleculeType.hpp`, `cpp/ast/PopulationMap.hpp`: added `{}` default initializers on aggregate optional fields (`-Wmissing-field-initializers`).
+   - `legacy/nfcore2/rate_law.hh`, `nfsim_adapter_contract.hh`, `nfsim_native_reader.cpp`: matched member-initializer order (`-Wreorder-ctor`, eliminating 47 TU instances), added `{}` default initializers on `RateExpressionFunction`, commented unused `system` parameters.
+   - `tests/architecture_contracts/` and `tests/cpp/`: fixed unused parameters/variables in `test_ssa_driver.cpp`, `test_generic_matcher_contract.cpp`, `localfunc_test.cpp`, `test_expression_evaluator.cpp`.
+4. **`chore(cpp): fix -Wall -Wextra warnings across cpp/nfsim`**
+   - Resolved 115 unique `-Wall -Wextra` warnings across 26 files in `NFcore`, `NFfunction`, `NFinput`, `NFreactions`, `NFscheduler`, and `NFutil` (`-Wsign-compare`, `-Wunused-parameter`, `-Wunused-variable`, `-Wunused-but-set-variable`, `-Wmisleading-indentation`, `-Wlogical-op-parentheses`, `-Wbitwise-instead-of-logical`).
+
+### Verification
+- Full C++ CTest: **1013/1013 passed** (`1.88s`), including `architecture_layer_dependencies`.
+- Python architecture & affected suites (`test_architecture_dependencies.py`, `test_bionetgen.py`, `test_bng_parsing.py`, `test_nfsim_fixed_xml.py`, `test_nfsim_rnf_action.py`, `test_xml_writer_molecule_deletion.py`, `test_h_r1_parser_core.py`): **20 passed, 15 skipped, 0 failed** (`0.50s`).
+- `git diff --check`: clean.
+
+---
+
+## 2026-12-21 (`chore/daily-code-health-2026-12-21`, base: `chore/daily-code-health-2026-12-20` / `#1216`)
+
+### Summary
+- **First-party `-Wall -Wextra` compiler warnings (299 unblocked first-party TUs)**: **16 -> 6** (**-10 unique warnings**; eliminated all 9 remaining `-Wall -Wextra` warnings in `cpp/nfsim/NFreactions/reactions/DORreaction.cpp` and 1 `-Wunused-function` in `cpp/analysis/DenseLinAlg.cpp`; remaining 6 are 4 in validation fixture `tests/validation/Validate/DAT_validate/localfunc_mex_cvode.c`, 1 in `tests/architecture_contracts/nfnext/future_contract/contract_test.hpp:57`, and 1 in `cpp/nfnext/include/nfnext/transformation.hpp` which is touched by open PR `#1212`; default Release build remains at **0** first-party warnings).
+- **Non-NFsim first-party `-Wshadow` warnings (all unblocked TUs)**: **18 -> 0** (**-18 warnings, -100%**).
+- **Dead code removal**: deleted unreachable anonymous-namespace helper `cdiv` in `cpp/analysis/DenseLinAlg.cpp` (**-15 lines**) and unused label `endloop:` in `cpp/nfsim/NFreactions/reactions/DORreaction.cpp`.
+- **Header fan-out & compile-time decoupling**:
+  - Decoupled **14** headers via forward declarations — **9** `cpp/analysis/*.hpp` (`CrntAnalyzer`, `FimAnalyzer`, `FirstPassageTime`, `FluxAnalyzer`, `LnaAnalyzer`, `NetworkMetrics`, `ParameterEstimation`, `QssaReducer`, `RuleBlocker`), **2** `cpp/compile/*.hpp` (`StaticValidator`, `SymbolLiveness`), and **3** `cpp/io/*.hpp` (`SbmlWriter`, `XppOdeWriter`, `NetReader`) — removing unnecessary `ast/Model.hpp`, `ast/RxnList.hpp`, `ast/SpeciesList.hpp`, `compile/Document.hpp`, `engine/NetworkGenerator.hpp`, and `engine/OdeIntegrator.hpp` includes while keeping `provenance/architecture/ast_compat_allowlist.txt` untouched.
+  - Preprocessed line reductions: `FluxAnalyzer.hpp` **107,984 -> 65,768** (**-42,216 / -39.1%**), `NetworkMetrics.hpp` **102,634 -> 65,775** (**-36,859 / -35.9%**), `SymbolLiveness.hpp` **104,649 -> 72,225** (**-32,424 / -31.0%**), `StaticValidator.hpp` **99,743 -> 74,925** (**-24,818 / -24.9%**), `LnaAnalyzer.hpp` **109,169 -> 86,329** (**-22,840 / -20.9%**), `ParameterEstimation.hpp` **109,423 -> 90,249** (**-19,174 / -17.5%**), `CrntAnalyzer.hpp` **106,742 -> 90,072** (**-16,670 / -15.6%**), `SbmlWriter.hpp` **104,751 -> 97,526** (**-7,225 / -6.9%**), `XppOdeWriter.hpp` **104,615 -> 97,390** (**-7,225 / -6.9%**), `NetReader.hpp` **104,674 -> 97,447** (**-7,227 / -6.9%**).
+  - Clean full-tree Release build (`cmake -B build -G Ninja -DCMAKE_BUILD_TYPE=Release && cmake --build build`, 766 targets): baseline `148.88s` real / `1118.88s` user / `65.23s` sys; post-change `115.04s` real / `1097.29s` user / `61.49s` sys (**-33.84s wall-clock / -22.7%**, **-21.59s user CPU / -1.9%**).
+- **Open-PR conflict hygiene**: 0 overlapping files across all 10 open non-health PRs (`#1190`, `#1212`, `#1213`, `#1218`, `#1219`, `#1220`, `#1221`, `#1222`, `#1223`, `#1224`).
+
+### Changes
+1. **`chore(cpp): decouple 14 analysis, compile, and io headers via forward declarations`**
+   - Forward-declared `bng::ast::Model`, `bng::ast::Rxn`, `bng::ast::RxnList`, `bng::ast::SpeciesList`, `bng::compile::Document`, `bng::engine::GeneratedNetwork`, and `bng::engine::OdeResult` across 9 `cpp/analysis/*.hpp`, 2 `cpp/compile/*.hpp`, and 3 `cpp/io/*.hpp` headers, adding direct includes to the 7 affected `.cpp` files (`StaticValidator.cpp`, `SymbolLiveness.cpp`, `FluxAnalyzer.cpp`, `LnaAnalyzer.cpp`, `NetworkMetrics.cpp`, `ParameterEstimation.cpp`, `RuleBlocker.cpp`).
+2. **`chore(cpp): remove dead cdiv helper and fix remaining -Wall -Wextra warnings in DORreaction.cpp`**
+   - Deleted unused anonymous-namespace `cdiv` in `cpp/analysis/DenseLinAlg.cpp`.
+   - Fixed 4 `-Wsign-compare`, 4 `-Wunused-parameter`, and 1 `-Wunused-label` (`endloop:`) in `cpp/nfsim/NFreactions/reactions/DORreaction.cpp`.
+3. **`chore(cpp): eliminate all 18 -Wshadow warnings across non-NFsim first-party C++`**
+   - Resolved local/field/structured-binding shadowing in `cpp/atomizer/parser.cpp` (3), `cpp/compile/CompiledModel.cpp` (1), `cpp/compile/Document.cpp` (1), `cpp/io/SbmlMultiWriter.cpp` (3), `cpp/io/SbmlWriter.cpp` (9), and `cpp/parser/ThermoModelFinalize.cpp` (1).
+
+### Verification
+- Full C++ CTest: **1013/1013 passed** (`12.48s`), including `architecture_layer_dependencies`.
+- Python architecture & affected suites (`test_architecture_dependencies.py`, `test_bionetgen.py`, `test_bng_parsing.py`, `test_nfsim_fixed_xml.py`, `test_nfsim_rnf_action.py`, `test_h_r1_parser_core.py`): **18 passed, 15 skipped, 0 failed** (`0.53s`).
+- `git diff --check`: clean.

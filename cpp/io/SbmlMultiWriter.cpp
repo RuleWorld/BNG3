@@ -1493,18 +1493,18 @@ std::string SbmlMultiWriter::write(const ast::Model& model, const Options& optio
                     for (const auto& globalName : extraIt->second) {
                         std::string bvarId = globalName == "time" ? "__bng_time" : globalName;
                         if (globalName != "time") {
-                            if (const auto it = symbols.parameters.find(globalName);
-                                it != symbols.parameters.end()) {
-                                bvarId = it->second;
-                            } else if (const auto it = symbols.observables.find(globalName);
-                                       it != symbols.observables.end()) {
-                                bvarId = it->second;
-                            } else if (const auto it = symbols.functions.find(globalName);
-                                       it != symbols.functions.end()) {
-                                bvarId = it->second;
-                            } else if (const auto it = symbols.compartments.find(globalName);
-                                       it != symbols.compartments.end()) {
-                                bvarId = it->second;
+                            if (const auto paramIt = symbols.parameters.find(globalName);
+                                paramIt != symbols.parameters.end()) {
+                                bvarId = paramIt->second;
+                            } else if (const auto obsIt = symbols.observables.find(globalName);
+                                       obsIt != symbols.observables.end()) {
+                                bvarId = obsIt->second;
+                            } else if (const auto funcIt = symbols.functions.find(globalName);
+                                       funcIt != symbols.functions.end()) {
+                                bvarId = funcIt->second;
+                            } else if (const auto compIt = symbols.compartments.find(globalName);
+                                       compIt != symbols.compartments.end()) {
+                                bvarId = compIt->second;
                             }
                         }
                         if (usedBvars.count(bvarId) != 0) {

@@ -1,11 +1,11 @@
 #pragma STDC FP_CONTRACT OFF
 
 #include "atomizer/events.hpp"
-#include "atomizer/double_format.hpp"
 
 #include <algorithm>
 #include <array>
 #include <cctype>
+#include "atomizer/to_chars_compat.hpp"
 #include <charconv>
 #include <cmath>
 #include <cstdio>
@@ -260,15 +260,15 @@ std::string format_python_float_str(double value) {
     if (std::isinf(value)) return value > 0.0 ? "1e309" : "-1e309";
     if (value == 0.0) return std::signbit(value) ? "-0.0" : "0.0";
     char buf[64];
-    const auto len = format_double_scientific(buf, sizeof(buf), value);
-    std::string_view sci(buf, len);
+    auto r = bng::atomizer::double_to_chars_scientific(buf, buf + sizeof(buf), value);
+    std::string_view sci(buf, static_cast<std::size_t>(r.ptr - buf));
     bool negative = false;
     if (!sci.empty() && sci.front() == '-') {
         negative = true;
         sci.remove_prefix(1);
     }
     std::size_t epos = sci.find('e');
-    if (epos == std::string_view::npos) return std::string(buf, len);
+    if (epos == std::string_view::npos) return std::string(buf, r.ptr);
     std::string_view mant = sci.substr(0, epos);
     std::string_view exp_sv = sci.substr(epos + 1);
     if (!exp_sv.empty() && exp_sv.front() == '+') exp_sv.remove_prefix(1);
@@ -10312,6 +10312,12 @@ EventLoweringResult lower_events_impl(
     ctx.resolve_native_state = resolve_native_state;
     ctx.resolve_native_parameter = resolve_native_parameter;
     ctx.resolve_native_assignment_function = [&](const std::string& id) -> std::optional<std::string> {
+        // A reaction id denotes its instantaneous flux (SBML L3 Core 4.11).
+        // Use the writer's actual function name, including any collision suffix.
+        auto rate = model.reaction_rate_functions.find(id);
+        if (rate != model.reaction_rate_functions.end()) {
+            return rate->second + "()";
+        }
         std::string std_id = standardize_name(id);
         if (lowerable_sp_ar_std.count(std_id) > 0) {
             return (observable_rule_variables.count(id) > 0 || observable_rule_variables.count(std_id) > 0)
@@ -10347,6 +10353,11 @@ EventLoweringResult lower_events_impl(
     ctx.delayed_volume_snapshots = delayed_volume_snapshots;
     ctx.or_trigger_vars = or_trigger_vars;
     ctx.resolve_assignment_rule_expression = [&](const std::string& id) -> std::optional<std::string> {
+        // Check the kinetic law for state/time dependencies and root safety
+        // just as we check the body of an assignment function.
+        if (model.reaction_rate_functions.contains(id)) {
+            return _prepared_kinetic_math(model.reactions.at(id), std::as_const(model), true, id);
+        }
         std::string std_id = standardize_name(id);
         for (const auto& r : model.rules) {
             if (r.type == "assignment" && r.variable.has_value() &&

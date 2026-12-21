@@ -19,7 +19,7 @@
 #include <unordered_set>
 
 #include "ast/ExpressionBuiltins.hpp"
-#include "parser/BNGAstVisitor.hpp"
+#include "parser/ParseBngl.hpp"
 #include "compile/CompiledModel.hpp"
 #include "compile/CompiledRateLaw.hpp"
 #include "compile/Document.hpp"
@@ -1911,19 +1911,6 @@ OdeResult PsaSimulator::simulate(const OdeOptions& opts, double poplevel,
     bool hitMaxSteps = false;
     bool hitStopCondition = false;
 
-    if ((stopIfExpr.has_value() && stopConditionMet(tOrigin, false)) ||
-        (opts.maxSimStepsSpecified && opts.maxSimSteps == 0)) {
-        result.timePoints.push_back(tOrigin);
-        result.concentrations.push_back(c);
-        result.observables.resize(1);
-        updateObservables(c, result.observables[0]);
-        populateResultFunctions(result);
-        session.rng = rng;
-        session.rngInitialized = true;
-        network_.replaceSimulationSession(std::move(session));
-        return result;
-    }
-
     struct PendingDelay {
         double completionElapsed = 0.0;
         std::size_t rxnIdx = 0;
@@ -1933,9 +1920,49 @@ OdeResult PsaSimulator::simulate(const OdeOptions& opts, double poplevel,
         }
     };
     std::priority_queue<PendingDelay, std::vector<PendingDelay>, std::greater<PendingDelay>> pendingCompletions;
+    if (opts.continueSimulation) {
+        for (const auto& pending : session.pendingCompletions) {
+            if (pending.reaction < compiledRxns_.size() && pending.count > 0.0) {
+                pendingCompletions.push({pending.localOffset(tOrigin), pending.reaction, pending.count});
+            }
+        }
+    }
+    session.pendingCompletions.clear();
 
+    auto saveSessionState = [&]() {
+        session.pendingCompletions.clear();
+        while (!pendingCompletions.empty()) {
+            const PendingDelay item = pendingCompletions.top();
+            pendingCompletions.pop();
+            session.pendingCompletions.push_back({
+                tOrigin + item.completionElapsed,
+                tOrigin,
+                item.completionElapsed,
+                item.rxnIdx,
+                session.nextCompletionOrder++,
+                item.scale,
+            });
+        }
+        session.rng = rng;
+        session.rngInitialized = true;
+        network_.replaceSimulationSession(std::move(session));
+    };
+
+    if ((stopIfExpr.has_value() && stopConditionMet(tOrigin, false)) ||
+        (opts.maxSimStepsSpecified && opts.maxSimSteps == 0)) {
+        result.timePoints.push_back(tOrigin);
+        result.concentrations.push_back(c);
+        result.observables.resize(1);
+        updateObservables(c, result.observables[0]);
+        populateResultFunctions(result);
+        saveSessionState();
+        return result;
+    }
+
+    std::vector<std::size_t> completedRxns;
     auto flushDueCompletions = [&](double curElapsed) -> bool {
         bool applied = false;
+        completedRxns.clear();
         const double tol = 1e-14 * std::max(1.0, std::abs(curElapsed));
         while (!pendingCompletions.empty() &&
                pendingCompletions.top().completionElapsed <= curElapsed + tol) {
@@ -1955,11 +1982,22 @@ OdeResult PsaSimulator::simulate(const OdeOptions& opts, double poplevel,
                     c[idx] += item.scale;
                 }
             }
+            completedRxns.push_back(item.rxnIdx);
             applied = true;
         }
         if (applied) {
+            evalTime = (tOrigin + curElapsed) / modelTimeScale_;
             if (hasFunctional || stopIfExpr.has_value()) {
                 updateObservables(c, currentObs);
+            }
+            std::sort(completedRxns.begin(), completedRxns.end());
+            completedRxns.erase(
+                std::unique(completedRxns.begin(), completedRxns.end()),
+                completedRxns.end());
+            for (const auto completedRxn : completedRxns) {
+                for (const auto jrxn : rxnUpdateRxn_[completedRxn]) {
+                    a[jrxn] = evalPropensity(jrxn, s[jrxn]);
+                }
             }
             rebuildPropensityTotals();
         }
@@ -2172,10 +2210,7 @@ OdeResult PsaSimulator::simulate(const OdeOptions& opts, double poplevel,
         updateObservables(result.concentrations[step], result.observables[step]);
     }
     populateResultFunctions(result);
-
-    session.rng = rng;
-    session.rngInitialized = true;
-    network_.replaceSimulationSession(std::move(session));
+    saveSessionState();
 
     return result;
 }

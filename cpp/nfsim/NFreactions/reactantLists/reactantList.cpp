@@ -215,7 +215,7 @@ MappingSet * ReactantList::getWriteableMappingSet(unsigned int mappingSetId) {
 }
 
 MappingSet * ReactantList::getMappingSetByIndex(unsigned int index) const {
-	if (index < n_mappingSets) {
+	if (n_mappingSets > 0 && index < static_cast<unsigned int>(n_mappingSets)) {
 		return mappingSets[index];
 	}
 	return NULL;

@@ -1466,9 +1466,9 @@ void lower_simple_algebraic_parameters(SBMLModel& model) {
         if (matching.size() != 1) continue;
         std::string vkey = *matching.begin();
         std::string var;
-        if (auto it = mutable_parameters.find(vkey); it != mutable_parameters.end()) var = it->second;
-        else if (auto it = mutable_compartments.find(vkey); it != mutable_compartments.end()) var = it->second;
-        else if (auto it = mutable_algebraic_species.find(vkey); it != mutable_algebraic_species.end()) var = it->second;
+        if (auto paramIt = mutable_parameters.find(vkey); paramIt != mutable_parameters.end()) var = paramIt->second;
+        else if (auto compIt = mutable_compartments.find(vkey); compIt != mutable_compartments.end()) var = compIt->second;
+        else if (auto spIt = mutable_algebraic_species.find(vkey); spIt != mutable_algebraic_species.end()) var = spIt->second;
         if (var.empty()) continue;
         uses[standardize_name(var)] += 1;
         candidates[i] = var;
@@ -4230,8 +4230,8 @@ SBMLModel SBMLParser::parse(std::string_view sbml_xml, const ParseOptions& optio
                     self(ch, cur_scope, ev_parent, self);
                 }
             };
-            XmlNsScope root_scope;
-            walk_dyn(root, root_scope, nullptr, walk_dyn);
+            XmlNsScope dyn_root_scope;
+            walk_dyn(root, dyn_root_scope, nullptr, walk_dyn);
             if (!has_spatial_component && unlowered_dyn_targets.empty()) {
                 result.import_warnings.push_back(SBMLImportWarning{
                     "package:dyn",

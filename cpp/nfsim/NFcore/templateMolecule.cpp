@@ -774,7 +774,7 @@ void TemplateMolecule::addSymCompConstraint(string cName, string uniqueId,
 	canBeMappedTo.push_back(canBeMappedToVector);
 }
 
-void TemplateMolecule::addSymBond(const string& thisBsiteName, const string& thisCompId,
+void TemplateMolecule::addSymBond(const string& /*thisBsiteName*/, const string& thisCompId,
 		TemplateMolecule *t2, const string& bSiteName2)
 {
 	//find thisCompId in our set of symmetric sites, and make changes
@@ -1317,7 +1317,7 @@ bool TemplateMolecule::compare(Molecule *m)
 
 
 bool TemplateMolecule::tryToMap(Molecule *toMap, string toMapComponent,
-		Molecule *mappedFrom, string mappedFromComponent)
+		Molecule *mappedFrom, string /*mappedFromComponent*/)
 {
 	bool canMapToSomething=false;
 	for(int c=0; c<n_symComps; c++)
@@ -1506,7 +1506,6 @@ bool TemplateMolecule::isSymMapValid()
 	for(int i=0; i<n_symComps; i++) { curPos[i]=0; }
 
 
-	int counter = 0;
 	bool foundValid=false;
 	bool lastCycle=false;
 	while(!foundValid)
@@ -1530,8 +1529,6 @@ bool TemplateMolecule::isSymMapValid()
 
 		//If it is valid, then we can just return true, because we are ok
 		if(isValid) { delete [] curPos; return true; }
-
-		counter++;
 
 		//Cycle to the next permutation
 		if(lastCycle) break;
@@ -2350,7 +2347,6 @@ bool TemplateMolecule::isTemplateCompatible(TemplateMolecule * tm) {
 
 
 
-	vector <int>::iterator it;
 	// Check that sites that are occupied in one TemplateMolecule
 	// are not specified to be empty in the other TemplateMolecule
 	for (int i=0; i < n_occupiedComps; ++i) {
@@ -2627,7 +2623,7 @@ string TemplateMolecule::getPatternString() {
 
 				int currentBondNumber = -1;
 				for(unsigned int jj=0; jj<knownBondTMindex.size(); jj++) {
-					if(knownBondTMindex.at(jj)==t && knownBondCompIndex.at(jj)==c) {
+					if(knownBondTMindex.at(jj)==static_cast<int>(t) && knownBondCompIndex.at(jj)==c) {
 						currentBondNumber = knownBondNumber.at(jj);
 					}
 				}

@@ -1822,12 +1822,11 @@ bool NFinput::initMoleculeTypes(
 							//Finally, we have the max value of our integers, and we know that they are correct!  So
 							//Let's build the list of possible state Integer values, and get the heck out of this
 							//annoying loop.
-							string stateString=""; int allowedStateCount = 0;
+							string stateString="";
 							for(int sv = 0; sv<=maxStateValue; sv++) {
 								stringstream out; out << sv;
 								string stateString = out.str();
 								allowedStates[typeName+"_"+compName+"_"+stateString] = sv;
-								allowedStateCount++;
 								possibleStateNames.push_back(stateString);
 							}
 							if(verbose) cout<<"~integer[0-"<<maxStateValue<<"]";
@@ -2508,7 +2507,7 @@ static string initStartSpeciesBody(
 			int molec_size = *max_element(mgids.begin(), mgids.end());
 			molec_size+=1;
 			vector <int> molec_vec;
-			for(unsigned int isi=0; isi<molec_size; isi++) {
+			for(int isi=0; isi<molec_size; isi++) {
 				molec_vec.push_back(-1);
 			}
 			unsigned int mgidsSize = mgids.size();
@@ -2633,8 +2632,8 @@ bool parseLegacyCompositeDOR2(
 	const auto parseOperand = [&](const bng::ast::Expression &operand,
 								 string &functionName, string &argument) {
 		using bng::ast::ExpressionKind;
-		if (operand.kind() != ExpressionKind::Function &&
-				operand.kind() != ExpressionKind::ObservableRef ||
+		if ((operand.kind() != ExpressionKind::Function &&
+				operand.kind() != ExpressionKind::ObservableRef) ||
 				operand.args().size() != 1 ||
 				operand.args().front().kind() != ExpressionKind::Identifier) {
 			return false;
@@ -2810,7 +2809,7 @@ template <class Element>
 TemplateMolecule *readPatternT(
 		Element * pListOfMol,
 		System * s,
-		map <string,double> &parameter,
+		map <string,double>& /*parameter*/,
 		map <string,int> &allowedStates,
 		string patternName,
 		map <string , TemplateMolecule *> &templates,
@@ -2823,7 +2822,7 @@ template <class Element>
 bool readProductMoleculeT(
 		Element * pMol,
 		System * s,
-		map <string,double> & parameter,
+		map <string,double>& /*parameter*/,
 		map<string,int> & allowedStates,
 		string patternName,
 		vector <MoleculeCreator *> & moleculeCreatorsList,
@@ -3323,7 +3322,7 @@ static bool initReactionRulesBody(
 					// other if they exist. Arvind Rasi Subramaniam
 					auto reactantIt = reactants.find(reactantId);
 					auto productIt = products.find(productId);
-					if ((reactantIt != reactants.end()) &
+					if ((reactantIt != reactants.end()) &&
 							(productIt != products.end())) {
 						reactantIt->second->setMappedPartner(productIt->second);
 						productIt->second->setMappedPartner(reactantIt->second);
@@ -4361,10 +4360,10 @@ static bool initReactionRulesBody(
 						for (std::size_t index = firstNewReaction; index < reactions.size(); ++index) {
 							auto *reaction = reactions[index];
 							reaction->setTotalRateFlag(totalRateFlag);
-							for (unsigned int r = 0; r < reaction->getNumOfReactants() &&
-									r < matchOnceList.size(); ++r)
-								reaction->setMatchOnce(r, matchOnceList[r]);
-							if (hadReactantFilters && reaction->getNumOfReactants() == origReactants) {
+							for (int r = 0; r < reaction->getNumOfReactants() &&
+									static_cast<size_t>(r) < matchOnceList.size(); ++r)
+								reaction->setMatchOnce(static_cast<unsigned int>(r), matchOnceList[r]);
+							if (hadReactantFilters && reaction->getNumOfReactants() == static_cast<int>(origReactants)) {
 								TransformationSet *expTs = reaction->getTransformationSet();
 								for (Element *pExcl = pRxnRule->FirstChildElement("ListOfExcludeReactants");
 										pExcl != 0; pExcl = pExcl->NextSiblingElement("ListOfExcludeReactants")) {
@@ -4416,16 +4415,6 @@ static bool initReactionRulesBody(
 						ts->finalize();
 
 						// decide if we need a basic or population reaction
-						bool found_pop = false;
-						for ( unsigned int ir = 0;  ir < ts->getNreactants();  ++ir )
-						{
-							if ( ts->getTemplateMolecule(ir)->getMoleculeType()->isPopulationType() )
-							{
-								found_pop = true;
-								break;
-							}
-						}
-
 						r = new BasicRxnClass(rxnName,0,"",ts,s);
 
 
@@ -5979,7 +5968,7 @@ template <class Element>
 TemplateMolecule *readPatternT(
 		Element * pListOfMol,
 		System * s,
-		map <string,double> &parameter,
+		map <string,double>& /*parameter*/,
 		map <string,int> &allowedStates,
 		string patternName,
 		map <string , TemplateMolecule *> &templates,
@@ -6525,7 +6514,7 @@ TemplateMolecule *NFinput::readPattern(
 
 bool NFinput::readProductPattern(
 		TiXmlElement * pListOfMol,
-		System * s, map <string,double> &parameter,
+		System * s, map <string,double>& /*parameter*/,
 		map<string,int> &allowedStates,
 		string patternName,
 		vector <MoleculeType *> &productMoleculeTypes,
@@ -6792,7 +6781,7 @@ template <class Element>
 bool readProductMoleculeT(
 		Element * pMol,
 		System * s,
-		map <string,double> & parameter,
+		map <string,double>& /*parameter*/,
 		map<string,int> & allowedStates,
 		string patternName,
 		vector <MoleculeCreator *> & moleculeCreatorsList,

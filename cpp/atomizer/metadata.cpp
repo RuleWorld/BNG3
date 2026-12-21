@@ -1,9 +1,9 @@
 #include "atomizer/metadata.hpp"
-#include "atomizer/double_format.hpp"
 
 #include <algorithm>
 #include <cctype>
 #include <cerrno>
+#include "atomizer/to_chars_compat.hpp"
 #include <charconv>
 #include <cmath>
 #include <cstdint>
@@ -96,8 +96,8 @@ void dump_json_into(const JsonVal& val, std::string& out, bool sort_keys) {
                 return;
             }
             char buf[64];
-            const auto len = format_double_general(buf, sizeof(buf), d);
-            out.append(buf, len);
+            auto r = bng::atomizer::double_to_chars_general(buf, buf + sizeof(buf), d);
+            out.append(buf, static_cast<std::size_t>(r.ptr - buf));
         }
         void operator()(const std::string& s) const { out += json_escape(s); }
         void operator()(const JsonArray& arr) const {

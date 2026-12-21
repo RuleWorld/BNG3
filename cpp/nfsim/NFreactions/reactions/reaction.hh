@@ -348,6 +348,9 @@ namespace NFcore
 			virtual bool usesIncrementalMembership() const {
 				return simpleMembership;
 			}
+			virtual bool usesSimpleEnergyMembership() const {
+				return simpleMembership;
+			}
 			virtual bool membershipDecisionIsTypeInvariant() const {
 				return simpleMembership;
 			}

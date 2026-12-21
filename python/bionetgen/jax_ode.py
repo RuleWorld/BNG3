@@ -727,8 +727,10 @@ def _extract_ode_data(model: Any) -> Dict[str, Any]:
             raise NotImplementedError(str(exc)) from exc
         raise
     snapshot = cpp._compiled_snapshot(native_model)
+    source_dir = _resolve_model_source_dir(model, native_model)
     species_names = list(network.species_names)
     data["snapshot"] = snapshot
+    data["source_dir"] = source_dir
     data["reaction_rules"] = list(network.reaction_rules)
     data["reaction_rate_laws"] = list(getattr(network, "reaction_rate_laws", []))
     data["reaction_factors"] = list(network.reaction_factors)
@@ -825,6 +827,8 @@ def _extract_ode_data(model: Any) -> Dict[str, Any]:
         data["compartment_npq"] = None
         data["compartment_vol_scale_eligible"] = []
 
+    _materialize_data_tfuns(data)
+
     # Compute exact per-seed unit/compartment conversion scales using C++'s own
     # unit converter so zero-valued seeds and mixed-unit duplicate seeds preserve
     # exact unit scaling and compartment-volume dependence under parameter
@@ -913,6 +917,181 @@ def _as_jax_override(
             f"{name} must have shape {expected_shape}; received {array.shape}"
         )
     return array
+
+
+def _resolve_model_source_dir(model: Any, native_model: Any) -> Optional[str]:
+    """Return the directory of the model's source BNGL file, if available."""
+    source_path = getattr(model, "source_path", None) or getattr(
+        model, "_source_path", None
+    )
+    if not source_path:
+        source_path = getattr(native_model, "source_path", None)
+    if not source_path or str(source_path) == "<string>":
+        return None
+    parent = os.path.dirname(os.path.abspath(str(source_path)))
+    return parent or None
+
+
+def _load_tfun_file(
+    tfun_path: str, source_dir: Optional[str] = None
+) -> tuple[list[float], list[float]]:
+    """Load (x, y) columns from a TFUN table file, resolving relative to source_dir."""
+    resolved = tfun_path
+    if not os.path.isabs(tfun_path) and source_dir:
+        candidate = os.path.join(source_dir, tfun_path)
+        if os.path.exists(candidate):
+            resolved = candidate
+    if not os.path.exists(resolved):
+        raise FileNotFoundError(f"JAX ODE could not find TFUN table file '{tfun_path}'")
+    xs_raw: list[float] = []
+    ys_raw: list[float] = []
+    with open(resolved, "r", encoding="utf-8") as fh:
+        for raw_line in fh:
+            line = raw_line.split("#", 1)[0].strip()
+            if not line:
+                continue
+            parts = line.split()
+            if len(parts) < 2:
+                continue
+            try:
+                xs_raw.append(float(parts[0]))
+                ys_raw.append(float(parts[1]))
+            except ValueError:
+                continue
+    return xs_raw, ys_raw
+
+
+def _walk_reachable_expr_nodes(
+    node: Any,
+    functions: Dict[int, Any],
+    parameters: Dict[int, Any],
+    visitor: Callable[[Dict[str, Any]], None],
+    _seen_fns: Optional[set[int]] = None,
+    _seen_params: Optional[set[int]] = None,
+) -> None:
+    """Visit expression nodes reachable from `node`, following function and parameter refs."""
+    if not isinstance(node, dict):
+        return
+    if _seen_fns is None:
+        _seen_fns = set()
+    if _seen_params is None:
+        _seen_params = set()
+    visitor(node)
+    kind = node.get("kind")
+    if kind == "function_ref":
+        fn_idx = node.get("symbol", {}).get("index")
+        if fn_idx in functions and fn_idx not in _seen_fns:
+            _seen_fns.add(fn_idx)
+            _walk_reachable_expr_nodes(
+                functions[fn_idx].get("expression", {}),
+                functions,
+                parameters,
+                visitor,
+                _seen_fns,
+                _seen_params,
+            )
+    elif kind == "parameter_ref":
+        param_idx = node.get("symbol", {}).get("index")
+        if param_idx in parameters and param_idx not in _seen_params:
+            _seen_params.add(param_idx)
+            _walk_reachable_expr_nodes(
+                parameters[param_idx].get("expression", {}),
+                functions,
+                parameters,
+                visitor,
+                _seen_fns,
+                _seen_params,
+            )
+    for arg in node.get("arguments", []):
+        _walk_reachable_expr_nodes(
+            arg, functions, parameters, visitor, _seen_fns, _seen_params
+        )
+
+
+def _iter_active_rate_roots(
+    data: Dict[str, Any],
+) -> tuple[list[Any], Dict[int, Any], Dict[int, Any]]:
+    snapshot = data.get("snapshot") or {}
+    functions = {int(f["id"]): f for f in snapshot.get("functions", []) if "id" in f}
+    parameters = {int(p["id"]): p for p in snapshot.get("parameters", []) if "id" in p}
+    roots: list[Any] = list((data.get("compartment_volume_asts") or {}).values())
+    for rule in snapshot.get("rules", []):
+        for direction_key in ("forward", "reverse"):
+            direction = rule.get(direction_key)
+            if isinstance(direction, dict):
+                rate_obj = direction.get("rate")
+                rate_expr = (
+                    rate_obj.get("expression")
+                    if isinstance(rate_obj, dict) and "expression" in rate_obj
+                    else rate_obj
+                )
+                if rate_expr is not None:
+                    roots.append(rate_expr)
+    return roots, functions, parameters
+
+
+def _materialize_data_tfuns(data: Dict[str, Any]) -> None:
+    """Resolve file-backed TFUN nodes into inline (x, y) arrays once at extract time."""
+    source_dir = data.get("source_dir")
+    roots, functions, parameters = _iter_active_rate_roots(data)
+
+    def _visit(node: Dict[str, Any]) -> None:
+        if (
+            node.get("kind") == "table_function"
+            and not node.get("x")
+            and node.get("file")
+        ):
+            xs_raw, ys_raw = _load_tfun_file(str(node["file"]), source_dir)
+            node["x"] = xs_raw
+            node["y"] = ys_raw
+
+    seen_fns: set[int] = set()
+    seen_params: set[int] = set()
+    for root in roots:
+        _walk_reachable_expr_nodes(
+            root, functions, parameters, _visit, seen_fns, seen_params
+        )
+
+
+def _collect_time_tfun_step_knots(data: Dict[str, Any]) -> list[float]:
+    """Return sorted jump times of time-indexed step TFUN expressions in `data`."""
+    roots, functions, parameters = _iter_active_rate_roots(data)
+    knots: list[float] = []
+
+    def _is_time_counter(args: list[Any]) -> bool:
+        if not args:
+            return True
+        first = args[0]
+        if not isinstance(first, dict):
+            return False
+        return first.get("kind") == "time_ref" or (
+            first.get("kind") == "builtin_call" and first.get("builtin") == "time"
+        )
+
+    def _visit(node: Dict[str, Any]) -> None:
+        if node.get("kind") != "table_function":
+            return
+        method = str(node.get("method") or "linear").strip().lower()
+        if method != "step":
+            return
+        if not _is_time_counter(list(node.get("arguments") or [])):
+            return
+        xs_raw = list(node.get("x") or [])
+        ys_raw = list(node.get("y") or [])
+        if not xs_raw and node.get("file"):
+            xs_raw, ys_raw = _load_tfun_file(str(node["file"]), data.get("source_dir"))
+        for i in range(1, min(len(xs_raw), len(ys_raw))):
+            x_val = float(xs_raw[i])
+            if math.isfinite(x_val) and float(ys_raw[i]) != float(ys_raw[i - 1]):
+                knots.append(x_val)
+
+    seen_fns: set[int] = set()
+    seen_params: set[int] = set()
+    for root in roots:
+        _walk_reachable_expr_nodes(
+            root, functions, parameters, _visit, seen_fns, seen_params
+        )
+    return sorted(set(knots))
 
 
 def _expr_contains_time_ref(
@@ -1814,24 +1993,7 @@ def _eval_expr(
         xs_raw = list(node.get("x") or [])
         ys_raw = list(node.get("y") or [])
         if not xs_raw and node.get("file"):
-            tfun_path = str(node["file"])
-            if not os.path.exists(tfun_path):
-                raise FileNotFoundError(
-                    f"JAX ODE could not find TFUN table file '{tfun_path}'"
-                )
-            with open(tfun_path, "r", encoding="utf-8") as fh:
-                for raw_line in fh:
-                    line = raw_line.split("#", 1)[0].strip()
-                    if not line:
-                        continue
-                    parts = line.split()
-                    if len(parts) < 2:
-                        continue
-                    try:
-                        xs_raw.append(float(parts[0]))
-                        ys_raw.append(float(parts[1]))
-                    except ValueError:
-                        continue
+            xs_raw, ys_raw = _load_tfun_file(str(node["file"]), None)
         if not xs_raw or len(xs_raw) != len(ys_raw):
             raise ValueError(
                 "JAX ODE TFUN table must have non-empty equal-length x and y arrays"
@@ -3430,28 +3592,96 @@ def simulate_jax_ode(
         else:
             init_state = jnp.asarray(data["initial_state"], dtype=float_dtype)
         time_points = np.linspace(start_time, final_time, n_steps + 1)
-        scan_times = _as_jax_float(time_points[:-1], "time points", init_state.dtype)
-        step_size = _as_jax_float(
-            (final_time - start_time) / n_steps, "time step", init_state.dtype
-        )
-        mid_dt = step_size * 0.5
         if _model_is_time_dependent(data):
             _validate_rk4_clock_precision(
                 time_points, start_time, final_time, n_steps, init_state.dtype
             )
+        step_knots = [
+            k
+            for k in _collect_time_tfun_step_knots(data)
+            if start_time < k <= final_time
+        ]
+        if step_knots:
+            knot_tol = 1e-12 * max(1.0, abs(final_time - start_time))
+            merged = sorted(
+                list(map(float, time_points))
+                + [k for k in step_knots if k < final_time]
+            )
+            grid_times: list[float] = [merged[0]]
+            for tv in merged[1:]:
+                if tv - grid_times[-1] > knot_tol:
+                    grid_times.append(tv)
+            if abs(grid_times[-1] - final_time) > knot_tol:
+                grid_times.append(final_time)
+            else:
+                grid_times[-1] = final_time
+            grid_arr = np.asarray(grid_times, dtype=np.float64)
+            out_indices = np.searchsorted(grid_arr, time_points)
+            out_indices = np.clip(out_indices, 0, len(grid_arr) - 1)
+            for j, tp in enumerate(time_points):
+                idx = int(out_indices[j])
+                if idx > 0 and abs(grid_arr[idx - 1] - tp) < abs(grid_arr[idx] - tp):
+                    out_indices[j] = idx - 1
 
-        def rk4_step(state, time):
-            k1 = rhs(time, state)
-            k2 = rhs(time + mid_dt, state + mid_dt * k1)
-            k3 = rhs(time + mid_dt, state + mid_dt * k2)
-            k4 = rhs(time + step_size, state + step_size * k3)
-            next_state = state + (step_size / 6.0) * (k1 + 2.0 * k2 + 2.0 * k3 + k4)
-            return next_state, next_state
+            np_dtype = np.dtype(init_state.dtype)
+            seg_t_a = grid_arr[:-1].astype(np_dtype)
+            seg_t_b = grid_arr[1:].astype(np_dtype)
+            seg_dt = (grid_arr[1:] - grid_arr[:-1]).astype(np_dtype)
+            seg_t_k4 = seg_t_b.copy()
+            for i_seg in range(len(seg_t_b)):
+                tb_f64 = float(grid_arr[i_seg + 1])
+                if any(abs(tb_f64 - k) <= knot_tol for k in step_knots):
+                    seg_t_k4[i_seg] = np.nextafter(seg_t_b[i_seg], seg_t_a[i_seg])
+            seg_t_mid = np.minimum(
+                (grid_arr[:-1] + 0.5 * (grid_arr[1:] - grid_arr[:-1])).astype(np_dtype),
+                seg_t_k4,
+            )
 
-        # JAX lowers a fixed-length scan as one loop instead of unrolling Python iterations.
-        # Source: https://docs.jax.dev/en/latest/_autosummary/jax.lax.scan.html
-        _, later_states = lax.scan(rk4_step, init_state, scan_times)
-        trajectory = jnp.concatenate((init_state[None, :], later_states), axis=0)
+            def rk4_knot_step(state, seg):
+                t_a, dt_i, t_mid, t_k4 = seg
+                half_dt = dt_i * 0.5
+                k1 = rhs(t_a, state)
+                k2 = rhs(t_mid, state + half_dt * k1)
+                k3 = rhs(t_mid, state + half_dt * k2)
+                k4 = rhs(t_k4, state + dt_i * k3)
+                next_state = state + (dt_i / 6.0) * (k1 + 2.0 * k2 + 2.0 * k3 + k4)
+                return next_state, next_state
+
+            _, later_states = lax.scan(
+                rk4_knot_step,
+                init_state,
+                (
+                    jnp.asarray(seg_t_a, dtype=init_state.dtype),
+                    jnp.asarray(seg_dt, dtype=init_state.dtype),
+                    jnp.asarray(seg_t_mid, dtype=init_state.dtype),
+                    jnp.asarray(seg_t_k4, dtype=init_state.dtype),
+                ),
+            )
+            full_trajectory = jnp.concatenate(
+                (init_state[None, :], later_states), axis=0
+            )
+            trajectory = full_trajectory[jnp.asarray(out_indices)]
+        else:
+            scan_times = _as_jax_float(
+                time_points[:-1], "time points", init_state.dtype
+            )
+            step_size = _as_jax_float(
+                (final_time - start_time) / n_steps, "time step", init_state.dtype
+            )
+            mid_dt = step_size * 0.5
+
+            def rk4_step(state, time):
+                k1 = rhs(time, state)
+                k2 = rhs(time + mid_dt, state + mid_dt * k1)
+                k3 = rhs(time + mid_dt, state + mid_dt * k2)
+                k4 = rhs(time + step_size, state + step_size * k3)
+                next_state = state + (step_size / 6.0) * (k1 + 2.0 * k2 + 2.0 * k3 + k4)
+                return next_state, next_state
+
+            # JAX lowers a fixed-length scan as one loop instead of unrolling Python iterations.
+            # Source: https://docs.jax.dev/en/latest/_autosummary/jax.lax.scan.html
+            _, later_states = lax.scan(rk4_step, init_state, scan_times)
+            trajectory = jnp.concatenate((init_state[None, :], later_states), axis=0)
         concs = trajectory if return_jax else np.asarray(trajectory)
         return {
             "time": time_points,

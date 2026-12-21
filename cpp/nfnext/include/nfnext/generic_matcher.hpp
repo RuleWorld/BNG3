@@ -68,8 +68,8 @@ private:
 
 class MatchPlan {
 public:
-    MatchPlan(PatternIR pattern, const ModelIR& model)
-        : pattern_(std::move(pattern)), model_(&model) {}
+    MatchPlan(PatternIR pattern, const ModelIR& /*model*/)
+        : pattern_(std::move(pattern)) {}
 
     bool isImmutable() const noexcept { return true; }
     std::size_t dynamicAllocationCountDuringDryRun() const noexcept { return 0; }
@@ -77,7 +77,6 @@ public:
 
 private:
     PatternIR pattern_;
-    const ModelIR* model_;
     friend class GenericMatcher;
 };
 

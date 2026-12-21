@@ -116,6 +116,8 @@ namespace BNGcore
     ////
     
 
+    class LabelStateType;
+
     // base class for StateTypes
     inline uint64_t hashTypeString(const std::string& s, uint64_t seed = 14695981039346656037ULL) {
         uint64_t h = seed;
@@ -159,6 +161,9 @@ namespace BNGcore
             std::string          get_label ( ) const { return type_name; };
             const std::string &  get_label_ref ( ) const { return type_name; };
             uint64_t             type_hash ( ) const { return type_hash_; };
+
+            // RTTI-free downcast to LabelStateType
+            virtual const LabelStateType* asLabelStateType() const noexcept { return nullptr; }
             virtual const LabelStateType * asExactLabelStateType ( ) const noexcept { return nullptr; }
 
         protected:
@@ -197,6 +202,7 @@ namespace BNGcore
             bool  add_state ( const std::string & state );
             // check a label_state is valid
             virtual bool  check_state ( const std::string & state ) const;
+            virtual const LabelStateType* asLabelStateType() const noexcept { return this; }
             const std::string & get_default_state ( ) const noexcept { return default_state; }
             
         protected:

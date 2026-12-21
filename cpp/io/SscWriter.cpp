@@ -1,6 +1,7 @@
 #include "compile/CompiledModel.hpp"
 #include "compile/TotalRate.hpp"
 #include "SscWriter.hpp"
+#include "engine/NetworkGenerator.hpp"
 
 #include "EnergyExportGuard.hpp"
 #include "NetWriter.hpp"
