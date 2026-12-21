@@ -109,6 +109,7 @@ void GenericGraphState::assignSubcomponentNewComplex(const std::vector<std::uint
         complex_id_[s] = newCid;
         complex_next_[s] = slots[(i + 1 == m) ? 0 : (i + 1)];
         complex_prev_[s] = slots[(i == 0) ? (m - 1) : (i - 1)];
+        markComplexMoved(s);
     }
 }
 
@@ -297,6 +298,7 @@ void GenericGraphState::bindUnchecked(ParticleId a, std::uint16_t sa, ParticleId
             std::uint32_t cur = headB;
             do {
                 complex_id_[cur] = cidA;
+                markComplexMoved(cur);
                 cur = complex_next_[cur];
             } while (cur != headB);
             const std::uint32_t headA = complex_head_[cidA];
@@ -352,6 +354,7 @@ void GenericGraphState::unbindUnchecked(ParticleId a, std::uint16_t sa) {
         complex_prev_[slotA] = slotA;
         complex_head_[newCid] = slotA;
         complex_size_[newCid] = 1;
+        markComplexMoved(slotA);
         return;
     }
     if (bound_site_counts_[slotB] == 0) {
@@ -362,6 +365,7 @@ void GenericGraphState::unbindUnchecked(ParticleId a, std::uint16_t sa) {
         complex_prev_[slotB] = slotB;
         complex_head_[newCid] = slotB;
         complex_size_[newCid] = 1;
+        markComplexMoved(slotB);
         return;
     }
     // General internal edge: interleaved bidirectional BFS from slotA and slotB.

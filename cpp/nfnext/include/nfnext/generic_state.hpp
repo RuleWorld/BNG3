@@ -91,6 +91,22 @@ public:
         if (!complex_tracking_) ensureComplexTracking();
         return complex_id_[slot];
     }
+    std::uint32_t complexHead(std::uint32_t cid) const noexcept { return complex_head_[cid]; }
+    std::uint32_t complexNext(std::uint32_t slot) const noexcept { return complex_next_[slot]; }
+    std::uint32_t complexSize(std::uint32_t cid) const noexcept { return complex_size_[cid]; }
+    void enableComplexMoveTracking(bool enable = true) {
+        if (enable && !complex_tracking_) ensureComplexTracking();
+        complex_move_tracking_ = enable;
+        clearComplexMovedSlots();
+    }
+    const std::vector<std::uint32_t>& complexMovedSlots() const noexcept { return complex_moved_slots_; }
+    void clearComplexMovedSlots() noexcept {
+        complex_moved_slots_.clear();
+        if (++complex_move_epoch_ == 0) {
+            std::fill(complex_move_stamp_.begin(), complex_move_stamp_.end(), 0);
+            complex_move_epoch_ = 1;
+        }
+    }
     bool anySiteBound(ParticleId id) const noexcept {
         return alive(id) && bound_site_counts_[id.index] != 0;
     }
@@ -158,6 +174,16 @@ private:
             dirty_mask_[slot] |= mask;
         }
     }
+    void markComplexMoved(std::uint32_t slot) const {
+        if (!complex_move_tracking_) return;
+        if (slot >= complex_move_stamp_.size()) {
+            complex_move_stamp_.resize(static_cast<std::size_t>(slot) + 1, 0);
+        }
+        if (complex_move_stamp_[slot] != complex_move_epoch_) {
+            complex_move_stamp_[slot] = complex_move_epoch_;
+            complex_moved_slots_.push_back(slot);
+        }
+    }
     std::size_t offset(ParticleId id, std::uint16_t site) const;
     void require(ParticleId id) const;
     void requireSite(ParticleId id, std::uint16_t site) const;
@@ -200,6 +226,10 @@ private:
     mutable std::vector<std::uint32_t> complex_head_;
     mutable std::vector<std::uint32_t> complex_size_;
     mutable std::vector<std::uint32_t> free_cids_;
+    mutable bool complex_move_tracking_{false};
+    mutable std::vector<std::uint32_t> complex_moved_slots_;
+    mutable std::vector<std::uint32_t> complex_move_stamp_;
+    mutable std::uint32_t complex_move_epoch_{1};
     bool dirty_tracking_{false};
     std::vector<std::uint32_t> dirty_slots_;
     std::vector<std::uint32_t> dirty_stamp_;

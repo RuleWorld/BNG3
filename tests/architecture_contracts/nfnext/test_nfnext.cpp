@@ -875,6 +875,105 @@ int main() {
         // Self-bond is trivially still connected.
         assert(st.stillConnectedWithoutBond(ring[0], 0, ring[0], 0));
     }
+    // Verify IncrementalRuleIndex ComplexPair tracking (DifferentComplex & SameComplex)
+    // and sampleComplexPair against brute-force GenericMatcher over 300 random mutations
+    // including dup-site molecules, merges, splits, cycles, and destroys.
+    {
+        ModelIR m;
+        MoleculeTypeIR rType;
+        rType.id = 0; rType.name = "R";
+        rType.sites = {{"r", {}}, {"r", {}}};
+        MoleculeTypeIR lType;
+        lType.id = 1; lType.name = "L";
+        lType.sites = {{"l", {}}, {"l", {}}, {"s", {"0", "1"}}};
+        m.molecule_types = {rType, lType};
+
+        // Pattern 0: R(r) [dup-site, 1 free site]
+        PatternIR pR;
+        const auto pRn = pR.addNode(0);
+        pR.nodes[pRn].constraints.push_back({PatternIR::SiteConstraintKind::Free, 0, 0, {}});
+        // Pattern 1: L(l, s~0) [dup-site, 1 free site + state]
+        PatternIR pL;
+        const auto pLn = pL.addNode(1);
+        pL.nodes[pLn].constraints.push_back({PatternIR::SiteConstraintKind::Free, 0, 0, {}});
+        pL.nodes[pLn].constraints.push_back({PatternIR::SiteConstraintKind::State, 2, 0, {}});
+        // Pattern 2: R(r).L(l, s~0) SameComplex
+        PatternIR pSame;
+        const auto sRn = pSame.addNode(0);
+        pSame.nodes[sRn].constraints.push_back({PatternIR::SiteConstraintKind::Free, 0, 0, {}});
+        const auto sLn = pSame.addNode(1);
+        pSame.nodes[sLn].constraints.push_back({PatternIR::SiteConstraintKind::Free, 0, 0, {}});
+        pSame.nodes[sLn].constraints.push_back({PatternIR::SiteConstraintKind::State, 2, 0, {}});
+        pSame.requireSameComplex(0, 1);
+
+        GenericGraphState st(m);
+        for (int i = 0; i < 6; ++i) st.create(0);
+        for (int i = 0; i < 6; ++i) st.create(1);
+
+        IncrementalRuleIndex idx(m);
+        const auto lR = idx.registerSingleNode(pR, 0, nullptr);
+        const auto lL = idx.registerSingleNode(pL, 0, nullptr);
+        const auto cpRL = idx.registerComplexPair(lR, lL, /*trackActive=*/true);
+        const auto cpRR = idx.registerComplexPair(lR, lR, /*trackActive=*/false);
+        idx.initialize(st);
+        GenericMatcher matcher(m);
+
+        std::uint64_t rngState = 0xCAFEBABE12345678ULL;
+        auto nextRand = [&]() -> std::uint64_t {
+            rngState ^= rngState << 13;
+            rngState ^= rngState >> 7;
+            rngState ^= rngState << 17;
+            return rngState;
+        };
+        for (int step = 0; step < 300; ++step) {
+            const auto live = st.liveParticles();
+            const int op = static_cast<int>(nextRand() % 7);
+            if (op == 0 || live.size() < 4) {
+                if (live.size() < 18) st.create(static_cast<TypeId>(nextRand() % 2));
+            } else if (op == 1 && live.size() > 6) {
+                st.destroy(live[nextRand() % live.size()]);
+            } else if (op == 2) {
+                const auto p = live[nextRand() % live.size()];
+                if (st.type(p) == 1) st.setSiteState(p, 2, static_cast<std::int32_t>(nextRand() % 2));
+            } else if (op == 3 || op == 4 || op == 5) {
+                const auto a = live[nextRand() % live.size()];
+                const auto b = live[nextRand() % live.size()];
+                if (a != b) {
+                    const std::uint16_t sa = static_cast<std::uint16_t>(nextRand() % 2);
+                    const std::uint16_t sb = static_cast<std::uint16_t>(nextRand() % 2);
+                    if (!st.bound(a, sa) && !st.bound(b, sb)) st.bind(a, sa, b, sb);
+                }
+            } else {
+                const auto a = live[nextRand() % live.size()];
+                for (std::uint16_t s = 0; s < 2; ++s) {
+                    if (st.bound(a, s)) { st.unbind(a, s); break; }
+                }
+            }
+            idx.sync(st);
+            const auto refSame = matcher.enumerate(pSame, st);
+            const auto incSum = idx.complexPairSum(cpRL);
+            assert(incSum == refSame.size());
+            // Verify every target in [0, incSum) samples a valid same-complex pair.
+            if (incSum > 0) {
+                const auto& rParts = idx.singleList(lR).particles();
+                const auto& lParts = idx.singleList(lL).particles();
+                const std::uint64_t sampleStep = std::max<std::uint64_t>(1, incSum / 8);
+                for (std::uint64_t t = 0; t < incSum; t += sampleStep) {
+                    const auto [e0, e1] = idx.sampleComplexPair(cpRL, lR, lL, t, st);
+                    assert(e0 < rParts.size() && e1 < lParts.size());
+                    assert(st.sameComplex(rParts[e0], lParts[e1]));
+                }
+            }
+            // Verify same-list squared sum for bound R particles.
+            std::map<std::uint32_t, std::uint64_t> boundRByCid;
+            for (const auto p : idx.singleList(lR).particles()) {
+                if (st.anySiteBoundAtSlot(p.index)) ++boundRByCid[st.complexIdAtSlot(p.index)];
+            }
+            std::uint64_t refRR = 0;
+            for (const auto& [cid, cnt] : boundRByCid) refRR += cnt * cnt;
+            assert(idx.complexPairSum(cpRR) == refRR);
+        }
+    }
     std::cout << "nfnext tests: PASS\n";
     return 0;
 }
