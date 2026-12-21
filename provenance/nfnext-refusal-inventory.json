@@ -1,0 +1,622 @@
+{
+  "schema_version": 1,
+  "description": "Exhaustive inventory of NFnext refuse() calls in cpp/nfnext/src/from_bng.cpp and NFcore-only controls in cpp/actions/ActionDispatch.cpp.",
+  "refusals": [
+    {
+      "template": "<dynamic:issue.message>",
+      "category": "validation_error",
+      "capability_id": "bngl.reaction-rules",
+      "rationale": "Model lowering or rate validation error."
+    },
+    {
+      "template": "<dynamic:npquError>",
+      "category": "validation_error",
+      "capability_id": "bngl.species-and-seed-species",
+      "rationale": "Seed species or unit conversion validation error."
+    },
+    {
+      "template": "Continuation requires delays to remain constant across legs",
+      "category": "known_gap",
+      "capability_id": "bngl.simulation-protocols",
+      "rationale": "Continuation across legs with changing delay durations is not supported."
+    },
+    {
+      "template": "MovePosition not supported",
+      "category": "known_gap",
+      "capability_id": "bngl.compartment-transport",
+      "rationale": "Spatial MovePosition action is not executed in non-spatial NFnext."
+    },
+    {
+      "template": "TotalRate is not compatible with per-match scoped or Arrhenius rates",
+      "category": "known_gap",
+      "capability_id": "bngl.totalrate",
+      "rationale": "TotalRate combined with per-match local/Arrhenius rates is not supported."
+    },
+    {
+      "template": "barrier rate modulation not yet implemented in NFnext execution",
+      "category": "known_gap",
+      "capability_id": "bngl.energy-patterns",
+      "rationale": "Non-Arrhenius barrier modulation is not yet implemented in NFnext."
+    },
+    {
+      "template": "bonds involving lumped population reactants are not supported",
+      "category": "known_gap",
+      "capability_id": "bngl.population-maps",
+      "rationale": "Hybrid population_threshold lumping restriction (NFnext-only optimization)."
+    },
+    {
+      "template": "compartment changes on population reactants are not supported",
+      "category": "known_gap",
+      "capability_id": "bngl.population-maps",
+      "rationale": "Hybrid population_threshold lumping restriction (NFnext-only optimization)."
+    },
+    {
+      "template": "compartment dimensions must be 1, 2, or 3",
+      "category": "validation_error",
+      "capability_id": "bngl.compartments",
+      "rationale": "Compartment declaration validation error."
+    },
+    {
+      "template": "compartments require positive finite volume",
+      "category": "validation_error",
+      "capability_id": "bngl.compartments",
+      "rationale": "Compartment declaration validation error."
+    },
+    {
+      "template": "concentration seed requires a positive static declared 3D compartment",
+      "category": "validation_error",
+      "capability_id": "bngl.species-and-seed-species",
+      "rationale": "Seed species or unit conversion validation error."
+    },
+    {
+      "template": "concentration seed species spans multiple compartments",
+      "category": "validation_error",
+      "capability_id": "bngl.species-and-seed-species",
+      "rationale": "Seed species or unit conversion validation error."
+    },
+    {
+      "template": "constant seed pattern invalid",
+      "category": "validation_error",
+      "capability_id": "bngl.species-and-seed-species",
+      "rationale": "Seed species or unit conversion validation error."
+    },
+    {
+      "template": "continuation start time must equal the previous end time",
+      "category": "validation_error",
+      "capability_id": "bngl.simulation-protocols",
+      "rationale": "Execution request timing/schedule validation error."
+    },
+    {
+      "template": "delay() references unresolved observable",
+      "category": "validation_error",
+      "capability_id": "bngl.observables",
+      "rationale": "Observable declaration or automorphism validation error."
+    },
+    {
+      "template": "duplicate output column names",
+      "category": "validation_error",
+      "capability_id": "bngl.observables",
+      "rationale": "Observable declaration or automorphism validation error."
+    },
+    {
+      "template": "dynamic energy expression could not be resolved",
+      "category": "validation_error",
+      "capability_id": "bngl.energy-patterns",
+      "rationale": "Energy pattern expression validation error."
+    },
+    {
+      "template": "dynamic rate must be finite and non-negative",
+      "category": "runtime_guard",
+      "capability_id": "bngl.simulation-protocols",
+      "rationale": "Runtime safety, numerical, or resource-budget guard."
+    },
+    {
+      "template": "empty observable terms",
+      "category": "validation_error",
+      "capability_id": "bngl.observables",
+      "rationale": "Observable declaration or automorphism validation error."
+    },
+    {
+      "template": "energy-modulated Arrhenius rule form is not yet supported in NFnext lowering",
+      "category": "known_gap",
+      "capability_id": "bngl.energy-patterns",
+      "rationale": "General multi-mutation/synthesis energy-modulated Arrhenius forms not yet lowered."
+    },
+    {
+      "template": "equilibrate is not supported with delayed rules",
+      "category": "known_gap",
+      "capability_id": "bngl.simulation-protocols",
+      "rationale": "Equilibration phase with delayed rules is not yet supported."
+    },
+    {
+      "template": "equilibrate must be finite and nonnegative",
+      "category": "validation_error",
+      "capability_id": "bngl.simulation-protocols",
+      "rationale": "Execution request timing/schedule validation error."
+    },
+    {
+      "template": "equilibration phase did not produce a final state",
+      "category": "runtime_guard",
+      "capability_id": "bngl.simulation-protocols",
+      "rationale": "Runtime safety, numerical, or resource-budget guard."
+    },
+    {
+      "template": "event budget exhausted",
+      "category": "runtime_guard",
+      "capability_id": "bngl.simulation-protocols",
+      "rationale": "Runtime safety, numerical, or resource-budget guard."
+    },
+    {
+      "template": "event clock cannot advance",
+      "category": "runtime_guard",
+      "capability_id": "bngl.simulation-protocols",
+      "rationale": "Runtime safety, numerical, or resource-budget guard."
+    },
+    {
+      "template": "invalid delay() expression: ",
+      "category": "validation_error",
+      "capability_id": "bngl.simulation-protocols",
+      "rationale": "Delay expression resolution/validation error."
+    },
+    {
+      "template": "invalid dynamic energy expression: ",
+      "category": "validation_error",
+      "capability_id": "bngl.energy-patterns",
+      "rationale": "Energy pattern expression validation error."
+    },
+    {
+      "template": "invalid dynamic rate function: ",
+      "category": "validation_error",
+      "capability_id": "bngl.reaction-rules",
+      "rationale": "Model lowering or rate validation error."
+    },
+    {
+      "template": "invalid embedding for Destroy",
+      "category": "runtime_guard",
+      "capability_id": "bngl.simulation-protocols",
+      "rationale": "Runtime safety, numerical, or resource-budget guard."
+    },
+    {
+      "template": "invalid embedding for DestroyComplex",
+      "category": "runtime_guard",
+      "capability_id": "bngl.simulation-protocols",
+      "rationale": "Runtime safety, numerical, or resource-budget guard."
+    },
+    {
+      "template": "invalid embedding for SetSiteState",
+      "category": "runtime_guard",
+      "capability_id": "bngl.simulation-protocols",
+      "rationale": "Runtime safety, numerical, or resource-budget guard."
+    },
+    {
+      "template": "invalid endpoints for Bind",
+      "category": "runtime_guard",
+      "capability_id": "bngl.simulation-protocols",
+      "rationale": "Runtime safety, numerical, or resource-budget guard."
+    },
+    {
+      "template": "invalid endpoints for Bind in lumped-population rule",
+      "category": "known_gap",
+      "capability_id": "bngl.population-maps",
+      "rationale": "Hybrid population_threshold lumping restriction (NFnext-only optimization)."
+    },
+    {
+      "template": "invalid endpoints for Unbind",
+      "category": "runtime_guard",
+      "capability_id": "bngl.simulation-protocols",
+      "rationale": "Runtime safety, numerical, or resource-budget guard."
+    },
+    {
+      "template": "invalid endpoints for Unbind in lumped-population rule",
+      "category": "known_gap",
+      "capability_id": "bngl.population-maps",
+      "rationale": "Hybrid population_threshold lumping restriction (NFnext-only optimization)."
+    },
+    {
+      "template": "invalid observable pattern",
+      "category": "validation_error",
+      "capability_id": "bngl.observables",
+      "rationale": "Observable declaration or automorphism validation error."
+    },
+    {
+      "template": "invalid scoped observable binding",
+      "category": "validation_error",
+      "capability_id": "bngl.observables",
+      "rationale": "Observable declaration or automorphism validation error."
+    },
+    {
+      "template": "missing rate law",
+      "category": "validation_error",
+      "capability_id": "bngl.reaction-rules",
+      "rationale": "Model lowering or rate validation error."
+    },
+    {
+      "template": "model uses barrier patterns but  is not set",
+      "category": "feature_gate",
+      "capability_id": "bngl.energy-patterns",
+      "rationale": "Requires BNG_ENABLE_GENERAL_ENERGY feature gate."
+    },
+    {
+      "template": "model uses driven_by() reservoir work on Arrhenius rule but  is not set",
+      "category": "feature_gate",
+      "capability_id": "bngl.energy-patterns",
+      "rationale": "Requires BNG_ENABLE_GENERAL_ENERGY feature gate."
+    },
+    {
+      "template": "nonfinite total propensity",
+      "category": "runtime_guard",
+      "capability_id": "bngl.simulation-protocols",
+      "rationale": "Runtime safety, numerical, or resource-budget guard."
+    },
+    {
+      "template": "observable '': local match count  is not divisible by automorphism count  for CountUnique",
+      "category": "validation_error",
+      "capability_id": "bngl.observables",
+      "rationale": "Observable declaration or automorphism validation error."
+    },
+    {
+      "template": "observable '': match count  is not divisible by automorphism count  for CountUnique",
+      "category": "validation_error",
+      "capability_id": "bngl.observables",
+      "rationale": "Observable declaration or automorphism validation error."
+    },
+    {
+      "template": "observable '': pattern automorphism count cannot be established for CountUnique",
+      "category": "validation_error",
+      "capability_id": "bngl.observables",
+      "rationale": "Observable declaration or automorphism validation error."
+    },
+    {
+      "template": "only Molecules and Species observables",
+      "category": "validation_error",
+      "capability_id": "bngl.observables",
+      "rationale": "Observable declaration or automorphism validation error."
+    },
+    {
+      "template": "particle budget exceeded by seeds",
+      "category": "runtime_guard",
+      "capability_id": "bngl.simulation-protocols",
+      "rationale": "Runtime safety, numerical, or resource-budget guard."
+    },
+    {
+      "template": "particle budget exceeded by the previous stage",
+      "category": "runtime_guard",
+      "capability_id": "bngl.simulation-protocols",
+      "rationale": "Runtime safety, numerical, or resource-budget guard."
+    },
+    {
+      "template": "particle budget exceeds native index capacity",
+      "category": "runtime_guard",
+      "capability_id": "bngl.simulation-protocols",
+      "rationale": "Runtime safety, numerical, or resource-budget guard."
+    },
+    {
+      "template": "particle budget exhausted",
+      "category": "runtime_guard",
+      "capability_id": "bngl.simulation-protocols",
+      "rationale": "Runtime safety, numerical, or resource-budget guard."
+    },
+    {
+      "template": "population count exceeds native capacity",
+      "category": "runtime_guard",
+      "capability_id": "bngl.population-maps",
+      "rationale": "Runtime safety, numerical, or resource-budget guard."
+    },
+    {
+      "template": "population observable exceeds native count capacity",
+      "category": "runtime_guard",
+      "capability_id": "bngl.population-maps",
+      "rationale": "Runtime safety, numerical, or resource-budget guard."
+    },
+    {
+      "template": "population seed count exceeds native capacity",
+      "category": "runtime_guard",
+      "capability_id": "bngl.population-maps",
+      "rationale": "Runtime safety, numerical, or resource-budget guard."
+    },
+    {
+      "template": "population threshold is not supported on compartmentalized models",
+      "category": "known_gap",
+      "capability_id": "bngl.population-maps",
+      "rationale": "Hybrid population_threshold lumping restriction (NFnext-only optimization)."
+    },
+    {
+      "template": "population threshold requires a site-free, unbound particle map",
+      "category": "known_gap",
+      "capability_id": "bngl.population-maps",
+      "rationale": "Hybrid population_threshold lumping restriction (NFnext-only optimization)."
+    },
+    {
+      "template": "population underflow",
+      "category": "runtime_guard",
+      "capability_id": "bngl.population-maps",
+      "rationale": "Runtime safety, numerical, or resource-budget guard."
+    },
+    {
+      "template": "population-particle binding in lumped rule is not supported",
+      "category": "known_gap",
+      "capability_id": "bngl.population-maps",
+      "rationale": "Hybrid population_threshold lumping restriction (NFnext-only optimization)."
+    },
+    {
+      "template": "reaction selection lost floating-point mass",
+      "category": "runtime_guard",
+      "capability_id": "bngl.simulation-protocols",
+      "rationale": "Runtime safety, numerical, or resource-budget guard."
+    },
+    {
+      "template": "runtime Arrhenius action failed on mixed-lumped substate",
+      "category": "known_gap",
+      "capability_id": "bngl.population-maps",
+      "rationale": "Hybrid population_threshold lumping restriction (NFnext-only optimization)."
+    },
+    {
+      "template": "runtime Arrhenius rate exponent is nonfinite",
+      "category": "runtime_guard",
+      "capability_id": "bngl.energy-patterns",
+      "rationale": "Runtime safety, numerical, or resource-budget guard."
+    },
+    {
+      "template": "runtime Arrhenius rate is invalid",
+      "category": "runtime_guard",
+      "capability_id": "bngl.energy-patterns",
+      "rationale": "Runtime safety, numerical, or resource-budget guard."
+    },
+    {
+      "template": "runtime energy pattern could not be lowered",
+      "category": "validation_error",
+      "capability_id": "bngl.energy-patterns",
+      "rationale": "Energy pattern expression validation error."
+    },
+    {
+      "template": "sample_times must be at or after start_time",
+      "category": "validation_error",
+      "capability_id": "bngl.simulation-protocols",
+      "rationale": "Execution request timing/schedule validation error."
+    },
+    {
+      "template": "sample_times must be finite, nonnegative and strictly increasing",
+      "category": "validation_error",
+      "capability_id": "bngl.simulation-protocols",
+      "rationale": "Execution request timing/schedule validation error."
+    },
+    {
+      "template": "sample_times must not be empty",
+      "category": "validation_error",
+      "capability_id": "bngl.simulation-protocols",
+      "rationale": "Execution request timing/schedule validation error."
+    },
+    {
+      "template": "scoped function rate must be finite and non-negative",
+      "category": "runtime_guard",
+      "capability_id": "bngl.simulation-protocols",
+      "rationale": "Runtime safety, numerical, or resource-budget guard."
+    },
+    {
+      "template": "scoped observable anchor on lumped population reactant is not supported",
+      "category": "known_gap",
+      "capability_id": "bngl.population-maps",
+      "rationale": "Hybrid population_threshold lumping restriction (NFnext-only optimization)."
+    },
+    {
+      "template": "seed bond wildcards",
+      "category": "validation_error",
+      "capability_id": "bngl.species-and-seed-species",
+      "rationale": "Seed species or unit conversion validation error."
+    },
+    {
+      "template": "seeds must explicitly initialize every stateful site",
+      "category": "validation_error",
+      "capability_id": "bngl.species-and-seed-species",
+      "rationale": "Seed species or unit conversion validation error."
+    },
+    {
+      "template": "seeds require bounded static integer particle counts",
+      "category": "validation_error",
+      "capability_id": "bngl.species-and-seed-species",
+      "rationale": "Seed species or unit conversion validation error."
+    },
+    {
+      "template": "seeds require exact states and free sites",
+      "category": "validation_error",
+      "capability_id": "bngl.species-and-seed-species",
+      "rationale": "Seed species or unit conversion validation error."
+    },
+    {
+      "template": "seeds require valid patterns",
+      "category": "validation_error",
+      "capability_id": "bngl.species-and-seed-species",
+      "rationale": "Seed species or unit conversion validation error."
+    },
+    {
+      "template": "selected rule has no candidate match",
+      "category": "runtime_guard",
+      "capability_id": "bngl.simulation-protocols",
+      "rationale": "Runtime safety, numerical, or resource-budget guard."
+    },
+    {
+      "template": "start_time must be finite and nonnegative",
+      "category": "validation_error",
+      "capability_id": "bngl.simulation-protocols",
+      "rationale": "Execution request timing/schedule validation error."
+    },
+    {
+      "template": "state changes on population reactants are not supported",
+      "category": "known_gap",
+      "capability_id": "bngl.population-maps",
+      "rationale": "Hybrid population_threshold lumping restriction (NFnext-only optimization)."
+    },
+    {
+      "template": "stateful population products are not supported",
+      "category": "known_gap",
+      "capability_id": "bngl.population-maps",
+      "rationale": "Hybrid population_threshold lumping restriction (NFnext-only optimization)."
+    },
+    {
+      "template": "surface-to-surface transport between non-adjacent membranes",
+      "category": "validation_error",
+      "capability_id": "bngl.compartment-transport",
+      "rationale": "cBNGL forbids direct surface-to-surface transport across non-adjacent membranes."
+    },
+    {
+      "template": "un-lowered population maps: map '' has an unsupported shape or rate for NFnext execution",
+      "category": "known_gap",
+      "capability_id": "bngl.population-maps",
+      "rationale": "Complex population map shapes (bonded/dynamic) not yet lowered in NFnext."
+    },
+    {
+      "template": "unit-bearing seed conversion failed: ",
+      "category": "validation_error",
+      "capability_id": "bngl.species-and-seed-species",
+      "rationale": "Seed species or unit conversion validation error."
+    },
+    {
+      "template": "unit-bearing seed species must have amount or concentration units",
+      "category": "validation_error",
+      "capability_id": "bngl.species-and-seed-species",
+      "rationale": "Seed species or unit conversion validation error."
+    },
+    {
+      "template": "unqualified reactant for a compartmentalized population",
+      "category": "validation_error",
+      "capability_id": "bngl.population-maps",
+      "rationale": "Compartmentalized population reactants require an explicit compartment."
+    },
+    {
+      "template": "unresolved observable dependency",
+      "category": "validation_error",
+      "capability_id": "bngl.observables",
+      "rationale": "Observable declaration or automorphism validation error."
+    },
+    {
+      "template": "unresolved observable dependency in energy pattern",
+      "category": "validation_error",
+      "capability_id": "bngl.observables",
+      "rationale": "Observable declaration or automorphism validation error."
+    },
+    {
+      "template": "unsupported  option ''",
+      "category": "validation_error",
+      "capability_id": "bngl.reaction-rules",
+      "rationale": "Model lowering or rate validation error."
+    },
+    {
+      "template": "unsupported NFnext rate law kind",
+      "category": "known_gap",
+      "capability_id": "bngl.mass-action",
+      "rationale": "Fallback guard for unknown/unhandled RateLawKind."
+    },
+    {
+      "template": "unsupported action in population-only lumped rule",
+      "category": "known_gap",
+      "capability_id": "bngl.population-maps",
+      "rationale": "Hybrid population_threshold lumping restriction (NFnext-only optimization)."
+    },
+    {
+      "template": "unsupported mixed population-reactant binding in lumped rule",
+      "category": "known_gap",
+      "capability_id": "bngl.population-maps",
+      "rationale": "Hybrid population_threshold lumping restriction (NFnext-only optimization)."
+    }
+  ],
+  "hasNfcoreOnlyControl_options": [
+    {
+      "option": "binary_output",
+      "category": "nfcore_cli_only",
+      "capability_id": "action.simulate_protocol",
+      "rationale": "Classic NFsim binary output format flag."
+    },
+    {
+      "option": "complex",
+      "category": "nfcore_cli_only",
+      "capability_id": "action.simulate_protocol",
+      "rationale": "Classic NFsim complex-tracking/dump toggle."
+    },
+    {
+      "option": "nfsim_exec",
+      "category": "nfcore_cli_only",
+      "capability_id": "action.simulate_protocol",
+      "rationale": "Explicit external NFsim executable path."
+    },
+    {
+      "option": "nocslf",
+      "category": "nfcore_cli_only",
+      "capability_id": "action.simulate_protocol",
+      "rationale": "Classic NFsim no-complex-size-limited-functions flag."
+    },
+    {
+      "option": "notf",
+      "category": "nfcore_cli_only",
+      "capability_id": "action.simulate_protocol",
+      "rationale": "Classic NFsim no-on-the-fly flag."
+    },
+    {
+      "option": "param",
+      "category": "nfcore_cli_only",
+      "capability_id": "action.simulate_protocol",
+      "rationale": "Raw classic NFsim CLI parameter string."
+    },
+    {
+      "option": "pcg",
+      "category": "nfcore_cli_only",
+      "capability_id": "action.simulate_protocol",
+      "rationale": "Classic NFsim post-reaction complex graph flag."
+    },
+    {
+      "option": "print_functions",
+      "category": "nfcore_cli_only",
+      "capability_id": "action.simulate_protocol",
+      "rationale": "Classic NFsim function-column output flag."
+    },
+    {
+      "option": "utl",
+      "category": "nfcore_cli_only",
+      "capability_id": "action.simulate_protocol",
+      "rationale": "Classic NFsim universal traversal limit."
+    }
+  ],
+  "runNfnextSimulation_rejected_options": [
+    {
+      "option": "binary_output",
+      "category": "nfcore_cli_only",
+      "capability_id": "action.simulate_protocol",
+      "rationale": "Classic NFsim binary output format flag."
+    },
+    {
+      "option": "nocslf",
+      "category": "nfcore_cli_only",
+      "capability_id": "action.simulate_protocol",
+      "rationale": "Classic NFsim no-complex-size-limited-functions flag."
+    },
+    {
+      "option": "notf",
+      "category": "nfcore_cli_only",
+      "capability_id": "action.simulate_protocol",
+      "rationale": "Classic NFsim no-on-the-fly flag."
+    },
+    {
+      "option": "param",
+      "category": "nfcore_cli_only",
+      "capability_id": "action.simulate_protocol",
+      "rationale": "Raw classic NFsim CLI parameter string."
+    },
+    {
+      "option": "pcg",
+      "category": "nfcore_cli_only",
+      "capability_id": "action.simulate_protocol",
+      "rationale": "Classic NFsim post-reaction complex graph flag."
+    },
+    {
+      "option": "print_functions",
+      "category": "nfcore_cli_only",
+      "capability_id": "action.simulate_protocol",
+      "rationale": "Classic NFsim function-column output flag."
+    },
+    {
+      "option": "utl",
+      "category": "nfcore_cli_only",
+      "capability_id": "action.simulate_protocol",
+      "rationale": "Classic NFsim universal traversal limit."
+    }
+  ]
+}

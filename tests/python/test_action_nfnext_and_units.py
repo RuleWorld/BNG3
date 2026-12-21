@@ -114,17 +114,29 @@ end actions
         np.testing.assert_allclose(gdat["A0"] + gdat["A1"], 100.0)
         assert (tmp_path / "clean_nf.species").is_file()
 
-        nfcore_opt_bngl = tmp_path / "act_nf_equil.bngl"
+        equil_bngl = tmp_path / "act_nf_equil.bngl"
+        equil_bngl.write_text(
+            self.MODEL_BODY + """begin actions
+    simulate({method=>"nf", prefix=>"equil_nf", t_end=>2, n_steps=>4, seed=>11, equil=>0.2, gml=>500, verbose=>1})
+end actions
+""",
+            encoding="utf-8",
+        )
+        bionetgen.load(str(equil_bngl)).execute(verbose=True)
+        assert "Running NFnext in-process" in capfd.readouterr().err
+        assert (tmp_path / "equil_nf.gdat").is_file()
+
+        nfcore_opt_bngl = tmp_path / "act_nf_utl.bngl"
         nfcore_opt_bngl.write_text(
             self.MODEL_BODY + """begin actions
-    simulate({method=>"nf", prefix=>"equil_nf", t_end=>2, n_steps=>4, seed=>11, equil=>0.2, verbose=>1})
+    simulate({method=>"nf", prefix=>"utl_nf", t_end=>2, n_steps=>4, seed=>11, utl=>3, verbose=>1})
 end actions
 """,
             encoding="utf-8",
         )
         bionetgen.load(str(nfcore_opt_bngl)).execute(verbose=True)
         assert "Running NFSim in-process" in capfd.readouterr().err
-        assert (tmp_path / "equil_nf.gdat").is_file()
+        assert (tmp_path / "utl_nf.gdat").is_file()
 
     def test_simulate_nf_explicit_engine_selector(self, tmp_path: Path, capfd):
         bngl = tmp_path / "simnf_engine.bngl"

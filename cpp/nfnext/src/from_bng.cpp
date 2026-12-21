@@ -9,6 +9,7 @@
 #include "compile/UnitAnalysis.hpp"
 #include "compile/energy/BarrierTable.hpp"
 #include "compile/energy/DrivenEnergy.hpp"
+#include "io/TfunReader.hpp"
 #include "nfnext/compiler.hpp"
 #include "nfnext/counter_rng.hpp"
 #include "nfnext/function_vm.hpp"
@@ -42,6 +43,97 @@ using detail::TernaryMatchCount;
 using BngPattern = bng::compile::Pattern;
 using BngPatternSide = bng::compile::PatternSide;
 using BngMutationKind = bng::compile::MutationKind;
+
+thread_local std::string currentTfunSourcePath;
+
+struct ScopedTfunSourcePath {
+    std::string previous;
+    explicit ScopedTfunSourcePath(const std::string& path)
+        : previous(std::move(currentTfunSourcePath)) {
+        currentTfunSourcePath = path;
+    }
+    ~ScopedTfunSourcePath() {
+        currentTfunSourcePath = std::move(previous);
+    }
+};
+
+std::string formatExactDouble(double value) {
+    std::ostringstream out;
+    out.precision(17);
+    if (value < 0.0) {
+        out << '(' << value << ')';
+    } else {
+        out << (value == 0.0 ? 0.0 : value);
+    }
+    return out.str();
+}
+
+std::optional<bng::io::TfunTable> resolveTfunTable(
+    const bng::compile::ResolvedExpression& expression) {
+    bng::io::TfunTable table;
+    if (!expression.tableFile.empty()) {
+        try {
+            table = bng::io::TfunReader::readForModel(
+                expression.tableFile, std::filesystem::path(currentTfunSourcePath));
+        } catch (const std::exception&) {
+            return std::nullopt;
+        }
+    } else {
+        table.times = expression.tableX;
+        table.values = expression.tableY;
+    }
+    if (table.times.empty() || table.times.size() != table.values.size()) {
+        return std::nullopt;
+    }
+    for (std::size_t i = 0; i < table.times.size(); ++i) {
+        if (!std::isfinite(table.times[i]) || !std::isfinite(table.values[i])) {
+            return std::nullopt;
+        }
+        if (i > 0 && table.times[i] < table.times[i - 1]) {
+            return std::nullopt;
+        }
+    }
+    table.method = expression.tableMethod.empty() ? "linear" : expression.tableMethod;
+    if (table.method != "linear" && table.method != "step") {
+        return std::nullopt;
+    }
+    return table;
+}
+
+std::string buildTfunPiecewiseExpression(const bng::io::TfunTable& table,
+                                         const std::string& argExpr) {
+    const std::size_t n = table.times.size();
+    if (n == 1) {
+        return formatExactDouble(table.values[0]);
+    }
+    const bool isStep = (table.method == "step");
+    std::function<std::string(std::size_t, std::size_t)> emitInterval =
+        [&](std::size_t lo, std::size_t hi) -> std::string {
+        if (lo == hi) {
+            const double x0 = table.times[lo];
+            const double x1 = table.times[lo + 1];
+            const double y0 = table.values[lo];
+            const double y1 = table.values[lo + 1];
+            if (isStep || x1 == x0 || y1 == y0) {
+                return formatExactDouble(y0);
+            }
+            const double slope = (y1 - y0) / (x1 - x0);
+            if (!std::isfinite(slope)) {
+                return formatExactDouble(y0);
+            }
+            return "(" + formatExactDouble(y0) + "+((" + argExpr + ")-" +
+                   formatExactDouble(x0) + ")*" + formatExactDouble(slope) + ")";
+        }
+        const std::size_t mid = lo + (hi - lo) / 2;
+        return "if((" + argExpr + ")<" + formatExactDouble(table.times[mid + 1]) + "," +
+               emitInterval(lo, mid) + "," + emitInterval(mid + 1, hi) + ")";
+    };
+    return "if((" + argExpr + ")<" + formatExactDouble(table.times.front()) + "," +
+           formatExactDouble(table.values.front()) + ",if((" + argExpr + ")>=" +
+           formatExactDouble(table.times.back()) + "," +
+           formatExactDouble(table.values.back()) + "," +
+           emitInterval(0, n - 2) + "))";
+}
 
 using BondEndpoint = std::tuple<std::size_t, std::size_t, std::size_t>;
 
@@ -417,6 +509,14 @@ std::optional<double> constantExpression(
         }
         return std::nullopt;
     }
+    case Kind::TableFunction: {
+        if (expression.arguments.size() != 1) return std::nullopt;
+        const auto argVal = constantExpression(expression.arguments.front(), model);
+        if (!argVal) return std::nullopt;
+        const auto table = resolveTfunTable(expression);
+        if (!table) return std::nullopt;
+        return finiteOpt(table->interpolate(*argVal));
+    }
     default:
         return std::nullopt;
     }
@@ -590,6 +690,9 @@ std::optional<std::string> observableRateExpression(
         if (*expression.binaryOp == Binary::LogicalXor) {
             return "if(" + *left + ",if(" + *right + ",0,1),if(" + *right + ",1,0))";
         }
+        if (*expression.binaryOp == Binary::Modulo) {
+            return "fmod(" + *left + "," + *right + ")";
+        }
         const char* operation = nullptr;
         switch (*expression.binaryOp) {
         case Binary::Add: operation = "+"; break;
@@ -666,6 +769,44 @@ std::optional<std::string> observableRateExpression(
             if (!child) return std::nullopt;
             return "(log(" + *child + ")/log(2))";
         }
+        if (*expression.builtin == bng::compile::BuiltinFunction::Pi && expression.arguments.empty()) {
+            return formatExactDouble(std::acos(-1.0));
+        }
+        if (*expression.builtin == bng::compile::BuiltinFunction::E && expression.arguments.empty()) {
+            return formatExactDouble(std::exp(1.0));
+        }
+        if ((*expression.builtin == bng::compile::BuiltinFunction::Sum ||
+             *expression.builtin == bng::compile::BuiltinFunction::Avg ||
+             *expression.builtin == bng::compile::BuiltinFunction::Min ||
+             *expression.builtin == bng::compile::BuiltinFunction::Max) &&
+            !expression.arguments.empty()) {
+            std::vector<std::string> loweredArgs;
+            loweredArgs.reserve(expression.arguments.size());
+            for (const auto& argument : expression.arguments) {
+                const auto child = observableRateExpression(
+                    argument, model, observableIds,
+                    localScopes, flattened, localBindings, delaySlots);
+                if (!child) return std::nullopt;
+                loweredArgs.push_back(*child);
+            }
+            if (*expression.builtin == bng::compile::BuiltinFunction::Sum ||
+                *expression.builtin == bng::compile::BuiltinFunction::Avg) {
+                std::string acc = loweredArgs.front();
+                for (std::size_t i = 1; i < loweredArgs.size(); ++i) {
+                    acc = "(" + acc + "+" + loweredArgs[i] + ")";
+                }
+                if (*expression.builtin == bng::compile::BuiltinFunction::Avg) {
+                    acc = "(" + acc + "/" + formatExactDouble(static_cast<double>(loweredArgs.size())) + ")";
+                }
+                return acc;
+            }
+            const char* fn = (*expression.builtin == bng::compile::BuiltinFunction::Min) ? "min" : "max";
+            std::string acc = loweredArgs.front();
+            for (std::size_t i = 1; i < loweredArgs.size(); ++i) {
+                acc = std::string(fn) + "(" + acc + "," + loweredArgs[i] + ")";
+            }
+            return acc;
+        }
         const char* name = nullptr;
         std::size_t arity = 0;
         switch (*expression.builtin) {
@@ -675,6 +816,15 @@ std::optional<std::string> observableRateExpression(
         case bng::compile::BuiltinFunction::Sin: name = "sin"; arity = 1; break;
         case bng::compile::BuiltinFunction::Cos: name = "cos"; arity = 1; break;
         case bng::compile::BuiltinFunction::Tan: name = "tan"; arity = 1; break;
+        case bng::compile::BuiltinFunction::Sinh: name = "sinh"; arity = 1; break;
+        case bng::compile::BuiltinFunction::Cosh: name = "cosh"; arity = 1; break;
+        case bng::compile::BuiltinFunction::Tanh: name = "tanh"; arity = 1; break;
+        case bng::compile::BuiltinFunction::Asin: name = "asin"; arity = 1; break;
+        case bng::compile::BuiltinFunction::Acos: name = "acos"; arity = 1; break;
+        case bng::compile::BuiltinFunction::Atan: name = "atan"; arity = 1; break;
+        case bng::compile::BuiltinFunction::Floor: name = "floor"; arity = 1; break;
+        case bng::compile::BuiltinFunction::Ceil: name = "ceil"; arity = 1; break;
+        case bng::compile::BuiltinFunction::Rint: name = "rint"; arity = 1; break;
         case bng::compile::BuiltinFunction::Abs: name = "abs"; arity = 1; break;
         case bng::compile::BuiltinFunction::Min: name = "min"; arity = 2; break;
         case bng::compile::BuiltinFunction::Max: name = "max"; arity = 2; break;
@@ -703,6 +853,16 @@ std::optional<std::string> observableRateExpression(
         }
         out << ')';
         return out.str();
+    }
+    case Kind::TableFunction: {
+        if (expression.arguments.size() != 1) return std::nullopt;
+        const auto table = resolveTfunTable(expression);
+        if (!table) return std::nullopt;
+        const auto argExpr = observableRateExpression(
+            expression.arguments.front(), model, observableIds,
+            localScopes, flattened, localBindings, delaySlots);
+        if (!argExpr) return std::nullopt;
+        return buildTfunPiecewiseExpression(*table, *argExpr);
     }
     default:
         return std::nullopt;
@@ -4227,7 +4387,9 @@ bool BngLoweringResult::ok() const noexcept {
     return true;
 }
 
-BngLoweringResult lowerFromBioNetGen(const bng::compile::CompiledModel& source) {
+BngLoweringResult lowerFromBioNetGen(const bng::compile::CompiledModel& source,
+                                     const std::string& source_path) {
+    ScopedTfunSourcePath tfunScope(source_path);
     BngLoweringResult result;
     result.model.model_name = source.metadata().name;
 
@@ -4614,6 +4776,8 @@ BngExecutionResult executeFromBioNetGen(const bng::compile::CompiledModel& sourc
     if (request.sample_times.empty()) refuse("sample_times must not be empty");
     if (!std::isfinite(request.start_time) || request.start_time < 0.0)
         refuse("start_time must be finite and nonnegative");
+    if (!std::isfinite(request.equilibrate) || request.equilibrate < 0.0)
+        refuse("equilibrate must be finite and nonnegative");
     const auto& continuation = request.continuation;
     if (continuation && continuation->time != request.start_time)
         refuse("continuation start time must equal the previous end time");
@@ -4623,6 +4787,38 @@ BngExecutionResult executeFromBioNetGen(const bng::compile::CompiledModel& sourc
             refuse("sample_times must be finite, nonnegative and strictly increasing");
         if (time < request.start_time) refuse("sample_times must be at or after start_time");
         previous = time;
+    }
+    if (request.equilibrate > 0.0) {
+        for (const auto& rule : source.rules()) {
+            if (rule.delayExpression() || rule.resolvedDelayExpression()) {
+                refuse("equilibrate is not supported with delayed rules");
+            }
+        }
+        BngExecutionRequest eqReq = request;
+        eqReq.equilibrate = 0.0;
+        eqReq.start_time = continuation ? continuation->time : 0.0;
+        eqReq.sample_times = {eqReq.start_time + request.equilibrate};
+        eqReq.retain_state = true;
+        auto eqResult = executeFromBioNetGen(source, eqReq);
+        if (!eqResult.final_state) {
+            refuse("equilibration phase did not produce a final state");
+        }
+        if (!eqResult.final_state->delay_lags.empty() ||
+            !eqResult.final_state->pending_completions.empty()) {
+            refuse("equilibrate is not supported with delayed rules");
+        }
+        eqResult.final_state->time = request.start_time;
+        BngExecutionRequest mainReq = request;
+        mainReq.equilibrate = 0.0;
+        mainReq.continuation = eqResult.final_state;
+        if (request.max_events >= eqResult.event_count) {
+            mainReq.max_events = request.max_events - eqResult.event_count;
+        } else {
+            mainReq.max_events = 0;
+        }
+        auto mainResult = executeFromBioNetGen(source, mainReq);
+        mainResult.event_count += eqResult.event_count;
+        return mainResult;
     }
     for (const auto& comp : source.compartments()) {
         if (!std::isfinite(comp.volume) || comp.volume <= 0.0) {
@@ -4655,7 +4851,7 @@ BngExecutionResult executeFromBioNetGen(const bng::compile::CompiledModel& sourc
     // Constant delay(expr, tau) and constant delay=tau are validated and lowered
     // in lowerFromBioNetGen() below; state-dependent, negative, or unsupported
     // delay forms fail closed there.
-    auto lowered = lowerFromBioNetGen(source);
+    auto lowered = lowerFromBioNetGen(source, request.source_path);
     if (!lowered.ok()) {
         for (const auto& issue : lowered.issues)
             if (issue.severity == BngLoweringSeverity::Error) refuse(issue.message);

@@ -349,11 +349,37 @@ if(BNG3_BUILD_HOSTED)
     endif()
 endif()
 
+if(NOT EMSCRIPTEN)
+    find_package(Threads REQUIRED)
+endif()
+add_library(bng_nfnext STATIC
+    nfnext/src/cache.cpp
+    nfnext/src/cache_v2.cpp
+    nfnext/src/canonical.cpp
+    nfnext/src/compiler.cpp
+    nfnext/src/family_compiler.cpp
+    nfnext/src/from_bng.cpp
+    nfnext/src/generic_matcher.cpp
+    nfnext/src/generic_state.cpp
+    nfnext/src/lattice.cpp
+    nfnext/src/nfir.cpp
+    nfnext/src/rule_family.cpp
+    nfnext/src/trajectory.cpp
+    nfnext/src/transformation.cpp
+    nfnext/src/validator.cpp
+)
+target_include_directories(bng_nfnext PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/nfnext/include)
+if(EMSCRIPTEN)
+    target_link_libraries(bng_nfnext PUBLIC bng_compile)
+else()
+    target_link_libraries(bng_nfnext PUBLIC Threads::Threads bng_compile)
+endif()
+
 if(BNG3_BUILD_HOSTED OR BUILD_TESTS)
     include(${CMAKE_SOURCE_DIR}/cmake/HostedProfile.cmake)
     add_subdirectory(host)
     if(BNG3_BUILD_HOSTED AND EMSCRIPTEN)
-        foreach(_host_lib IN ITEMS bng3_host_smoke_lib bng3_finite_lib bng3_nf_lib)
+        foreach(_host_lib IN ITEMS bng3_host_smoke_lib bng3_finite_lib bng3_nf_lib bng_nfnext)
             if(TARGET ${_host_lib})
                 bng3_apply_hosted_wasm_size_flags(${_host_lib})
                 bng3_apply_hosted_wasm_no_rtti(${_host_lib})
@@ -646,25 +672,6 @@ if(BUILD_TESTS)
     target_include_directories(bng_nfcore2 PUBLIC ${CMAKE_SOURCE_DIR}/legacy/nfcore2)
     target_link_libraries(bng_nfcore2 PUBLIC nfsim_core)
 endif()
-find_package(Threads REQUIRED)
-add_library(bng_nfnext STATIC
-    nfnext/src/cache.cpp
-    nfnext/src/cache_v2.cpp
-    nfnext/src/canonical.cpp
-    nfnext/src/compiler.cpp
-    nfnext/src/family_compiler.cpp
-    nfnext/src/from_bng.cpp
-    nfnext/src/generic_matcher.cpp
-    nfnext/src/generic_state.cpp
-    nfnext/src/lattice.cpp
-    nfnext/src/nfir.cpp
-    nfnext/src/rule_family.cpp
-    nfnext/src/trajectory.cpp
-    nfnext/src/transformation.cpp
-    nfnext/src/validator.cpp
-)
-target_include_directories(bng_nfnext PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/nfnext/include)
-target_link_libraries(bng_nfnext PUBLIC Threads::Threads bng_compile)
 target_include_directories(bng_engine PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/nfnext/include)
 target_link_libraries(bng_engine PUBLIC bng_nfnext nfsim_core)
 

@@ -1,0 +1,78 @@
+{
+  "schema_version": 1,
+  "description": "Explicitly allowlisted (probe_id, engine) gaps for tests/validation/test_cross_engine_feature_matrix.py. Ratchet: CI fails if a new gap appears OR if an allowlisted gap starts passing.",
+  "expected_unsupported": [
+    {
+      "probe_id": "rate_law_math_builtins_variadic",
+      "engine": "nfcore",
+      "category": "known_gap",
+      "reason": "Direct NFsim AST lowering does not render variadic sum()/avg() builtins (supported by ODE, SSA, and NFnext)."
+    },
+    {
+      "probe_id": "rate_law_arrhenius_barrier",
+      "engine": "nfcore",
+      "category": "known_gap",
+      "reason": "Direct NFsim AST lowering requires an explicit energy patterns block alongside barrier patterns (NFnext supports barrier-only Arrhenius)."
+    },
+    {
+      "probe_id": "rate_law_arrhenius_synthesis_energy",
+      "engine": "nfcore",
+      "category": "known_gap",
+      "reason": "Direct NFsim AST lowering rejects Arrhenius synthesis/degradation with energy patterns."
+    },
+    {
+      "probe_id": "rate_law_arrhenius_synthesis_energy",
+      "engine": "nfnext",
+      "category": "known_gap",
+      "reason": "NFnext lowering currently supports energy-modulated Arrhenius for state-change, binding, and unbinding rules."
+    },
+    {
+      "probe_id": "tfun_inline_time",
+      "engine": "ssa",
+      "category": "known_gap",
+      "reason": "Exact finite-network SSA does not support explicitly time-dependent rate laws."
+    },
+    {
+      "probe_id": "tfun_inline_time",
+      "engine": "nfnext",
+      "category": "known_gap",
+      "reason": "NFnext FunctionVM does not yet evaluate explicitly clock-dependent time() rate laws."
+    },
+    {
+      "probe_id": "population_type_and_map",
+      "engine": "nfcore",
+      "category": "known_gap",
+      "reason": "Direct NFsim AST path declines population maps (handled by NFnext / hybrid population backend)."
+    },
+    {
+      "probe_id": "option_equilibrate",
+      "engine": "ode",
+      "category": "engine_specific_option",
+      "reason": "equilibrate is a network-free stochastic equilibration option."
+    },
+    {
+      "probe_id": "option_equilibrate",
+      "engine": "ssa",
+      "category": "engine_specific_option",
+      "reason": "equilibrate is a network-free stochastic equilibration option."
+    },
+    {
+      "probe_id": "option_traversal_limit",
+      "engine": "ode",
+      "category": "engine_specific_option",
+      "reason": "traversal_limit (utl) is a classic NFsim (nfcore)-only option."
+    },
+    {
+      "probe_id": "option_traversal_limit",
+      "engine": "ssa",
+      "category": "engine_specific_option",
+      "reason": "traversal_limit (utl) is a classic NFsim (nfcore)-only option."
+    },
+    {
+      "probe_id": "option_traversal_limit",
+      "engine": "nfnext",
+      "category": "engine_specific_option",
+      "reason": "traversal_limit (utl) is a classic NFsim (nfcore)-only option."
+    }
+  ]
+}

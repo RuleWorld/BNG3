@@ -254,6 +254,77 @@ end model
   assert.equal(rejTfun.meta.status, "unsupported");
   assert.equal(rejTfun.meta.error.code, "HOST_FS_UNSUPPORTED");
 
+  // NFnext engine inside bng3_nf WASM (explicit engine='nfnext' and engine='auto')
+  const satModel = `
+begin model
+begin parameters
+  kcat 2.0
+  Km 25.0
+end parameters
+begin molecule types
+  S()
+  P()
+end molecule types
+begin seed species
+  S() 100
+  P() 0
+end seed species
+begin observables
+  Molecules St S()
+  Molecules Pt P()
+end observables
+begin reaction rules
+  S() -> P() Sat(kcat, Km)
+end reaction rules
+end model
+`;
+  const nfnextRun = runOp(ctx, {
+    op: "nf_run",
+    engine: "nfnext",
+    bngl_source: satModel,
+    t_start: 0,
+    t_end: 2,
+    n_steps: 4,
+    seed: 42,
+    equil: 0.2,
+  });
+  assert.equal(nfnextRun.meta.ok, true, JSON.stringify(nfnextRun.meta));
+  assert.equal(nfnextRun.meta.provenance.engine_core, "nfnext");
+  assert.equal(nfnextRun.meta.provenance.network_free, true);
+  assert.equal(nfnextRun.meta.sample_count, 5);
+  assert.equal(nfnextRun.bufs.time.length, 5);
+  assert.equal(nfnextRun.bufs.observables.length, 10);
+  for (let i = 0; i < 5; i++) {
+    assert.equal(
+      nfnextRun.bufs.observables[i] + nfnextRun.bufs.observables[5 + i],
+      100,
+      "NFnext WASM must conserve S + P == 100",
+    );
+  }
+
+  const autoRun = runOp(ctx, {
+    op: "nf_run",
+    engine: "auto",
+    bngl_source: satModel,
+    t_start: 0,
+    t_end: 1,
+    n_steps: 2,
+    seed: 7,
+  });
+  assert.equal(autoRun.meta.ok, true, JSON.stringify(autoRun.meta));
+  assert.equal(autoRun.meta.provenance.engine_core, "nfnext");
+
+  const rejUtl = runOp(ctx, {
+    op: "nf_run",
+    engine: "nfnext",
+    bngl_source: polymerModel,
+    t_end: 1,
+    n_steps: 2,
+    utl: 3,
+  });
+  assert.equal(rejUtl.meta.ok, false);
+  assert.equal(rejUtl.meta.status, "unsupported");
+
   nfMod._bng_host_close(ctx);
   console.log("[smoke v1] bng3_nf ALL CHECKS PASSED");
 }
