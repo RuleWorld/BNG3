@@ -4216,14 +4216,26 @@ void NetWriter::write(std::ostream& out, ast::Model& model, const engine::Genera
     out << "end reactions\n";
 
     out << "begin groups\n";
+    bool anyStructuralObservable = false;
+    for (std::size_t observableIndex = 0; observableIndex < projection.size();
+         ++observableIndex) {
+        if (!model.getObservables().at(observableIndex).getIndexedSpeciesWeights().has_value()) {
+            anyStructuralObservable = true;
+            break;
+        }
+    }
+    const auto projectedGroups = anyStructuralObservable
+        ? projection.project(network)
+        : std::vector<engine::ObservableProjection::Group>{};
     std::size_t groupIndex = 1;
     for (std::size_t observableIndex = 0; observableIndex < projection.size();
          ++observableIndex) {
         const auto& sourceObservable = model.getObservables().at(observableIndex);
         const auto& indexedWeights = sourceObservable.getIndexedSpeciesWeights();
-        std::vector<int> directWeights;
+        out << "    " << groupIndex++ << " " << projection.name(observableIndex) << " ";
+        bool firstEntry = true;
         if (indexedWeights.has_value()) {
-            directWeights.resize(network.species.size(), 0);
+            std::vector<int> directWeights(network.species.size(), 0);
             for (const auto& [speciesIndex, weight] : *indexedWeights) {
                 if (speciesIndex >= network.species.size()) {
                     throw std::runtime_error(
@@ -4247,30 +4259,23 @@ void NetWriter::write(std::ostream& out, ast::Model& model, const engine::Genera
                 }
                 directWeights[speciesIndex] += integerWeight;
             }
-        }
-        out << "    " << groupIndex++ << " " << projection.name(observableIndex) << " ";
-        bool firstEntry = true;
-        for (std::size_t speciesIndex = 0; speciesIndex < network.species.size(); ++speciesIndex) {
-            const auto& species = network.species.get(speciesIndex);
-            int weight = 0;
-            if (indexedWeights.has_value()) {
-                weight = directWeights[speciesIndex];
-            } else {
-                weight = projection.weight(
-                    observableIndex, species.getSpeciesGraph().getGraph(),
-                    species.getCompartment());
+            for (std::size_t speciesIndex = 0; speciesIndex < network.species.size();
+                 ++speciesIndex) {
+                const int weight = directWeights[speciesIndex];
+                if (weight == 0) continue;
+                if (!firstEntry) out << ",";
+                if (weight > 1) out << weight << "*";
+                out << (speciesIndex + 1);
+                firstEntry = false;
             }
-            if (weight == 0) {
-                continue;
+        } else {
+            for (const auto& [speciesIndex, weight] : projectedGroups[observableIndex].entries) {
+                if (weight == 0) continue;
+                if (!firstEntry) out << ",";
+                if (weight > 1) out << weight << "*";
+                out << (speciesIndex + 1);
+                firstEntry = false;
             }
-            if (!firstEntry) {
-                out << ",";
-            }
-            if (weight > 1) {
-                out << weight << "*";
-            }
-            out << (speciesIndex + 1);
-            firstEntry = false;
         }
         out << '\n';
     }

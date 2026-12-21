@@ -23,6 +23,7 @@
 #include "core/List.hpp"
 #include "core/PatternMatching.hpp"
 #include "core/Ullmann.hpp"
+#include "engine/CompiledComplexRule.hpp"
 #include "engine/LegacyNetworkRuleKernel.hpp"
 
 namespace bng::engine {
@@ -1496,6 +1497,9 @@ struct NetworkRulePlan::Impl {
     const compile::CompiledModel& model;
     bool pruneZeroRates = false;
     std::unique_ptr<LegacyNetworkRuleKernel> kernel;
+    std::optional<CompiledComplexRule> compiledComplex;
+    std::unique_ptr<CompiledSpeciesIndex> ownedSpeciesIndex;
+    compile::BNGcoreLoweringContext& loweringContext;
     bool directSynthesis = false;
     bool directUnaryStateChange = false;
     bool directUnaryDeletion = false;
@@ -1543,12 +1547,14 @@ struct NetworkRulePlan::Impl {
          const compile::CompiledModel& model,
          compile::BNGcoreLoweringContext& context,
          bool reverseDirection,
-         bool pruneZeroRates)
+         bool pruneZeroRates,
+         const CompiledModelSchema* sharedSchema)
         : name(reverseDirection ? std::string("_reverse__") + compiledRule.name()
                                 : compiledRule.name()),
           direction(direction),
           model(model),
           pruneZeroRates(pruneZeroRates),
+          loweringContext(context),
           directSynthesis(direction.reactantPatterns.empty() &&
                           direction.localScopes.empty() &&
                           model.compartments().empty() &&
@@ -1666,8 +1672,20 @@ struct NetworkRulePlan::Impl {
                 directRateLaw = directRateExpression->toString();
             }
         } else {
-            kernel = std::make_unique<LegacyNetworkRuleKernel>(
-                compiledRule, direction, model, context, reverseDirection);
+            const CompiledModelSchema* schemaPtr = sharedSchema;
+            std::optional<CompiledModelSchema> localSchema;
+            if (schemaPtr == nullptr) {
+                localSchema.emplace(model, context);
+                schemaPtr = &*localSchema;
+            }
+            compiledComplex = CompiledComplexRule::tryCompile(
+                compiledRule, direction, model, *schemaPtr, name,
+                reverseDirection, pruneZeroRates,
+                /*allowBimolecular=*/true, /*allowDuplicateSites=*/true);
+            if (!compiledComplex.has_value()) {
+                kernel = std::make_unique<LegacyNetworkRuleKernel>(
+                    compiledRule, direction, model, context, reverseDirection);
+            }
         }
         if (!filters.empty()) {
             hooks.reactantFilter = [this](std::size_t patternIndex,
@@ -2304,10 +2322,11 @@ NetworkRulePlan::NetworkRulePlan(
     const compile::CompiledModel& model,
     compile::BNGcoreLoweringContext& loweringContext,
     bool reverseDirection,
-    bool pruneZeroRates)
+    bool pruneZeroRates,
+    const CompiledModelSchema* sharedSchema)
     : impl_(std::make_unique<Impl>(
           rule, direction, model, loweringContext, reverseDirection,
-          pruneZeroRates)) {}
+          pruneZeroRates, sharedSchema)) {}
 
 NetworkRulePlan::~NetworkRulePlan() = default;
 NetworkRulePlan::NetworkRulePlan(NetworkRulePlan&&) noexcept = default;
@@ -2323,6 +2342,8 @@ bool NetworkRulePlan::usesLegacyKernel() const noexcept {
 
 void NetworkRulePlan::clearPatternMatchCache() {
     if (impl_->kernel) impl_->kernel->clearPatternMatchCache();
+    if (impl_->compiledComplex) impl_->compiledComplex->clearCache();
+    impl_->ownedSpeciesIndex.reset();
     impl_->unaryVisitedSpecies.clear();
     impl_->deletionVisitedSpecies.clear();
     impl_->bindingVisitedPairs.clear();
@@ -2334,7 +2355,8 @@ std::size_t NetworkRulePlan::expand(
     ast::RxnList& reactions,
     std::size_t currentIteration,
     const std::function<bool(const ast::SpeciesGraph&)>& productFilter,
-    std::size_t speciesBoundary) {
+    std::size_t speciesBoundary,
+    CompiledSpeciesIndex* speciesIndex) {
     if (impl_->directSynthesis) {
         if (impl_->synthesisApplied) return 0;
         impl_->synthesisApplied = true;
@@ -2423,6 +2445,17 @@ std::size_t NetworkRulePlan::expand(
         return impl_->expandBinaryUnbinding(
             species, reactions, productFilter, speciesBoundary);
     }
+    if (impl_->compiledComplex.has_value()) {
+        if (speciesIndex == nullptr) {
+            if (!impl_->ownedSpeciesIndex) {
+                impl_->ownedSpeciesIndex = std::make_unique<CompiledSpeciesIndex>(
+                    impl_->model, impl_->loweringContext);
+            }
+            speciesIndex = impl_->ownedSpeciesIndex.get();
+        }
+        return impl_->compiledComplex->expand(
+            species, reactions, productFilter, speciesBoundary, *speciesIndex);
+    }
     return impl_->kernel->expand(
         species, reactions, currentIteration, productFilter, speciesBoundary);
 }
@@ -2430,7 +2463,8 @@ std::size_t NetworkRulePlan::expand(
 std::vector<NetworkRulePlan> lowerNetworkRules(
     const compile::CompiledModel& model,
     compile::BNGcoreLoweringContext& loweringContext,
-    bool pruneZeroRates) {
+    bool pruneZeroRates,
+    const CompiledModelSchema* sharedSchema) {
     std::vector<NetworkRulePlan> result;
     for (const auto& rule : model.rules()) {
         // The compatibility execution object derives its internal edit caches
@@ -2438,10 +2472,10 @@ std::vector<NetworkRulePlan> lowerNetworkRules(
         // conservative/incomplete compiler mutation summary does not require
         // falling back to the original AST rule.
         result.emplace_back(rule, rule.forward(), model, loweringContext, false,
-                            pruneZeroRates);
+                            pruneZeroRates, sharedSchema);
         if (rule.reverse().has_value())
             result.emplace_back(rule, *rule.reverse(), model, loweringContext, true,
-                                pruneZeroRates);
+                                pruneZeroRates, sharedSchema);
     }
     return result;
 }
