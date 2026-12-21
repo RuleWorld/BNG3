@@ -6747,12 +6747,116 @@ EventTranslationResult synthesize_event_actions(
                      [](const SchedItem& a, const SchedItem& b) { return a.time < b.time; });
     for (const auto& item : scheduled) scheduled_times.push_back(item.time);
 
+    auto event_reads_any = [&](const SBMLEvent* ev, const std::set<std::string>& syms) -> bool {
+        if (ev == nullptr || syms.empty()) return false;
+        auto expr_uses_any = [&](std::string_view raw) {
+            const std::string expr = context.expand_functions
+                ? context.expand_functions(std::string(raw))
+                : std::string(raw);
+            for (const auto& tok : expr_identifiers(expr)) {
+                if (syms.count(standardize_name(tok)) > 0) return true;
+            }
+            return false;
+        };
+        if (expr_uses_any(ev->trigger)) return true;
+        if (ev->delay.has_value() && expr_uses_any(*ev->delay)) return true;
+        if (ev->priority.has_value() && expr_uses_any(*ev->priority)) return true;
+        for (const auto& a : ev->assignments) {
+            if (expr_uses_any(_event_assignment(a).second)) return true;
+        }
+        return false;
+    };
+
+    auto has_simultaneous_eval_hazard =
+        [&](const std::vector<SchedItem>& group, std::size_t next_idx) -> bool {
+        if (group.size() < 2) return false;
+        std::set<std::string> written_so_far;
+        for (const auto& item : group) {
+            if (item.event != nullptr && !item.event->use_values_from_trigger_time &&
+                !written_so_far.empty()) {
+                for (const auto& a : item.event->assignments) {
+                    const std::string expr = context.expand_functions
+                        ? context.expand_functions(_event_assignment(a).second)
+                        : _event_assignment(a).second;
+                    for (const auto& tok : expr_identifiers(expr)) {
+                        if (written_so_far.count(standardize_name(tok)) > 0) {
+                            return true;
+                        }
+                    }
+                }
+            }
+            for (const auto& [sym, _val] : item.values) {
+                written_so_far.insert(standardize_name(sym));
+            }
+        }
+        if (next_idx < scheduled.size()) {
+            std::unordered_map<std::string, double> prio_last;
+            std::unordered_map<std::string, int> write_counts;
+            for (const auto& item : group) {
+                for (const auto& [sym, val] : item.values) {
+                    const std::string std_sym = standardize_name(sym);
+                    prio_last[std_sym] = val;
+                    ++write_counts[std_sym];
+                }
+            }
+            std::set<std::string> stale_syms;
+            const double group_time = group.front().time;
+            for (const auto& [std_sym, count] : write_counts) {
+                if (count < 2) continue;
+                std::optional<double> decl_last;
+                for (const auto& [et, sym, val] : scheduled_values) {
+                    if (std::abs(et - group_time) < 1e-12 &&
+                        standardize_name(sym) == std_sym) {
+                        decl_last = val;
+                    }
+                }
+                if (decl_last.has_value() &&
+                    std::abs(*decl_last - prio_last[std_sym]) > 1e-12) {
+                    stale_syms.insert(std_sym);
+                }
+            }
+            if (!stale_syms.empty()) {
+                for (std::size_t k = next_idx; k < scheduled.size(); ++k) {
+                    if (event_reads_any(scheduled[k].event, stale_syms)) {
+                        return true;
+                    }
+                }
+            }
+        }
+        return false;
+    };
+
     std::vector<SchedItem> ordered_scheduled;
+    std::set<std::string> invalidated_syms;
     std::size_t idx = 0;
     while (idx < scheduled.size()) {
         std::size_t end = idx + 1;
         while (end < scheduled.size() && std::abs(scheduled[end].time - scheduled[idx].time) < 1e-12) {
             ++end;
+        }
+        if (!invalidated_syms.empty()) {
+            bool reads_invalidated = false;
+            for (std::size_t k = idx; k < end; ++k) {
+                if (event_reads_any(scheduled[k].event, invalidated_syms)) {
+                    reads_invalidated = true;
+                    break;
+                }
+            }
+            if (reads_invalidated) {
+                for (std::size_t k = idx; k < end; ++k) {
+                    if (scheduled[k].event != nullptr) {
+                        --normal_converted;
+                        for (const auto& [sym, _val] : scheduled[k].values) {
+                            invalidated_syms.insert(standardize_name(sym));
+                        }
+                        untranslated.emplace_back(
+                            *scheduled[k].event,
+                            "event depends on state modified by an earlier deferred simultaneous event");
+                    }
+                }
+                idx = end;
+                continue;
+            }
         }
         std::vector<std::pair<double, std::vector<std::tuple<std::string, std::string, double>>>>
             prio_members;
@@ -6835,6 +6939,23 @@ EventTranslationResult synthesize_event_actions(
                                               scheduled.begin() + static_cast<std::ptrdiff_t>(end));
             std::stable_sort(prio_order.begin(), prio_order.end(),
                              [](const SchedItem& a, const SchedItem& b) { return a.priority > b.priority; });
+            if (has_simultaneous_eval_hazard(prio_order, end)) {
+                for (std::size_t k = idx; k < end; ++k) {
+                    if (scheduled[k].event != nullptr) {
+                        --normal_converted;
+                        for (const auto& [sym, _val] : scheduled[k].values) {
+                            invalidated_syms.insert(standardize_name(sym));
+                        }
+                        untranslated.emplace_back(
+                            *scheduled[k].event,
+                            "simultaneous events require execution-time evaluation in priority order");
+                    } else {
+                        --periodic_converted;
+                    }
+                }
+                idx = end;
+                continue;
+            }
             bool any_np = false;
             for (const auto& item : prio_order) {
                 if (item.event != nullptr &&
@@ -6959,12 +7080,15 @@ EventTranslationResult synthesize_event_actions(
                 ord_grp.push_back(std::move(sel));
             }
         }
-        if (grp_complete) {
+        if (grp_complete && !has_simultaneous_eval_hazard(ord_grp, end)) {
             for (auto& si : ord_grp) ordered_scheduled.push_back(std::move(si));
         } else {
             for (std::size_t k = idx; k < end; ++k) {
                 if (scheduled[k].event != nullptr) {
                     --normal_converted;
+                    for (const auto& [sym, _val] : scheduled[k].values) {
+                        invalidated_syms.insert(standardize_name(sym));
+                    }
                     untranslated.emplace_back(
                         *scheduled[k].event,
                         "simultaneous dynamic-priority event group could not be ordered soundly");
@@ -10443,8 +10567,10 @@ EventLoweringResult lower_events_impl(
         std::vector<SBMLEvent> native_events;
         native_events.reserve(event_result.untranslated.size());
         for (const auto& [ev, _] : event_result.untranslated) native_events.push_back(ev);
+        const bool has_scheduled_actions =
+            event_result.actions_block.has_value() && !event_result.actions_block->empty();
         EventTranslationContext native_ctx = ctx;
-        if (event_result.actions_block.has_value() && !event_result.actions_block->empty()) {
+        if (has_scheduled_actions) {
             native_ctx.scheduled_events_present = true;
             native_ctx.scheduled_execution_times = event_result.scheduled_times;
         }
@@ -10452,7 +10578,57 @@ EventLoweringResult lower_events_impl(
         if (native_lowering.block.has_value()) native_event_block = *native_lowering.block;
         if (native_lowering.reason.has_value()) native_event_refusal = *native_lowering.reason;
         if (!native_event_block.empty()) {
-            native_event_count = static_cast<int>(native_events.size());
+            // Unify scheduled and native events into one native bng3_events block
+            // whenever splitting across imperative actions and bng3_events would
+            // break SBML semantics:
+            //   1. A scheduled event fires at t=0 (imperative actions before
+            //      simulate() would mutate initial state before native t=0
+            //      cascades evaluate).
+            //   2. A scheduled event specifies an explicit <priority> (imperative
+            //      actions always precede native events at shared timestamps,
+            //      inverting SBML priority order).
+            bool unified_native = false;
+            if (has_scheduled_actions && !event_translation_events.empty()) {
+                bool has_t0_scheduled = false;
+                for (double st : event_result.scheduled_times) {
+                    if (std::abs(st) <= 1e-15) {
+                        has_t0_scheduled = true;
+                        break;
+                    }
+                }
+                bool has_scheduled_priority = false;
+                for (const auto& ev : event_translation_events) {
+                    if (ev.priority.has_value() && !ev.priority->empty()) {
+                        bool is_native = false;
+                        for (const auto& nev : native_events) {
+                            if (same_sbml_event_content(nev, ev)) {
+                                is_native = true;
+                                break;
+                            }
+                        }
+                        if (!is_native) {
+                            has_scheduled_priority = true;
+                            break;
+                        }
+                    }
+                }
+                if (has_t0_scheduled || has_scheduled_priority) {
+                    auto all_native = lower_native_events(event_translation_events, ctx);
+                    if (all_native.block.has_value() && !all_native.block->empty()) {
+                        native_event_block = *all_native.block;
+                        native_event_refusal.clear();
+                        native_event_count = static_cast<int>(event_translation_events.size());
+                        event_result.actions_block.reset();
+                        event_result.scheduled_times.clear();
+                        event_result.converted = 0;
+                        event_result.untranslated.clear();
+                        unified_native = true;
+                    }
+                }
+            }
+            if (!unified_native) {
+                native_event_count = static_cast<int>(native_events.size());
+            }
         } else {
             auto all_native = lower_native_events(native_event_candidates, ctx);
             if (all_native.block.has_value() && !all_native.block->empty()) {
@@ -10460,6 +10636,7 @@ EventLoweringResult lower_events_impl(
                 native_event_refusal.clear();
                 native_event_count = static_cast<int>(native_event_candidates.size());
                 event_result.actions_block.reset();
+                event_result.scheduled_times.clear();
                 event_result.converted = 0;
                 event_result.untranslated.clear();
             }

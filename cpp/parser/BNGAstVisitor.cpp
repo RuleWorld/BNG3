@@ -597,17 +597,26 @@ bool isBuiltinFunctionCallKeyword(const std::string& lowerIdent) {
     return kBuiltins.find(lowerIdent) != kBuiltins.end();
 }
 
-bool isBlockedParamKeyword(std::string_view ident) {
-    static const std::unordered_set<std::string_view> kBlocked = {
-        "end", "begin", "model", "molecules", "molecule", "molecular",
-        "species", "compartments", "observables", "functions", "parameters",
-        "reaction", "rules", "groups", "events", "event", "protocol",
-        "population", "energy", "barrier", "patterns", "unit", "units",
-        "true", "false", "ode", "ssa", "nf", "pla",
-        "version", "types", "Counter", "maps", "molecule_types", "reaction_rules",
-        "substanceUnits", "setOption", "setModelName"
-    };
-    return kBlocked.find(ident) != kBlocked.end();
+bool isValidParamNameToken(const std::string& ident) {
+    antlr4::ANTLRInputStream input(ident);
+    BNGLexer lexer(&input);
+    lexer.removeErrorListeners();
+    antlr4::CommonTokenStream tokens(&lexer);
+    BNGParser parser(&tokens);
+    parser.removeErrorListeners();
+    auto* ctx = parser.param_name();
+    return ctx != nullptr && parser.getNumberOfSyntaxErrors() == 0 &&
+           tokens.LA(1) == antlr4::Token::EOF;
+}
+
+bool needsParamKeywordMangling(const std::string& ident) {
+    if (ident == "_pi" || ident == "_e") {
+        return false;
+    }
+    if (tokenizesAsPlainString(ident)) {
+        return false;
+    }
+    return !isValidParamNameToken(ident);
 }
 
 std::string rewriteKeywordTokensInSegment(
@@ -698,13 +707,409 @@ std::size_t findUnquotedComment(std::string_view line) {
     return std::string_view::npos;
 }
 
+std::string rewritePatternMolsAndComps(
+    std::string_view segment,
+    const std::unordered_set<std::string>& keywordMols,
+    const std::unordered_set<std::string>& keywordComps) {
+    if (keywordMols.empty() && keywordComps.empty()) {
+        return std::string(segment);
+    }
+    std::string out;
+    out.reserve(segment.size());
+    char quote = '\0';
+    bool escaped = false;
+    int parenDepth = 0;
+    int braceDepth = 0;
+    std::size_t i = 0;
+    while (i < segment.size()) {
+        const char ch = segment[i];
+        if (quote != '\0') {
+            out.push_back(ch);
+            if (escaped) {
+                escaped = false;
+            } else if (ch == '\\') {
+                escaped = true;
+            } else if (ch == quote) {
+                quote = '\0';
+            }
+            ++i;
+            continue;
+        }
+        if (ch == '#') {
+            out.append(segment, i, segment.size() - i);
+            break;
+        }
+        if (ch == '\'' || ch == '"') {
+            quote = ch;
+            out.push_back(ch);
+            ++i;
+            continue;
+        }
+        if (ch == '(') {
+            ++parenDepth;
+            out.push_back(ch);
+            ++i;
+            continue;
+        }
+        if (ch == ')') {
+            if (parenDepth > 0) --parenDepth;
+            out.push_back(ch);
+            ++i;
+            continue;
+        }
+        if (ch == '{') {
+            ++braceDepth;
+            out.push_back(ch);
+            ++i;
+            continue;
+        }
+        if (ch == '}') {
+            if (braceDepth > 0) --braceDepth;
+            out.push_back(ch);
+            ++i;
+            continue;
+        }
+        if (ch == '@' && !keywordComps.empty() && i + 1 < segment.size() &&
+            isIdentStart(segment[i + 1])) {
+            out.push_back('@');
+            std::size_t j = i + 2;
+            while (j < segment.size() && isIdentChar(segment[j])) ++j;
+            const std::string ident(segment.substr(i + 1, j - (i + 1)));
+            if (keywordComps.find(ident) != keywordComps.end()) {
+                out.append(kKeywordIdentPrefix);
+            }
+            out.append(ident);
+            i = j;
+            continue;
+        }
+        if (parenDepth == 0 && braceDepth == 0 && !keywordMols.empty() && isIdentStart(ch) &&
+            (i == 0 || !isIdentChar(segment[i - 1]))) {
+            const char prev = (i > 0) ? segment[i - 1] : '\0';
+            std::size_t j = i + 1;
+            while (j < segment.size() && isIdentChar(segment[j])) ++j;
+            const std::string ident(segment.substr(i, j - i));
+            const bool isLabel = (j < segment.size() && segment[j] == ':');
+            if (!isLabel && prev != '@' && prev != '~' && prev != '!' && prev != '%' &&
+                keywordMols.find(ident) != keywordMols.end()) {
+                out.append(kKeywordIdentPrefix);
+            }
+            out.append(ident);
+            i = j;
+            continue;
+        }
+        out.push_back(ch);
+        ++i;
+    }
+    return out;
+}
+
+std::size_t findReactionArrow(std::string_view line, std::size_t& arrowLen) {
+    char quote = '\0';
+    bool escaped = false;
+    int parenDepth = 0;
+    for (std::size_t i = 0; i + 1 < line.size(); ++i) {
+        const char ch = line[i];
+        if (quote != '\0') {
+            if (escaped) escaped = false;
+            else if (ch == '\\') escaped = true;
+            else if (ch == quote) quote = '\0';
+            continue;
+        }
+        if (ch == '#') break;
+        if (ch == '\'' || ch == '"') { quote = ch; continue; }
+        if (ch == '(') { ++parenDepth; continue; }
+        if (ch == ')') { if (parenDepth > 0) --parenDepth; continue; }
+        if (parenDepth == 0) {
+            if (ch == '<' && i + 2 < line.size() && line[i + 1] == '-' && line[i + 2] == '>') {
+                arrowLen = 3;
+                return i;
+            }
+            if (ch == '-' && line[i + 1] == '>') {
+                arrowLen = 2;
+                return i;
+            }
+        }
+    }
+    arrowLen = 0;
+    return std::string_view::npos;
+}
+
+std::size_t findSpeciesListEnd(std::string_view text, std::size_t start) {
+    auto skipWs = [&](std::size_t p) {
+        while (p < text.size() && (text[p] == ' ' || text[p] == '\t')) ++p;
+        return p;
+    };
+    auto scanOneTerm = [&](std::size_t p) {
+        int parenDepth = 0;
+        while (p < text.size()) {
+            const char ch = text[p];
+            if (ch == '#') break;
+            if (ch == '(') { ++parenDepth; ++p; continue; }
+            if (ch == ')') { if (parenDepth > 0) --parenDepth; ++p; continue; }
+            if (parenDepth == 0 && (ch == ' ' || ch == '\t' || ch == '\r' || ch == '+')) break;
+            ++p;
+        }
+        return p;
+    };
+    std::size_t p = skipWs(start);
+    p = scanOneTerm(p);
+    std::size_t end = p;
+    while (true) {
+        const std::size_t next = skipWs(p);
+        if (next < text.size() && text[next] == '+') {
+            p = skipWs(next + 1);
+            p = scanOneTerm(p);
+            end = p;
+        } else {
+            break;
+        }
+    }
+    return end;
+}
+
+std::size_t findRateLawEnd(std::string_view text) {
+    auto skipWs = [&](std::size_t p) {
+        while (p < text.size() && (text[p] == ' ' || text[p] == '\t' || text[p] == '\r')) ++p;
+        return p;
+    };
+    auto skipParenGroup = [&](std::size_t p) {
+        int depth = 0;
+        while (p < text.size()) {
+            if (text[p] == '(') {
+                ++depth;
+            } else if (text[p] == ')') {
+                --depth;
+                if (depth == 0) return p + 1;
+            }
+            ++p;
+        }
+        return p;
+    };
+    std::size_t p = 0;
+    bool expectOperand = true;
+    while (true) {
+        p = skipWs(p);
+        if (p >= text.size()) return text.size();
+        const char ch = text[p];
+        if (expectOperand) {
+            if (ch == '+' || ch == '-' || ch == '!' || ch == '~') {
+                ++p;
+                continue;
+            }
+            if (ch == '(') {
+                p = skipParenGroup(p);
+                expectOperand = false;
+                continue;
+            }
+            if (std::isdigit(static_cast<unsigned char>(ch)) ||
+                (ch == '.' && p + 1 < text.size() &&
+                 std::isdigit(static_cast<unsigned char>(text[p + 1])))) {
+                while (p < text.size() &&
+                       (std::isdigit(static_cast<unsigned char>(text[p])) || text[p] == '.')) {
+                    ++p;
+                }
+                if (p < text.size() && (text[p] == 'e' || text[p] == 'E')) {
+                    std::size_t expPos = p + 1;
+                    if (expPos < text.size() && (text[expPos] == '+' || text[expPos] == '-')) {
+                        ++expPos;
+                    }
+                    if (expPos < text.size() &&
+                        std::isdigit(static_cast<unsigned char>(text[expPos]))) {
+                        p = expPos;
+                        while (p < text.size() &&
+                               std::isdigit(static_cast<unsigned char>(text[p]))) {
+                            ++p;
+                        }
+                    }
+                }
+                expectOperand = false;
+                continue;
+            }
+            if (isIdentStart(ch)) {
+                while (p < text.size() && isIdentChar(text[p])) ++p;
+                const std::size_t afterIdent = skipWs(p);
+                if (afterIdent < text.size() && text[afterIdent] == '(') {
+                    p = skipParenGroup(afterIdent);
+                }
+                expectOperand = false;
+                continue;
+            }
+            return p;
+        } else {
+            if (p + 1 < text.size()) {
+                const char c2 = text[p + 1];
+                if ((ch == '=' && c2 == '=') || (ch == '!' && c2 == '=') ||
+                    (ch == '<' && c2 == '=') || (ch == '>' && c2 == '=') ||
+                    (ch == '&' && c2 == '&') || (ch == '|' && c2 == '|') ||
+                    (ch == '^' && c2 == '^') || (ch == '*' && c2 == '*')) {
+                    p += 2;
+                    expectOperand = true;
+                    continue;
+                }
+            }
+            if (ch == '+' || ch == '-' || ch == '*' || ch == '/' ||
+                ch == '^' || ch == '<' || ch == '>' || ch == ',') {
+                ++p;
+                expectOperand = true;
+                continue;
+            }
+            return p;
+        }
+    }
+}
+
+std::string rewriteRuleModifiersSegment(
+    std::string_view modSeg,
+    const std::unordered_set<std::string>& exprKeywordSymbols,
+    const std::unordered_set<std::string>& keywordFuncs,
+    const std::unordered_set<std::string>& keywordMols,
+    const std::unordered_set<std::string>& keywordComps) {
+    std::string out;
+    out.reserve(modSeg.size());
+    std::size_t i = 0;
+    while (i < modSeg.size()) {
+        if (!isIdentStart(modSeg[i])) {
+            out.push_back(modSeg[i]);
+            ++i;
+            continue;
+        }
+        std::size_t j = i + 1;
+        while (j < modSeg.size() && isIdentChar(modSeg[j])) ++j;
+        const std::string_view tok = modSeg.substr(i, j - i);
+        out.append(tok);
+        i = j;
+        if (tok == "include_reactants" || tok == "exclude_reactants" ||
+            tok == "include_products" || tok == "exclude_products") {
+            std::size_t lp = i;
+            while (lp < modSeg.size() && (modSeg[lp] == ' ' || modSeg[lp] == '\t')) ++lp;
+            if (lp < modSeg.size() && modSeg[lp] == '(') {
+                int depth = 0;
+                std::size_t rp = lp;
+                while (rp < modSeg.size()) {
+                    if (modSeg[rp] == '(') ++depth;
+                    else if (modSeg[rp] == ')') {
+                        --depth;
+                        if (depth == 0) break;
+                    }
+                    ++rp;
+                }
+                if (rp < modSeg.size()) {
+                    out.append(modSeg.substr(i, lp - i + 1));
+                    const std::string_view inner = modSeg.substr(lp + 1, rp - lp - 1);
+                    const std::size_t comma = inner.find(',');
+                    if (comma != std::string_view::npos) {
+                        out.append(inner.substr(0, comma + 1));
+                        out.append(rewritePatternMolsAndComps(
+                            inner.substr(comma + 1), keywordMols, keywordComps));
+                    } else {
+                        out.append(inner);
+                    }
+                    out.push_back(')');
+                    i = rp + 1;
+                }
+            }
+        } else if (tok == "delay" || tok == "priority") {
+            std::size_t eq = i;
+            while (eq < modSeg.size() && (modSeg[eq] == ' ' || modSeg[eq] == '\t')) ++eq;
+            if (eq < modSeg.size() && modSeg[eq] == '=' &&
+                (eq + 1 >= modSeg.size() || modSeg[eq + 1] != '=')) {
+                out.append(modSeg.substr(i, eq - i + 1));
+                const std::size_t afterEq = eq + 1;
+                const std::size_t exprLen = findRateLawEnd(modSeg.substr(afterEq));
+                out.append(rewriteKeywordTokensInSegment(
+                    modSeg.substr(afterEq, exprLen), exprKeywordSymbols, keywordFuncs));
+                i = afterEq + exprLen;
+            }
+        }
+    }
+    return out;
+}
+
 std::string normalizeKeywordIdentifiersAndFunctions(const std::string& source) {
     std::unordered_set<std::string> keywordParams;
     std::unordered_set<std::string> keywordFuncs;
+    std::unordered_set<std::string> keywordMols;
+    std::unordered_set<std::string> keywordComps;
+    std::unordered_set<std::string> keywordObs;
     std::unordered_map<std::size_t, std::unordered_set<std::string>> functionLineKeywordArgs;
 
-    bool inParameters = false;
-    bool inFunctions = false;
+    enum class ScanBlock {
+        None,
+        Parameters,
+        Functions,
+        MoleculeTypes,
+        Compartments,
+        SeedSpecies,
+        Observables,
+        ReactionRules,
+        EnergyPatterns,
+        PopulationMaps,
+        Events,
+    };
+
+    auto parseBlockTransition = [](const std::string& lowerCode, ScanBlock& block) -> bool {
+        if (lowerCode == "begin parameters") { block = ScanBlock::Parameters; return true; }
+        if (lowerCode == "begin functions") { block = ScanBlock::Functions; return true; }
+        if (lowerCode == "begin molecule types" || lowerCode == "begin molecule_types" ||
+            lowerCode == "begin molecules" || lowerCode == "begin molecular types") {
+            block = ScanBlock::MoleculeTypes;
+            return true;
+        }
+        if (lowerCode == "begin compartments") { block = ScanBlock::Compartments; return true; }
+        if (lowerCode == "begin seed species" || lowerCode == "begin species") {
+            block = ScanBlock::SeedSpecies;
+            return true;
+        }
+        if (lowerCode == "begin observables") { block = ScanBlock::Observables; return true; }
+        if (lowerCode == "begin reaction rules" || lowerCode == "begin reaction_rules" ||
+            lowerCode == "begin reactions") {
+            block = ScanBlock::ReactionRules;
+            return true;
+        }
+        if (lowerCode == "begin energy patterns") { block = ScanBlock::EnergyPatterns; return true; }
+        if (lowerCode == "begin population maps") { block = ScanBlock::PopulationMaps; return true; }
+        if (lowerCode.rfind("begin bng3_events", 0) == 0) { block = ScanBlock::Events; return true; }
+        if (lowerCode == "end parameters" || lowerCode == "end functions" ||
+            lowerCode == "end molecule types" || lowerCode == "end molecule_types" ||
+            lowerCode == "end molecules" || lowerCode == "end molecular types" ||
+            lowerCode == "end compartments" || lowerCode == "end seed species" ||
+            lowerCode == "end species" || lowerCode == "end observables" ||
+            lowerCode == "end reaction rules" || lowerCode == "end reaction_rules" ||
+            lowerCode == "end reactions" || lowerCode == "end energy patterns" ||
+            lowerCode == "end population maps" || lowerCode == "end bng3_events" ||
+            lowerCode == "end actions" || lowerCode == "end groups" ||
+            lowerCode == "end barrier patterns" || lowerCode == "end units" ||
+            lowerCode == "end protocol") {
+            block = ScanBlock::None;
+            return true;
+        }
+        return false;
+    };
+
+    auto skipOptionalIndexAndLabel = [](std::string_view code, std::size_t start) -> std::size_t {
+        while (start < code.size() && (code[start] == ' ' || code[start] == '\t')) ++start;
+        if (start < code.size() && std::isdigit(static_cast<unsigned char>(code[start]))) {
+            std::size_t digitEnd = start;
+            while (digitEnd < code.size() && std::isdigit(static_cast<unsigned char>(code[digitEnd]))) {
+                ++digitEnd;
+            }
+            if (digitEnd < code.size() && (code[digitEnd] == ' ' || code[digitEnd] == '\t')) {
+                start = digitEnd;
+                while (start < code.size() && (code[start] == ' ' || code[start] == '\t')) ++start;
+            }
+        }
+        if (start < code.size() && isIdentStart(code[start])) {
+            std::size_t probe = start + 1;
+            while (probe < code.size() && isIdentChar(code[probe])) ++probe;
+            if (probe < code.size() && code[probe] == ':') {
+                start = probe + 1;
+                while (start < code.size() && (code[start] == ' ' || code[start] == '\t')) ++start;
+            }
+        }
+        return start;
+    };
+
+    ScanBlock block = ScanBlock::None;
     std::size_t lineStart = 0;
     while (lineStart <= source.size()) {
         const auto lineEnd = source.find('\n', lineStart);
@@ -717,47 +1122,15 @@ std::string normalizeKeywordIdentifiersAndFunctions(const std::string& source) {
             commentPos == std::string_view::npos ? rawLine : rawLine.substr(0, commentPos)));
         const std::string lowerCode = toLower(code);
 
-        if (lowerCode == "begin parameters") {
-            inParameters = true;
-        } else if (lowerCode == "end parameters") {
-            inParameters = false;
-        } else if (lowerCode == "begin functions") {
-            inFunctions = true;
-        } else if (lowerCode == "end functions") {
-            inFunctions = false;
-        } else if (inParameters && !code.empty()) {
-            std::size_t start = 0;
-            if (std::isdigit(static_cast<unsigned char>(code[start]))) {
-                std::size_t digitEnd = start;
-                while (digitEnd < code.size() &&
-                       std::isdigit(static_cast<unsigned char>(code[digitEnd]))) {
-                    ++digitEnd;
-                }
-                if (digitEnd < code.size() &&
-                    (code[digitEnd] == ' ' || code[digitEnd] == '\t')) {
-                    start = digitEnd;
-                    while (start < code.size() &&
-                           (code[start] == ' ' || code[start] == '\t')) {
-                        ++start;
-                    }
-                }
-            }
-            if (start < code.size() && isIdentStart(code[start])) {
-                std::size_t probe = start + 1;
-                while (probe < code.size() && isIdentChar(code[probe])) ++probe;
-                if (probe < code.size() && code[probe] == ':') {
-                    start = probe + 1;
-                    while (start < code.size() &&
-                           (code[start] == ' ' || code[start] == '\t')) {
-                        ++start;
-                    }
-                }
-            }
+        if (parseBlockTransition(lowerCode, block)) {
+            // Transition recorded
+        } else if (block == ScanBlock::Parameters && !code.empty()) {
+            const std::size_t start = skipOptionalIndexAndLabel(code, 0);
             if (start < code.size() && isIdentStart(code[start])) {
                 std::size_t pos = start + 1;
                 while (pos < code.size() && isIdentChar(code[pos])) ++pos;
                 const std::string ident = code.substr(start, pos - start);
-                if (isBlockedParamKeyword(ident)) {
+                if (needsParamKeywordMangling(ident)) {
                     std::size_t rest = pos;
                     while (rest < code.size() && (code[rest] == ' ' || code[rest] == '\t')) ++rest;
                     if (rest < code.size()) {
@@ -765,34 +1138,8 @@ std::string normalizeKeywordIdentifiersAndFunctions(const std::string& source) {
                     }
                 }
             }
-        } else if (inFunctions && !code.empty()) {
-            std::size_t start = 0;
-            if (std::isdigit(static_cast<unsigned char>(code[start]))) {
-                std::size_t digitEnd = start;
-                while (digitEnd < code.size() &&
-                       std::isdigit(static_cast<unsigned char>(code[digitEnd]))) {
-                    ++digitEnd;
-                }
-                if (digitEnd < code.size() &&
-                    (code[digitEnd] == ' ' || code[digitEnd] == '\t')) {
-                    start = digitEnd;
-                    while (start < code.size() &&
-                           (code[start] == ' ' || code[start] == '\t')) {
-                        ++start;
-                    }
-                }
-            }
-            if (start < code.size() && isIdentStart(code[start])) {
-                std::size_t probe = start + 1;
-                while (probe < code.size() && isIdentChar(code[probe])) ++probe;
-                if (probe < code.size() && code[probe] == ':') {
-                    start = probe + 1;
-                    while (start < code.size() &&
-                           (code[start] == ' ' || code[start] == '\t')) {
-                        ++start;
-                    }
-                }
-            }
+        } else if (block == ScanBlock::Functions && !code.empty()) {
+            const std::size_t start = skipOptionalIndexAndLabel(code, 0);
             if (start < code.size() && isIdentStart(code[start])) {
                 std::size_t pos = start + 1;
                 while (pos < code.size() && isIdentChar(code[pos])) ++pos;
@@ -830,20 +1177,73 @@ std::string normalizeKeywordIdentifiersAndFunctions(const std::string& source) {
                     }
                 }
             }
+        } else if (block == ScanBlock::MoleculeTypes && !code.empty()) {
+            const std::size_t start = skipOptionalIndexAndLabel(code, 0);
+            if (start < code.size() && isIdentStart(code[start])) {
+                std::size_t pos = start + 1;
+                while (pos < code.size() && isIdentChar(code[pos])) ++pos;
+                const std::string ident = code.substr(start, pos - start);
+                if (!tokenizesAsPlainString(ident)) {
+                    keywordMols.insert(ident);
+                }
+            }
+        } else if (block == ScanBlock::Compartments && !code.empty()) {
+            const std::size_t start = skipOptionalIndexAndLabel(code, 0);
+            if (start < code.size() && isIdentStart(code[start])) {
+                std::size_t pos = start + 1;
+                while (pos < code.size() && isIdentChar(code[pos])) ++pos;
+                const std::string ident = code.substr(start, pos - start);
+                if (!tokenizesAsPlainString(ident)) {
+                    keywordComps.insert(ident);
+                }
+            }
+        } else if (block == ScanBlock::Observables && !code.empty()) {
+            std::size_t start = skipOptionalIndexAndLabel(code, 0);
+            if (start < code.size() && isIdentStart(code[start])) {
+                std::size_t pos = start + 1;
+                while (pos < code.size() && isIdentChar(code[pos])) ++pos;
+                const std::string tok1 = code.substr(start, pos - start);
+                std::size_t next = pos;
+                while (next < code.size() && (code[next] == ' ' || code[next] == '\t')) ++next;
+                std::string obsName = tok1;
+                const std::string lowerTok1 = toLower(tok1);
+                if ((lowerTok1 == "molecules" || lowerTok1 == "species" || lowerTok1 == "counter") &&
+                    next < code.size() && isIdentStart(code[next])) {
+                    std::size_t pos2 = next + 1;
+                    while (pos2 < code.size() && isIdentChar(code[pos2])) ++pos2;
+                    std::size_t after2 = pos2;
+                    while (after2 < code.size() && (code[after2] == ' ' || code[after2] == '\t')) ++after2;
+                    if (after2 < code.size()) {
+                        obsName = code.substr(next, pos2 - next);
+                    }
+                }
+                if (obsName != "priority" && !tokenizesAsPlainString(obsName)) {
+                    keywordObs.insert(obsName);
+                }
+            }
         }
 
         if (lineEnd == std::string::npos) break;
         lineStart = lineEnd + 1;
     }
 
-    if (keywordParams.empty() && keywordFuncs.empty() && functionLineKeywordArgs.empty()) {
+    if (keywordParams.empty() && keywordFuncs.empty() && functionLineKeywordArgs.empty() &&
+        keywordMols.empty() && keywordComps.empty() && keywordObs.empty()) {
         return source;
     }
 
+    // Bare observable names that collide with keywords can be safely mangled
+    // in expression positions except `time`, which serves as the simulation clock.
+    std::unordered_set<std::string> exprKeywordSymbols = keywordParams;
+    for (const auto& obs : keywordObs) {
+        if (obs != "time") {
+            exprKeywordSymbols.insert(obs);
+        }
+    }
+
     std::string result;
-    result.reserve(source.size() + 32);
-    inParameters = false;
-    bool inMoleculeTypes = false;
+    result.reserve(source.size() + 64);
+    block = ScanBlock::None;
     lineStart = 0;
     while (lineStart <= source.size()) {
         const auto lineEnd = source.find('\n', lineStart);
@@ -857,33 +1257,19 @@ std::string normalizeKeywordIdentifiersAndFunctions(const std::string& source) {
             commentPos == std::string_view::npos ? rawLine : rawLine.substr(0, commentPos)));
         const std::string lowerCode = toLower(code);
 
-        if (lowerCode == "begin parameters") {
-            inParameters = true;
-            result.append(source, lineStart, afterNewline - lineStart);
-        } else if (lowerCode == "end parameters") {
-            inParameters = false;
-            result.append(source, lineStart, afterNewline - lineStart);
-        } else if (lowerCode == "begin molecule types") {
-            inMoleculeTypes = true;
-            result.append(source, lineStart, afterNewline - lineStart);
-        } else if (lowerCode == "end molecule types") {
-            inMoleculeTypes = false;
+        if (parseBlockTransition(lowerCode, block)) {
             result.append(source, lineStart, afterNewline - lineStart);
         } else {
             const bool isBlockBoundary =
-                !inParameters &&
+                block == ScanBlock::None &&
                 (lowerCode.rfind("begin ", 0) == 0 || lowerCode.rfind("end ", 0) == 0 ||
                  lowerCode == "begin" || lowerCode == "end");
             if (isBlockBoundary) {
                 result.append(source, lineStart, afterNewline - lineStart);
-            } else if (inMoleculeTypes) {
-                // Preserve a trailing `population` modifier keyword on a molecule
-                // type declaration while mangling molecule/component/state names
-                // that collide with parameter keywords (e.g., `ode`, `model`).
-                const auto commentPosInLine = findUnquotedComment(rawLine);
-                const std::string_view codeSpan = commentPosInLine == std::string_view::npos
+            } else if (block == ScanBlock::MoleculeTypes) {
+                const std::string_view codeSpan = commentPos == std::string_view::npos
                     ? rawLine
-                    : rawLine.substr(0, commentPosInLine);
+                    : rawLine.substr(0, commentPos);
                 std::size_t codeTrimEnd = codeSpan.size();
                 while (codeTrimEnd > 0 &&
                        (codeSpan[codeTrimEnd - 1] == ' ' ||
@@ -898,29 +1284,176 @@ std::string normalizeKeywordIdentifiersAndFunctions(const std::string& source) {
                     const char beforePop = codeSpan[codeTrimEnd - kPopTag.size() - 1];
                     hasTrailingPopTag = (beforePop == ' ' || beforePop == '\t');
                 }
+                const std::size_t prefixEnd = hasTrailingPopTag ? (codeTrimEnd - kPopTag.size()) : rawLine.size();
+                std::string rewritten = rewritePatternMolsAndComps(
+                    rawLine.substr(0, prefixEnd), keywordMols, keywordComps);
+                rewritten = rewriteKeywordTokensInSegment(rewritten, keywordParams, keywordFuncs);
+                result.append(rewritten);
                 if (hasTrailingPopTag) {
-                    const std::size_t prefixEnd = codeTrimEnd - kPopTag.size();
-                    result.append(rewriteKeywordTokensInSegment(
-                        rawLine.substr(0, prefixEnd), keywordParams, keywordFuncs));
                     result.append(rawLine.substr(prefixEnd));
+                }
+                if (lineEnd != std::string::npos) result.push_back('\n');
+            } else if (block == ScanBlock::Compartments && !code.empty()) {
+                const std::string_view codeSpan = commentPos == std::string_view::npos
+                    ? rawLine : rawLine.substr(0, commentPos);
+                const std::string_view commentSpan = commentPos == std::string_view::npos
+                    ? std::string_view{} : rawLine.substr(commentPos);
+                std::size_t nameStart = skipOptionalIndexAndLabel(codeSpan, 0);
+                if (nameStart < codeSpan.size() && isIdentStart(codeSpan[nameStart])) {
+                    std::size_t nameEnd = nameStart + 1;
+                    while (nameEnd < codeSpan.size() && isIdentChar(codeSpan[nameEnd])) ++nameEnd;
+                    const std::string compName(codeSpan.substr(nameStart, nameEnd - nameStart));
+                    result.append(codeSpan, 0, nameStart);
+                    if (keywordComps.find(compName) != keywordComps.end()) {
+                        result.append(kKeywordIdentPrefix);
+                    }
+                    result.append(compName);
+                    // Handle optional parent compartment name at end of line
+                    std::string_view tail = codeSpan.substr(nameEnd);
+                    std::size_t trimEnd = tail.size();
+                    while (trimEnd > 0 && (tail[trimEnd - 1] == ' ' || tail[trimEnd - 1] == '\t' || tail[trimEnd - 1] == '\r')) {
+                        --trimEnd;
+                    }
+                    std::size_t lastTokStart = trimEnd;
+                    while (lastTokStart > 0 && isIdentChar(tail[lastTokStart - 1])) --lastTokStart;
+                    const std::string lastTok(tail.substr(lastTokStart, trimEnd - lastTokStart));
+                    // Check if lastTok is a separate trailing parent token (after dim and vol)
+                    bool hasParentToken = !lastTok.empty() && isIdentStart(lastTok.front()) &&
+                                          lastTokStart > 0 &&
+                                          (tail[lastTokStart - 1] == ' ' || tail[lastTokStart - 1] == '\t') &&
+                                          keywordComps.find(lastTok) != keywordComps.end();
+                    if (hasParentToken) {
+                        // Ensure at least two tokens (dim and vol) precede lastTok
+                        std::string_view beforeParent = tail.substr(0, lastTokStart);
+                        std::size_t p = 0;
+                        int tokCount = 0;
+                        while (p < beforeParent.size()) {
+                            while (p < beforeParent.size() && (beforeParent[p] == ' ' || beforeParent[p] == '\t')) ++p;
+                            if (p >= beforeParent.size()) break;
+                            ++tokCount;
+                            int pd = 0;
+                            while (p < beforeParent.size() && (pd > 0 || (beforeParent[p] != ' ' && beforeParent[p] != '\t'))) {
+                                if (beforeParent[p] == '(') ++pd;
+                                else if (beforeParent[p] == ')' && pd > 0) --pd;
+                                ++p;
+                            }
+                        }
+                        hasParentToken = (tokCount >= 2);
+                    }
+                    if (hasParentToken) {
+                        result.append(rewriteKeywordTokensInSegment(tail.substr(0, lastTokStart), keywordParams, keywordFuncs));
+                        result.append(kKeywordIdentPrefix);
+                        result.append(lastTok);
+                        result.append(tail.substr(trimEnd));
+                    } else {
+                        result.append(rewriteKeywordTokensInSegment(tail, keywordParams, keywordFuncs));
+                    }
+                    result.append(commentSpan);
                 } else {
-                    result.append(rewriteKeywordTokensInSegment(rawLine, keywordParams, keywordFuncs));
+                    result.append(rawLine);
                 }
-                if (lineEnd != std::string::npos) {
-                    result.push_back('\n');
+                if (lineEnd != std::string::npos) result.push_back('\n');
+            } else if (block == ScanBlock::SeedSpecies && !code.empty()) {
+                const std::string_view codeSpan = commentPos == std::string_view::npos
+                    ? rawLine : rawLine.substr(0, commentPos);
+                const std::string_view commentSpan = commentPos == std::string_view::npos
+                    ? std::string_view{} : rawLine.substr(commentPos);
+                std::size_t p = skipOptionalIndexAndLabel(codeSpan, 0);
+                // Scan species pattern (may have leading $ or @comp: followed by molecule pattern)
+                const std::size_t patEnd = findSpeciesListEnd(codeSpan, p);
+                result.append(codeSpan, 0, p);
+                result.append(rewritePatternMolsAndComps(codeSpan.substr(p, patEnd - p), keywordMols, keywordComps));
+                result.append(rewriteKeywordTokensInSegment(codeSpan.substr(patEnd), keywordParams, keywordFuncs));
+                result.append(commentSpan);
+                if (lineEnd != std::string::npos) result.push_back('\n');
+            } else if (block == ScanBlock::Observables && !code.empty()) {
+                const std::string_view codeSpan = commentPos == std::string_view::npos
+                    ? rawLine : rawLine.substr(0, commentPos);
+                const std::string_view commentSpan = commentPos == std::string_view::npos
+                    ? std::string_view{} : rawLine.substr(commentPos);
+                std::size_t p = skipOptionalIndexAndLabel(codeSpan, 0);
+                if (p < codeSpan.size() && isIdentStart(codeSpan[p])) {
+                    std::size_t tok1End = p + 1;
+                    while (tok1End < codeSpan.size() && isIdentChar(codeSpan[tok1End])) ++tok1End;
+                    const std::string tok1(codeSpan.substr(p, tok1End - p));
+                    const std::string lowerTok1 = toLower(tok1);
+                    std::size_t nameStart = p;
+                    std::size_t nameEnd = tok1End;
+                    if (lowerTok1 == "molecules" || lowerTok1 == "species" || lowerTok1 == "counter") {
+                        std::size_t next = tok1End;
+                        while (next < codeSpan.size() && (codeSpan[next] == ' ' || codeSpan[next] == '\t')) ++next;
+                        if (next < codeSpan.size() && isIdentStart(codeSpan[next])) {
+                            std::size_t tok2End = next + 1;
+                            while (tok2End < codeSpan.size() && isIdentChar(codeSpan[tok2End])) ++tok2End;
+                            std::size_t after2 = tok2End;
+                            while (after2 < codeSpan.size() && (codeSpan[after2] == ' ' || codeSpan[after2] == '\t')) ++after2;
+                            if (after2 < codeSpan.size()) {
+                                nameStart = next;
+                                nameEnd = tok2End;
+                            }
+                        }
+                    }
+                    const std::string obsName(codeSpan.substr(nameStart, nameEnd - nameStart));
+                    result.append(codeSpan, 0, nameStart);
+                    if (keywordObs.find(obsName) != keywordObs.end()) {
+                        result.append(kKeywordIdentPrefix);
+                    }
+                    result.append(obsName);
+                    result.append(rewritePatternMolsAndComps(codeSpan.substr(nameEnd), keywordMols, keywordComps));
+                    result.append(commentSpan);
+                } else {
+                    result.append(rawLine);
                 }
-            } else {
+                if (lineEnd != std::string::npos) result.push_back('\n');
+            } else if (block == ScanBlock::ReactionRules && !code.empty()) {
+                const std::string_view codeSpan = commentPos == std::string_view::npos
+                    ? rawLine : rawLine.substr(0, commentPos);
+                const std::string_view commentSpan = commentPos == std::string_view::npos
+                    ? std::string_view{} : rawLine.substr(commentPos);
+                std::size_t arrowLen = 0;
+                const std::size_t arrowPos = findReactionArrow(codeSpan, arrowLen);
+                if (arrowPos != std::string_view::npos) {
+                    const std::size_t prodEnd = findSpeciesListEnd(codeSpan, arrowPos + arrowLen);
+                    result.append(rewritePatternMolsAndComps(codeSpan.substr(0, prodEnd), keywordMols, keywordComps));
+                    const std::string_view rateAndMods = codeSpan.substr(prodEnd);
+                    const std::size_t rateEnd = findRateLawEnd(rateAndMods);
+                    result.append(rewriteKeywordTokensInSegment(
+                        rateAndMods.substr(0, rateEnd), exprKeywordSymbols, keywordFuncs));
+                    if (rateEnd < rateAndMods.size()) {
+                        result.append(rewriteRuleModifiersSegment(
+                            rateAndMods.substr(rateEnd), exprKeywordSymbols, keywordFuncs,
+                            keywordMols, keywordComps));
+                    }
+                    result.append(commentSpan);
+                } else {
+                    result.append(rewriteKeywordTokensInSegment(rawLine, exprKeywordSymbols, keywordFuncs));
+                }
+                if (lineEnd != std::string::npos) result.push_back('\n');
+            } else if ((block == ScanBlock::EnergyPatterns || block == ScanBlock::PopulationMaps) && !code.empty()) {
+                const std::string_view codeSpan = commentPos == std::string_view::npos
+                    ? rawLine : rawLine.substr(0, commentPos);
+                const std::string_view commentSpan = commentPos == std::string_view::npos
+                    ? std::string_view{} : rawLine.substr(commentPos);
+                const std::size_t p = skipOptionalIndexAndLabel(codeSpan, 0);
+                const std::size_t patEnd = findSpeciesListEnd(codeSpan, p);
+                result.append(codeSpan, 0, p);
+                result.append(rewritePatternMolsAndComps(codeSpan.substr(p, patEnd - p), keywordMols, keywordComps));
+                result.append(rewriteKeywordTokensInSegment(codeSpan.substr(patEnd), exprKeywordSymbols, keywordFuncs));
+                result.append(commentSpan);
+                if (lineEnd != std::string::npos) result.push_back('\n');
+            } else if (block == ScanBlock::Functions || block == ScanBlock::Events) {
                 const auto fnArgsIt = functionLineKeywordArgs.find(lineStart);
                 if (fnArgsIt != functionLineKeywordArgs.end()) {
-                    auto mergedParams = keywordParams;
+                    auto mergedParams = exprKeywordSymbols;
                     mergedParams.insert(fnArgsIt->second.begin(), fnArgsIt->second.end());
                     result.append(rewriteKeywordTokensInSegment(rawLine, mergedParams, keywordFuncs));
                 } else {
-                    result.append(rewriteKeywordTokensInSegment(rawLine, keywordParams, keywordFuncs));
+                    result.append(rewriteKeywordTokensInSegment(rawLine, exprKeywordSymbols, keywordFuncs));
                 }
-                if (lineEnd != std::string::npos) {
-                    result.push_back('\n');
-                }
+                if (lineEnd != std::string::npos) result.push_back('\n');
+            } else {
+                result.append(rewriteKeywordTokensInSegment(rawLine, keywordParams, keywordFuncs));
+                if (lineEnd != std::string::npos) result.push_back('\n');
             }
         }
 
@@ -975,7 +1508,7 @@ std::string normalizeExpressionKeywords(const std::string& exprText) {
                 !tokenizesAsPlainString(ident)) {
                 out.append(kKeywordIdentPrefix);
                 out.append(ident);
-            } else if (!followedByLParen && isBlockedParamKeyword(ident)) {
+            } else if (!followedByLParen && needsParamKeywordMangling(ident)) {
                 out.append(kKeywordIdentPrefix);
                 out.append(ident);
             } else {
@@ -2418,7 +2951,7 @@ bool isWholeArray(const std::string& value) {
 
 constexpr std::size_t kMaxTfunNormalizeDepth = 256;
 
-std::string normalizeTfunSyntaxImpl(const std::string& source, std::size_t depth);
+std::string normalizeTfunSyntaxImpl(const std::string& source, std::size_t depth, bool allowTfunMolecule = false);
 
 std::string normalizeFunctionProductCall(const std::string& body, std::size_t depth) {
     if (depth > kMaxTfunNormalizeDepth) {
@@ -2548,7 +3081,44 @@ std::string normalizeTfunCall(const std::string& body, std::size_t depth) {
     return result.str();
 }
 
-std::string normalizeTfunSyntaxImpl(const std::string& source, std::size_t depth) {
+bool declaresTfunMoleculeType(const std::string& source) {
+    bool inMolTypes = false;
+    std::size_t lineStart = 0;
+    while (lineStart <= source.size()) {
+        const auto lineEnd = source.find('\n', lineStart);
+        const auto lineLen = (lineEnd == std::string::npos)
+                                 ? (source.size() - lineStart)
+                                 : (lineEnd - lineStart);
+        const std::string_view rawLine(source.data() + lineStart, lineLen);
+        const auto commentPos = findUnquotedComment(rawLine);
+        const std::string code = trimCopy(std::string(
+            commentPos == std::string_view::npos ? rawLine : rawLine.substr(0, commentPos)));
+        const std::string lowerCode = toLower(code);
+        if (lowerCode == "begin molecule types" || lowerCode == "begin molecule_types" ||
+            lowerCode == "begin molecules" || lowerCode == "begin molecular types") {
+            inMolTypes = true;
+        } else if (lowerCode.rfind("end ", 0) == 0) {
+            inMolTypes = false;
+        } else if (inMolTypes && !code.empty()) {
+            std::size_t p = 0;
+            while (p < code.size() && isIdentChar(code[p])) ++p;
+            if (p < code.size() && code[p] == ':') {
+                ++p;
+                while (p < code.size() && (code[p] == ' ' || code[p] == '\t')) ++p;
+                std::size_t q = p;
+                while (q < code.size() && isIdentChar(code[q])) ++q;
+                if (toLower(code.substr(p, q - p)) == "tfun") return true;
+            } else if (toLower(code.substr(0, p)) == "tfun") {
+                return true;
+            }
+        }
+        if (lineEnd == std::string::npos) break;
+        lineStart = lineEnd + 1;
+    }
+    return false;
+}
+
+std::string normalizeTfunSyntaxImpl(const std::string& source, std::size_t depth, bool allowTfunMolecule) {
     if (depth > kMaxTfunNormalizeDepth) {
         throw std::runtime_error(
             "Maximum expression nesting depth (" +
@@ -2607,16 +3177,26 @@ std::string normalizeTfunSyntaxImpl(const std::string& source, std::size_t depth
         if (close == std::string::npos) {
             throw std::runtime_error("unbalanced rate-law function call");
         }
+        const std::string body = source.substr(open + 1, close - open - 1);
+        if (lowerName == "tfun" && allowTfunMolecule &&
+            body.find('[') == std::string::npos &&
+            body.find('\'') == std::string::npos &&
+            body.find('"') == std::string::npos &&
+            body.find("=>") == std::string::npos) {
+            result.append(source, start, close + 1 - start);
+            index = close + 1;
+            continue;
+        }
         result += lowerName == "tfun"
-                      ? normalizeTfunCall(source.substr(open + 1, close - open - 1), depth + 1)
-                      : normalizeFunctionProductCall(source.substr(open + 1, close - open - 1), depth + 1);
+                      ? normalizeTfunCall(body, depth + 1)
+                      : normalizeFunctionProductCall(body, depth + 1);
         index = close + 1;
     }
     return result;
 }
 
 std::string normalizeTfunSyntax(const std::string& source) {
-    return normalizeTfunSyntaxImpl(source, 0);
+    return normalizeTfunSyntaxImpl(source, 0, declaresTfunMoleculeType(source));
 }
 
 // Canonical BNG2 syntax and BnglWriter emit two-argument setVolume("comp", val),
@@ -5840,6 +6420,79 @@ std::unique_ptr<ast::Model> parseModelSource(const std::string& sourceText,
     captureParameterComments(sourceText, *model);
     timer.lap("param_comments");
     return model;
+}
+
+std::string normalizeSpeciesPatternForParser(std::string_view patternText) {
+    std::string out;
+    out.reserve(patternText.size() + 16);
+    int parenDepth = 0;
+    int braceDepth = 0;
+    std::size_t i = 0;
+    while (i < patternText.size()) {
+        const char ch = patternText[i];
+        if (ch == '(') {
+            ++parenDepth;
+            out.push_back(ch);
+            ++i;
+            continue;
+        }
+        if (ch == ')') {
+            if (parenDepth > 0) --parenDepth;
+            out.push_back(ch);
+            ++i;
+            continue;
+        }
+        if (ch == '{') {
+            ++braceDepth;
+            out.push_back(ch);
+            ++i;
+            continue;
+        }
+        if (ch == '}') {
+            if (braceDepth > 0) --braceDepth;
+            out.push_back(ch);
+            ++i;
+            continue;
+        }
+        if (ch == '@' && i + 1 < patternText.size() && isIdentStart(patternText[i + 1])) {
+            out.push_back('@');
+            std::size_t j = i + 2;
+            while (j < patternText.size() && isIdentChar(patternText[j])) ++j;
+            const std::string ident(patternText.substr(i + 1, j - (i + 1)));
+            if (ident.rfind(kKeywordIdentPrefix, 0) != 0 && !tokenizesAsPlainString(ident)) {
+                out.append(kKeywordIdentPrefix);
+            }
+            out.append(ident);
+            i = j;
+            continue;
+        }
+        if (parenDepth == 0 && braceDepth == 0 && isIdentStart(ch) &&
+            (i == 0 || !isIdentChar(patternText[i - 1]))) {
+            const char prev = (i > 0) ? patternText[i - 1] : '\0';
+            std::size_t j = i + 1;
+            while (j < patternText.size() && isIdentChar(patternText[j])) ++j;
+            const std::string ident(patternText.substr(i, j - i));
+            const bool isLabel = (j < patternText.size() && patternText[j] == ':');
+            if (!isLabel && prev != '@' && prev != '~' && prev != '!' && prev != '%' &&
+                ident.rfind(kKeywordIdentPrefix, 0) != 0 && !tokenizesAsPlainString(ident)) {
+                out.append(kKeywordIdentPrefix);
+            }
+            out.append(ident);
+            i = j;
+            continue;
+        }
+        out.push_back(ch);
+        ++i;
+    }
+    return out;
+}
+
+std::string unmangleKeywordIdentifier(std::string name) {
+    return unmangleKeywordIdent(std::move(name));
+}
+
+std::string stripKeywordIdentifierPrefix(const std::string& text) {
+    return stripKeywordIdentPrefix(text);
 }
 
 std::unique_ptr<ast::Model> parseModel(const std::string& sourceText) {

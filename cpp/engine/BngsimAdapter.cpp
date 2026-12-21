@@ -526,7 +526,9 @@ std::vector<std::pair<int, double>> compileBngsimObservableEntries(
             break;
         }
 
-        antlr4::ANTLRInputStream input(cleanPattern);
+        const std::string normalizedPattern =
+            bng::parser::normalizeSpeciesPatternForParser(cleanPattern);
+        antlr4::ANTLRInputStream input(normalizedPattern);
         BNGLexer lexer(&input);
         antlr4::CommonTokenStream tokens(&lexer);
         BNGParser parser(&tokens);

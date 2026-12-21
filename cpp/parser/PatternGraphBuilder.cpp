@@ -374,7 +374,8 @@ bool isSpeciesCompartmentPrefix(BNGParser::Species_defContext* ctx) {
 std::optional<ParsedSpeciesPattern> parseSpeciesPattern(
     const std::string& text, ast::Model& model,
     const SpeciesPatternParseOptions& options) {
-    antlr4::ANTLRInputStream input(text);
+    const std::string normalizedText = normalizeSpeciesPatternForParser(text);
+    antlr4::ANTLRInputStream input(normalizedText);
     BNGLexer lexer(&input);
     if (!options.reportSyntaxErrors) lexer.removeErrorListeners();
     antlr4::CommonTokenStream tokens(&lexer);
@@ -395,7 +396,8 @@ std::optional<ParsedSpeciesPattern> parseSpeciesPattern(
 
 std::optional<ObservablePatternSyntax> parseObservablePatternSyntax(
     const std::string& text, ast::Model& model) {
-    antlr4::ANTLRInputStream input(text);
+    const std::string normalizedText = normalizeSpeciesPatternForParser(text);
+    antlr4::ANTLRInputStream input(normalizedText);
     BNGLexer lexer(&input);
     antlr4::CommonTokenStream tokens(&lexer);
     BNGParser parser(&tokens);
@@ -410,7 +412,7 @@ std::optional<ObservablePatternSyntax> parseObservablePatternSyntax(
             extractSpeciesCompartment(species),
             isSpeciesCompartmentPrefix(species)};
     }
-    if (pattern->STRING() != nullptr) syntax.moleculeName = pattern->STRING()->getText();
+    if (pattern->STRING() != nullptr) syntax.moleculeName = unmangleKeywordIdentifier(pattern->STRING()->getText());
     if (pattern->INT() != nullptr) syntax.quantity = pattern->INT()->getText();
     if (pattern->EQUALS() != nullptr) syntax.relation = "==";
     else if (pattern->NOT_EQUALS() != nullptr) syntax.relation = "!=";

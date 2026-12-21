@@ -5,6 +5,7 @@
 #include <optional>
 #include <stdexcept>
 #include <string>
+#include <string_view>
 #include <utility>
 #include <vector>
 
@@ -43,6 +44,15 @@ std::unique_ptr<ast::Model> parseModel(const std::string& sourceText);
 
 /// Normalize legacy BNGL spellings before the generated parser sees them.
 std::string normalizeBNGLSource(const std::string& sourceText);
+
+/// Normalize a standalone BNGL species/observable pattern so keyword-named
+/// molecules and compartments tokenize as STRING for direct `species_def()` /
+/// `observable_pattern()` re-parses.
+std::string normalizeSpeciesPatternForParser(std::string_view patternText);
+
+/// Remove the internal keyword-mangling prefix from an identifier or pattern.
+std::string unmangleKeywordIdentifier(std::string name);
+std::string stripKeywordIdentifierPrefix(const std::string& text);
 
 /// Parse a BNGL model from a file path.
 std::unique_ptr<ast::Model> parseModelFromFile(const std::string& filePath);
