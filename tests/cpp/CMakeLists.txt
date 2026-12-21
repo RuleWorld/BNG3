@@ -212,6 +212,8 @@ target_link_libraries(test_gpu_batch_ssa_backend PRIVATE
     Catch2::Catch2WithMain
     Catch2::Catch2
     bng_engine
+    bng_parser
+    bng_nfnext
 )
 catch_discover_tests(test_gpu_batch_ssa_backend)
 

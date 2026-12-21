@@ -30,11 +30,6 @@ NullState* sharedNullState() {
     return &instance;
 }
 
-NullState* sharedNullState() {
-    static NullState instance(NULL_STATE_TYPE);
-    return &instance;
-}
-
 } // namespace
 
 

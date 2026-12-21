@@ -11,8 +11,10 @@
 #include <cstdint>
 #include <cstring>
 #include <limits>
+#include <mutex>
 #include <stdexcept>
 #include <string>
+#include <tuple>
 #include <vector>
 
 namespace bng::engine::detail {
@@ -117,6 +119,42 @@ void scheduleForState(
     rngStates[index] = rng.state;
 }
 
+inline bool unaryEarlier(
+    uint a,
+    uint b,
+    uint particleBase,
+    device const float* nextTimes)
+{
+    const float ta = nextTimes[particleBase + a];
+    const float tb = nextTimes[particleBase + b];
+    return (ta < tb) || (ta == tb && a < b);
+}
+
+void unarySiftDown(
+    uint i,
+    uint n,
+    uint particleBase,
+    device uint* heap,
+    device const float* nextTimes)
+{
+    const uint val = heap[particleBase + i];
+    for (;;) {
+        const uint left = 2u * i + 1u;
+        if (left >= n) break;
+        uint best = left;
+        const uint right = left + 1u;
+        if (right < n &&
+            unaryEarlier(heap[particleBase + right], heap[particleBase + left], particleBase, nextTimes)) {
+            best = right;
+        }
+        const uint bestVal = heap[particleBase + best];
+        if (!unaryEarlier(bestVal, val, particleBase, nextTimes)) break;
+        heap[particleBase + i] = bestVal;
+        i = best;
+    }
+    heap[particleBase + i] = val;
+}
+
 kernel void nfnext_unary_state_batch(
     constant SimParams& params [[buffer(0)]],
     constant uint* transitionOffsets [[buffer(1)]],
@@ -133,15 +171,18 @@ kernel void nfnext_unary_state_batch(
     device int* nextDestinations [[buffer(12)]],
     device ulong* rngStates [[buffer(13)]],
     device ulong* rngIncrements [[buffer(14)]],
+    device uint* eventHeap [[buffer(15)]],
     uint trajectory [[thread_position_in_grid]])
 {
     if (trajectory >= params.batchSize) return;
     const uint particleBase = trajectory * params.numParticles;
-    for (uint particle = 0; particle < params.numParticles; ++particle) {
+    const uint nParticles = params.numParticles;
+    for (uint particle = 0; particle < nParticles; ++particle) {
         const uint index = particleBase + particle;
         particleStates[index] = initialStates[particle];
+        eventHeap[index] = particle;
         PCG32 rng;
-        const ulong stream = (ulong)trajectory * (ulong)params.numParticles + (ulong)particle;
+        const ulong stream = (ulong)trajectory * (ulong)nParticles + (ulong)particle;
         const ulong key = params.baseSeed + stream * 2ULL;
         rng.init(splitmix64(key), splitmix64(key + 1ULL));
         rngStates[index] = rng.state;
@@ -150,37 +191,41 @@ kernel void nfnext_unary_state_batch(
                          transitionOffsets, transitionDestinations, transitionRates,
                          nextTimes, nextDestinations, rngStates, rngIncrements);
     }
+    // Build O(N) binary min-heap keyed by (nextTime, particle) for bit-exact tie-breaking.
+    if (nParticles > 1u) {
+        for (int i = (int)(nParticles / 2u) - 1; i >= 0; --i) {
+            unarySiftDown((uint)i, nParticles, particleBase, eventHeap, nextTimes);
+        }
+    }
 
     ulong events = 0ULL;
     for (uint output = 0; output < params.numOutputs; ++output) {
         const float sampleTime = sampleTimes[output];
-        for (;;) {
-            float earliest = INFINITY;
-            int selected = -1;
-            for (uint particle = 0; particle < params.numParticles; ++particle) {
-                const uint index = particleBase + particle;
-                if (nextTimes[index] < earliest) {
-                    earliest = nextTimes[index];
-                    selected = (int)particle;
+        if (nParticles > 0u) {
+            for (;;) {
+                const uint selected = eventHeap[particleBase];
+                const uint index = particleBase + selected;
+                const float earliest = nextTimes[index];
+                if (!isfinite(earliest) || earliest > sampleTime) break;
+                if (events >= (ulong)params.maxEvents) {
+                    errorFlags[trajectory] = 1U;
+                    eventCounts[trajectory] = events;
+                    return;
+                }
+                particleStates[index] = nextDestinations[index];
+                ++events;
+                scheduleForState(index, particleStates[index], earliest, params,
+                                 transitionOffsets, transitionDestinations, transitionRates,
+                                 nextTimes, nextDestinations, rngStates, rngIncrements);
+                if (nParticles > 1u) {
+                    unarySiftDown(0u, nParticles, particleBase, eventHeap, nextTimes);
                 }
             }
-            if (selected < 0 || earliest > sampleTime) break;
-            if (events >= (ulong)params.maxEvents) {
-                errorFlags[trajectory] = 1U;
-                eventCounts[trajectory] = events;
-                return;
-            }
-            const uint index = particleBase + (uint)selected;
-            particleStates[index] = nextDestinations[index];
-            ++events;
-            scheduleForState(index, particleStates[index], earliest, params,
-                             transitionOffsets, transitionDestinations, transitionRates,
-                             nextTimes, nextDestinations, rngStates, rngIncrements);
         }
         for (uint observable = 0; observable < params.numObservables; ++observable) {
             uint count = 0U;
             const int targetState = observableStates[observable];
-            for (uint particle = 0; particle < params.numParticles; ++particle) {
+            for (uint particle = 0; particle < nParticles; ++particle) {
                 const int state = particleStates[particleBase + particle];
                 if (targetState < 0 || state == targetState) ++count;
             }
@@ -276,6 +321,85 @@ ObjCOwned<id<MTLBuffer>> makeBuffer(id<MTLDevice> device, const void* data,
         [device newBufferWithBytes:data length:allocated options:MTLResourceStorageModeShared]);
 }
 
+ObjCOwned<id<MTLBuffer>> makePrivateBuffer(id<MTLDevice> device, std::size_t bytes) {
+    const std::size_t allocated = bytes == 0 ? sizeof(std::uint32_t) : bytes;
+    return ObjCOwned<id<MTLBuffer>>(
+        [device newBufferWithLength:allocated options:MTLResourceStorageModePrivate]);
+}
+
+struct MetalRuntimeCache {
+    std::mutex mu;
+    ObjCOwned<id<MTLDevice>> device;
+    ObjCOwned<id<MTLCommandQueue>> queue;
+    ObjCOwned<id<MTLComputePipelineState>> unaryPipeline;
+    ObjCOwned<id<MTLComputePipelineState>> graphPipeline;
+
+    void ensureDeviceLocked() {
+        if (!device) {
+            device.reset(MTLCreateSystemDefaultDevice());
+            if (!device) throw std::runtime_error("NFnext Metal backend: no Metal device available");
+        }
+        if (!queue) {
+            queue.reset([device.get() newCommandQueue]);
+            if (!queue) throw std::runtime_error("NFnext Metal backend: failed to create command queue");
+        }
+    }
+
+    id<MTLComputePipelineState> compilePipelineLocked(const char* shaderSource,
+                                                      NSString* fnName,
+                                                      const char* label) {
+        NSError* error = nil;
+        NSString* source = [NSString stringWithUTF8String:shaderSource];
+        ObjCOwned<MTLCompileOptions*> compileOpts = makeSafeCompileOptions();
+        ObjCOwned<id<MTLLibrary>> library(
+            [device.get() newLibraryWithSource:source options:compileOpts.get() error:&error]);
+        if (!library) {
+            const std::string detail = error ? [[error localizedDescription] UTF8String] : "unknown shader compiler error";
+            throw std::runtime_error(std::string(label) + ": shader compile failed: " + detail);
+        }
+        ObjCOwned<id<MTLFunction>> function([library.get() newFunctionWithName:fnName]);
+        if (!function) throw std::runtime_error(std::string(label) + ": kernel entry point is missing");
+        id<MTLComputePipelineState> pipe =
+            [device.get() newComputePipelineStateWithFunction:function.get() error:&error];
+        if (!pipe) {
+            const std::string detail = error ? [[error localizedDescription] UTF8String] : "unknown pipeline error";
+            throw std::runtime_error(std::string(label) + ": pipeline creation failed: " + detail);
+        }
+        return pipe;
+    }
+
+    void getUnary(id<MTLDevice>& outDev, id<MTLCommandQueue>& outQueue,
+                  id<MTLComputePipelineState>& outPipe) {
+        std::lock_guard<std::mutex> lock(mu);
+        ensureDeviceLocked();
+        if (!unaryPipeline) {
+            unaryPipeline.reset(compilePipelineLocked(
+                kNfnextUnaryStateShader, @"nfnext_unary_state_batch", "NFnext Metal backend"));
+        }
+        outDev = device.get();
+        outQueue = queue.get();
+        outPipe = unaryPipeline.get();
+    }
+
+    void getGraph(id<MTLDevice>& outDev, id<MTLCommandQueue>& outQueue,
+                  id<MTLComputePipelineState>& outPipe, const char* graphShader) {
+        std::lock_guard<std::mutex> lock(mu);
+        ensureDeviceLocked();
+        if (!graphPipeline) {
+            graphPipeline.reset(compilePipelineLocked(
+                graphShader, @"nfnext_graph_batch", "NFnext Metal graph backend"));
+        }
+        outDev = device.get();
+        outQueue = queue.get();
+        outPipe = graphPipeline.get();
+    }
+};
+
+MetalRuntimeCache& metalRuntimeCache() {
+    static MetalRuntimeCache cache;
+    return cache;
+}
+
 } // namespace
 
 NfnextMetalOutput simulateNfnextUnaryStateMetal(
@@ -318,68 +442,46 @@ NfnextMetalOutput simulateNfnextUnaryStateMetal(
     params.baseSeed = request.seed;
 
     @autoreleasepool {
-        ObjCOwned<id<MTLDevice>> device(MTLCreateSystemDefaultDevice());
-        if (!device) throw std::runtime_error("NFnext Metal backend: no Metal device available");
-        ObjCOwned<id<MTLCommandQueue>> queue([device.get() newCommandQueue]);
-        if (!queue) throw std::runtime_error("NFnext Metal backend: failed to create command queue");
+        id<MTLDevice> device = nil;
+        id<MTLCommandQueue> queue = nil;
+        id<MTLComputePipelineState> pipeline = nil;
+        metalRuntimeCache().getUnary(device, queue, pipeline);
 
-        NSError* error = nil;
-        NSString* source = [NSString stringWithUTF8String:kNfnextUnaryStateShader];
-        ObjCOwned<MTLCompileOptions*> compileOpts = makeSafeCompileOptions();
-        ObjCOwned<id<MTLLibrary>> library(
-            [device.get() newLibraryWithSource:source options:compileOpts.get() error:&error]);
-        if (!library) {
-            const std::string detail = error ? [[error localizedDescription] UTF8String] : "unknown shader compiler error";
-            throw std::runtime_error("NFnext Metal backend: shader compile failed: " + detail);
-        }
-        ObjCOwned<id<MTLFunction>> function(
-            [library.get() newFunctionWithName:@"nfnext_unary_state_batch"]);
-        if (!function) throw std::runtime_error("NFnext Metal backend: kernel entry point is missing");
-        ObjCOwned<id<MTLComputePipelineState>> pipeline(
-            [device.get() newComputePipelineStateWithFunction:function.get() error:&error]);
-        if (!pipeline) {
-            const std::string detail = error ? [[error localizedDescription] UTF8String] : "unknown pipeline error";
-            throw std::runtime_error("NFnext Metal backend: pipeline creation failed: " + detail);
-        }
-
-        auto paramsBuffer = makeBuffer(device.get(), &params, sizeof(params));
-        auto offsetsBuffer = makeBuffer(device.get(), plan.transitionOffsets.data(),
+        auto paramsBuffer = makeBuffer(device, &params, sizeof(params));
+        auto offsetsBuffer = makeBuffer(device, plan.transitionOffsets.data(),
                                         checkedBytes(plan.transitionOffsets.size(), sizeof(std::uint32_t)));
-        auto destinationsBuffer = makeBuffer(device.get(), plan.transitionDestinations.data(),
+        auto destinationsBuffer = makeBuffer(device, plan.transitionDestinations.data(),
                                              checkedBytes(plan.transitionDestinations.size(), sizeof(std::int32_t)));
-        auto ratesBuffer = makeBuffer(device.get(), plan.transitionRates.data(),
+        auto ratesBuffer = makeBuffer(device, plan.transitionRates.data(),
                                       checkedBytes(plan.transitionRates.size(), sizeof(float)));
-        auto initialBuffer = makeBuffer(device.get(), plan.initialStates.data(), stateBytes / request.batchSize);
-        auto observableStatesBuffer = makeBuffer(device.get(), plan.observableStates.data(),
+        auto initialBuffer = makeBuffer(device, plan.initialStates.data(), stateBytes / request.batchSize);
+        auto observableStatesBuffer = makeBuffer(device, plan.observableStates.data(),
                                                  checkedBytes(plan.observableStates.size(), sizeof(std::int32_t)));
-        auto timesBuffer = makeBuffer(device.get(), sampleTimes.data(), timeBytes);
-        auto statesBuffer = makeBuffer(device.get(), nullptr, stateBytes);
-        auto outputBuffer = makeBuffer(device.get(), nullptr, outputBytes);
-        auto eventsBuffer = makeBuffer(device.get(), nullptr, eventBytes);
-        auto flagsBuffer = makeBuffer(device.get(), nullptr, flagBytes);
-        auto nextTimesBuffer = makeBuffer(
-            device.get(), nullptr, checkedBytes(particleSlots, sizeof(float)));
-        auto nextDestinationsBuffer = makeBuffer(
-            device.get(), nullptr, checkedBytes(particleSlots, sizeof(std::int32_t)));
-        auto rngStatesBuffer = makeBuffer(
-            device.get(), nullptr, checkedBytes(particleSlots, sizeof(std::uint64_t)));
-        auto rngIncrementsBuffer = makeBuffer(
-            device.get(), nullptr, checkedBytes(particleSlots, sizeof(std::uint64_t)));
+        auto timesBuffer = makeBuffer(device, sampleTimes.data(), timeBytes);
+        auto statesBuffer = makePrivateBuffer(device, stateBytes);
+        auto outputBuffer = makeBuffer(device, nullptr, outputBytes);
+        auto eventsBuffer = makeBuffer(device, nullptr, eventBytes);
+        auto flagsBuffer = makeBuffer(device, nullptr, flagBytes);
+        auto nextTimesBuffer = makePrivateBuffer(device, checkedBytes(particleSlots, sizeof(float)));
+        auto nextDestinationsBuffer = makePrivateBuffer(device, checkedBytes(particleSlots, sizeof(std::int32_t)));
+        auto rngStatesBuffer = makePrivateBuffer(device, checkedBytes(particleSlots, sizeof(std::uint64_t)));
+        auto rngIncrementsBuffer = makePrivateBuffer(device, checkedBytes(particleSlots, sizeof(std::uint64_t)));
+        auto heapBuffer = makePrivateBuffer(device, checkedBytes(particleSlots, sizeof(std::uint32_t)));
         if (!paramsBuffer || !offsetsBuffer || !destinationsBuffer || !ratesBuffer ||
             !initialBuffer || !observableStatesBuffer || !timesBuffer || !statesBuffer ||
             !outputBuffer || !eventsBuffer || !flagsBuffer || !nextTimesBuffer ||
-            !nextDestinationsBuffer || !rngStatesBuffer || !rngIncrementsBuffer) {
+            !nextDestinationsBuffer || !rngStatesBuffer || !rngIncrementsBuffer || !heapBuffer) {
             throw std::runtime_error("NFnext Metal backend: failed to allocate device buffers");
         }
         std::memset([flagsBuffer.get() contents], 0, flagBytes);
         const auto setupEnd = std::chrono::steady_clock::now();
 
         const auto dispatchStart = std::chrono::steady_clock::now();
-        id<MTLCommandBuffer> command = [queue.get() commandBuffer];
+        id<MTLCommandBuffer> command = [queue commandBuffer];
         if (!command) throw std::runtime_error("NFnext Metal backend: failed to create command buffer");
         id<MTLComputeCommandEncoder> encoder = [command computeCommandEncoder];
         if (!encoder) throw std::runtime_error("NFnext Metal backend: failed to create compute encoder");
-        [encoder setComputePipelineState:pipeline.get()];
+        [encoder setComputePipelineState:pipeline];
         [encoder setBuffer:paramsBuffer.get() offset:0 atIndex:0];
         [encoder setBuffer:offsetsBuffer.get() offset:0 atIndex:1];
         [encoder setBuffer:destinationsBuffer.get() offset:0 atIndex:2];
@@ -395,8 +497,10 @@ NfnextMetalOutput simulateNfnextUnaryStateMetal(
         [encoder setBuffer:nextDestinationsBuffer.get() offset:0 atIndex:12];
         [encoder setBuffer:rngStatesBuffer.get() offset:0 atIndex:13];
         [encoder setBuffer:rngIncrementsBuffer.get() offset:0 atIndex:14];
+        [encoder setBuffer:heapBuffer.get() offset:0 atIndex:15];
         const MTLSize grid = MTLSizeMake(batchSize, 1, 1);
-        const NSUInteger groupWidth = std::min<NSUInteger>(64, pipeline.get().maxTotalThreadsPerThreadgroup);
+        const NSUInteger simdWidth = std::max<NSUInteger>(1, pipeline.threadExecutionWidth);
+        const NSUInteger groupWidth = std::min<NSUInteger>(simdWidth, std::max<NSUInteger>(1, batchSize));
         [encoder dispatchThreads:grid threadsPerThreadgroup:MTLSizeMake(groupWidth, 1, 1)];
         [encoder endEncoding];
         [command commit];
@@ -415,7 +519,7 @@ NfnextMetalOutput simulateNfnextUnaryStateMetal(
         }
 
         NfnextMetalOutput output;
-        output.device = [[device.get() name] UTF8String];
+        output.device = [[device name] UTF8String];
         output.observables.resize(outputValues);
         if (outputBytes != 0)
             std::memcpy(output.observables.data(), [outputBuffer.get() contents], outputBytes);
@@ -435,7 +539,8 @@ NfnextMetalOutput simulateNfnextUnaryStateMetal(
             timeBytes + stateBytes + outputBytes + eventBytes + flagBytes +
             checkedBytes(particleSlots, sizeof(float)) +
             checkedBytes(particleSlots, sizeof(std::int32_t)) +
-            2 * checkedBytes(particleSlots, sizeof(std::uint64_t));
+            2 * checkedBytes(particleSlots, sizeof(std::uint64_t)) +
+            checkedBytes(particleSlots, sizeof(std::uint32_t));
         output.wallTimeMs = std::chrono::duration<double, std::milli>(
             std::chrono::steady_clock::now() - wallStart).count();
         return output;
@@ -497,6 +602,9 @@ struct GraphSimParams {
     uint batchSize;
     uint maxEvents;
     ulong baseSeed;
+    ulong dynamicObsMask;
+    uint hasDynamicRules;
+    uint pad0;
 };
 
 struct GpuSiteConstraint {
@@ -666,7 +774,7 @@ void updateMatchListForMol(
     const GpuMatchListDef ml = matchLists[mlIdx];
     const uint localIdx = (uint)mol - typeOffsets[(uint)ml.anchorType];
     const uint mlBase = traj * params.totalMatchListSlots + ml.listOffset;
-    const uint cntIdx = traj * params.numMatchLists + mlIdx;
+    const uint cntIdx = mlIdx * params.batchSize + traj;
     const int pos = mlPos[mlBase + localIdx];
     if (shouldContain) {
         if (pos < 0) {
@@ -695,6 +803,8 @@ void refreshMolecule(
     int slotType,
     constant GraphSimParams& params,
     constant uint* typeOffsets,
+    constant uint* typeMlOffsets,
+    constant uint* typeMlIndices,
     constant GpuSiteConstraint* constraints,
     constant GpuMatchListDef* matchLists,
     device const char* alive,
@@ -706,9 +816,20 @@ void refreshMolecule(
     device int* mlPos,
     device uint* mlCounts)
 {
-    for (uint mlIdx = 0; mlIdx < params.numMatchLists; ++mlIdx) {
+    const uint mlBegin = typeMlOffsets[(uint)slotType];
+    const uint mlEnd = typeMlOffsets[(uint)slotType + 1u];
+    if (mlBegin >= mlEnd) return;
+    if (alive[pBase + (uint)mol] == 0) {
+        for (uint k = mlBegin; k < mlEnd; ++k) {
+            updateMatchListForMol(
+                traj, params, typeMlIndices[k], mol, false, typeOffsets, matchLists,
+                mlItems, mlPos, mlCounts);
+        }
+        return;
+    }
+    for (uint k = mlBegin; k < mlEnd; ++k) {
+        const uint mlIdx = typeMlIndices[k];
         const GpuMatchListDef ml = matchLists[mlIdx];
-        if (ml.anchorType != slotType) continue;
         const bool ok = particleMatchesList(
             pBase, params.maxSites, mol, ml, constraints,
             alive, molType, siteState, siteBondMol, siteBondSite);
@@ -852,7 +973,7 @@ bool areInSameComplex(
     if (mA == mB) return true;
     if (mA < 0 || mB < 0) return false;
     const uint scA = typeSiteCounts[(uint)molType[pBase + (uint)mA]];
-    bool hasAnyBond = false;
+    uint degA = 0u;
     for (uint s = 0u; s < scA; ++s) {
         if ((mA == ignoreMolA && (int)s == ignoreSiteA) ||
             (mA == ignoreMolB && (int)s == ignoreSiteB)) {
@@ -860,9 +981,26 @@ bool areInSameComplex(
         }
         const int p = siteBondMol[(pBase + (uint)mA) * maxSites + s];
         if (p == mB) return true;
-        if (p >= 0 && alive[pBase + (uint)p] != 0) hasAnyBond = true;
+        if (p >= 0 && alive[pBase + (uint)p] != 0) ++degA;
     }
-    if (!hasAnyBond) return false;
+    if (degA == 0u) return false;
+    const uint scB = typeSiteCounts[(uint)molType[pBase + (uint)mB]];
+    uint degB = 0u;
+    for (uint s = 0u; s < scB; ++s) {
+        if ((mB == ignoreMolA && (int)s == ignoreSiteA) ||
+            (mB == ignoreMolB && (int)s == ignoreSiteB)) {
+            continue;
+        }
+        const int p = siteBondMol[(pBase + (uint)mB) * maxSites + s];
+        if (p == mA) return true;
+        if (p >= 0 && alive[pBase + (uint)p] != 0) ++degB;
+    }
+    if (degB == 0u) return false;
+    if (degB < degA) {
+        const int tmp = mA;
+        mA = mB;
+        mB = tmp;
+    }
     if (++bfsEpoch == 0u) {
         for (uint zi = 0u; zi < totalCapacity; ++zi) bfsMark[zi] = 0u;
         bfsEpoch = 1u;
@@ -895,13 +1033,17 @@ bool areInSameComplex(
 }
 
 float evalObservable(
+    uint trajectory,
     uint pBase,
     uint obsIdx,
     constant GraphSimParams& params,
     constant uint* typeOffsets,
     constant uint* typeCaps,
-    thread const uint* typeHighWater,
+    device const uint* typeHighWater,
     constant uint* typeSiteCounts,
+    constant uint* obsDirectMl,
+    constant uint* obsDirectWeight,
+    device const uint* mlCounts,
     constant GpuSiteConstraint* constraints,
     constant GpuObsPatternNode* obsNodes,
     constant GpuObsPatternBond* obsBonds,
@@ -917,6 +1059,10 @@ float evalObservable(
     thread uint& bfsEpoch,
     thread bool& bfsOverflow)
 {
+    const uint directMl = obsDirectMl[obsIdx];
+    if (directMl != 0xFFFFFFFFu) {
+        return (float)(mlCounts[directMl * params.batchSize + trajectory] * obsDirectWeight[obsIdx]);
+    }
     const GpuObsDef obs = observables[obsIdx];
     uint total = 0u;
     if (obs.isSpecies == 0u) {
@@ -924,7 +1070,7 @@ float evalObservable(
             const GpuObsTermDef term = obsTerms[obs.termOffset + ti];
             const uint t0 = (uint)obsNodes[term.nodeOffset].molType;
             const uint start = typeOffsets[t0];
-            const uint end = start + ((t0 < 256u) ? typeHighWater[t0] : typeCaps[t0]);
+            const uint end = start + typeHighWater[t0 * params.batchSize + trajectory];
             uint matches = 0u;
             for (uint m = start; m < end; ++m) {
                 if (matchObsTermFromRoot(pBase, params.maxSites, (int)m, term,
@@ -942,7 +1088,7 @@ float evalObservable(
         // that has at least one substructure match in the complex.
         for (uint t = 0u; t < params.numTypes; ++t) {
             const uint tStart = typeOffsets[t];
-            const uint tEnd = tStart + ((t < 256u) ? typeHighWater[t] : typeCaps[t]);
+            const uint tEnd = tStart + typeHighWater[t * params.batchSize + trajectory];
             for (uint m = tStart; m < tEnd; ++m) {
                 if (alive[pBase + m] == 0) continue;
                 if (++bfsEpoch == 0u) {
@@ -1005,7 +1151,9 @@ float evalVm(
     uint vmOffset,
     uint vmLen,
     constant GpuVmInstr* vmCode,
-    thread const float* obsValues,
+    device const uint* obsValuesBits,
+    uint batchSize,
+    uint trajectory,
     thread bool& ok)
 {
     float stack[32];
@@ -1019,7 +1167,7 @@ float evalVm(
             stack[top++] = ins.value;
         } else if (op == 1u) {
             if (top >= 32u || ins.index >= 64u) { ok = false; return 0.0f; }
-            stack[top++] = obsValues[ins.index];
+            stack[top++] = as_type<float>(obsValuesBits[ins.index * batchSize + trajectory]);
         } else if (op == 2u) {
             if (top < 2u) { ok = false; return 0.0f; }
             float b = stack[--top]; stack[top - 1u] += b;
@@ -1131,6 +1279,32 @@ void addTouched(device int* touchedBuf, device uint* touchedMark, uint touchedEp
     }
 }
 
+inline float computeStaticRuleProp(
+    uint trajectory,
+    uint batchSize,
+    GpuGraphRule rule,
+    device const uint* mlCounts)
+{
+    const uint c0 = mlCounts[rule.matchList0 * batchSize + trajectory];
+    if (c0 == 0u) return 0.0f;
+    float countF = 0.0f;
+    if (rule.isTwoComponent == 0u) {
+        countF = (float)c0;
+    } else if (rule.isInterchangeable != 0u) {
+        if (c0 <= 1u) return 0.0f;
+        countF = 0.5f * (float)c0 * (float)(c0 - 1u);
+    } else {
+        const uint c1 = mlCounts[rule.matchList1 * batchSize + trajectory];
+        if (c1 == 0u) return 0.0f;
+        countF = (float)c0 * (float)c1;
+    }
+    if ((rule.pad0 & 0x04u) != 0u) {
+        countF *= 0.5f;
+    }
+    if (!(countF > 0.0f)) return 0.0f;
+    return (rule.isTotalRate != 0u) ? rule.rate : (rule.rate * countF);
+}
+
 kernel void nfnext_graph_batch(
     constant GraphSimParams& params [[buffer(0)]],
     constant uint* typeMeta [[buffer(1)]],
@@ -1170,32 +1344,38 @@ kernel void nfnext_graph_batch(
     constant uint* typeOffsets = typeMeta;
     constant uint* typeCaps = typeMeta + params.numTypes;
     constant uint* typeSiteCounts = typeMeta + params.numTypes * 2u;
+    constant uint* typeMlOffsets = typeMeta + params.numTypes * 3u;
+    constant uint* typeMlIndices = typeMlOffsets + (params.numTypes + 1u);
+    constant uint* obsDirectMl = typeMlIndices + params.numMatchLists;
+    constant uint* obsDirectWeight = obsDirectMl + params.numObservables;
 
+    const uint batchSize = params.batchSize;
     const uint pBase = trajectory * params.totalCapacity;
     const uint sBase = pBase * params.maxSites;
     device int* bfsQ = scratchQueue + pBase * 2u;
     device int* touchedBuf = bfsQ + params.totalCapacity;
     device uint* bfsMark = scratchMark + pBase * 2u;
     device uint* touchedMark = bfsMark + params.totalCapacity;
+    device uint* typeHighWater = scratchMark + batchSize * params.totalCapacity * 2u;
+    device uint* typeLiveCount = typeHighWater + params.numTypes * batchSize;
+    device uint* rulePropsBits = typeLiveCount + params.numTypes * batchSize;
+    device uint* obsValuesBits = rulePropsBits + params.numRules * batchSize;
     uint bfsEpoch = 0u;
     uint touchedEpoch = 0u;
 
-    uint typeHighWater[256];
     const uint mlBaseAll = trajectory * params.totalMatchListSlots;
     for (uint mlIdx = 0; mlIdx < params.numMatchLists; ++mlIdx) {
-        mlCounts[trajectory * params.numMatchLists + mlIdx] = 0u;
+        mlCounts[mlIdx * batchSize + trajectory] = 0u;
     }
     for (uint t = 0u; t < params.numTypes; ++t) {
         const uint start = typeOffsets[t];
         const uint cap = typeCaps[t];
-        uint hw = cap;
-        if (t < 256u) {
-            hw = 0u;
-            while (hw < cap && initAlive[start + hw] != 0) {
-                ++hw;
-            }
-            typeHighWater[t] = hw;
+        uint hw = 0u;
+        while (hw < cap && initAlive[start + hw] != 0) {
+            ++hw;
         }
+        typeHighWater[t * batchSize + trajectory] = hw;
+        typeLiveCount[t * batchSize + trajectory] = hw;
         for (uint k = 0u; k < hw; ++k) {
             const uint m = start + k;
             alive[pBase + m] = initAlive[m];
@@ -1209,9 +1389,10 @@ kernel void nfnext_graph_batch(
                 siteBondSite[sBase + idx] = initSiteBondSite[idx];
             }
         }
-        for (uint mlIdx = 0u; mlIdx < params.numMatchLists; ++mlIdx) {
-            const GpuMatchListDef ml = matchLists[mlIdx];
-            if (ml.anchorType != (int)t) continue;
+        const uint mlBegin = typeMlOffsets[t];
+        const uint mlEnd = typeMlOffsets[t + 1u];
+        for (uint ki = mlBegin; ki < mlEnd; ++ki) {
+            const GpuMatchListDef ml = matchLists[typeMlIndices[ki]];
             const uint mlBase = mlBaseAll + ml.listOffset;
             for (uint k = 0u; k < hw; ++k) {
                 mlPos[mlBase + k] = -1;
@@ -1220,10 +1401,11 @@ kernel void nfnext_graph_batch(
     }
     for (uint t = 0u; t < params.numTypes; ++t) {
         const uint start = typeOffsets[t];
-        const uint hw = (t < 256u) ? typeHighWater[t] : typeCaps[t];
+        const uint hw = typeHighWater[t * batchSize + trajectory];
         for (uint m = start; m < start + hw; ++m) {
             if (alive[pBase + m] == 0) continue;
             refreshMolecule(trajectory, pBase, (int)m, (int)t, params, typeOffsets,
+                            typeMlOffsets, typeMlIndices,
                             constraints, matchLists, alive, molType, siteState,
                             siteBondMol, siteBondSite, mlItems, mlPos, mlCounts);
         }
@@ -1233,13 +1415,7 @@ kernel void nfnext_graph_batch(
     const ulong key = params.baseSeed + (ulong)trajectory * 2ULL;
     rng.init(splitmix64(key), splitmix64(key + 1ULL));
 
-    bool hasDynamicRules = false;
-    for (uint r = 0; r < params.numRules; ++r) {
-        if (rules[r].isDynamicRate != 0u) { hasDynamicRules = true; break; }
-    }
-
-    float ruleProps[256];
-    float obsValues[64];
+    const bool hasDynamicRules = (params.hasDynamicRules != 0u);
     ulong events = 0ULL;
     ulong nullEvents = 0ULL;
     const ulong maxNullEvents = max((ulong)params.maxEvents * 8ULL, 64ULL);
@@ -1255,12 +1431,22 @@ kernel void nfnext_graph_batch(
                 t_lo = 0.0f;
                 break;
             }
-            if (hasDynamicRules) {
-                for (uint oi = 0; oi < params.numObservables && oi < 64u; ++oi) {
+            float total = 0.0f;
+            if (!hasDynamicRules) {
+                for (uint r = 0; r < params.numRules; ++r) {
+                    total += computeStaticRuleProp(trajectory, batchSize, rules[r], mlCounts);
+                }
+            } else {
+                ulong mask = params.dynamicObsMask;
+                while (mask != 0ULL) {
+                    const uint oi = (uint)ctz(mask);
+                    mask &= (mask - 1ULL);
+                    if (oi >= params.numObservables) break;
                     bool bfsOverflow = false;
-                    obsValues[oi] = evalObservable(
-                        pBase, oi, params, typeOffsets, typeCaps, typeHighWater,
-                        typeSiteCounts, constraints, obsNodes, obsBonds, obsTerms,
+                    const float obsVal = evalObservable(
+                        trajectory, pBase, oi, params, typeOffsets, typeCaps, typeHighWater,
+                        typeSiteCounts, obsDirectMl, obsDirectWeight, mlCounts,
+                        constraints, obsNodes, obsBonds, obsTerms,
                         observables, alive, molType, siteState, siteBondMol,
                         siteBondSite, bfsQ, bfsMark, bfsEpoch, bfsOverflow);
                     if (bfsOverflow) {
@@ -1268,43 +1454,42 @@ kernel void nfnext_graph_batch(
                         eventCounts[trajectory] = events;
                         return;
                     }
+                    obsValuesBits[oi * batchSize + trajectory] = as_type<uint>(obsVal);
                 }
-            }
-            float total = 0.0f;
-            for (uint r = 0; r < params.numRules; ++r) {
-                const GpuGraphRule rule = rules[r];
-                const uint c0 = mlCounts[trajectory * params.numMatchLists + rule.matchList0];
-                float countF = 0.0f;
-                if (rule.isTwoComponent == 0u) {
-                    countF = (float)c0;
-                } else if (rule.isInterchangeable != 0u) {
-                    countF = (c0 > 1u) ? (0.5f * (float)c0 * (float)(c0 - 1u)) : 0.0f;
-                } else {
-                    const uint c1 = mlCounts[trajectory * params.numMatchLists + rule.matchList1];
-                    countF = (float)c0 * (float)c1;
-                }
-                if ((rule.pad0 & 0x04u) != 0u) {
-                    countF *= 0.5f;
-                }
-                // NFN-BUG-04: Skip dynamic functional rate evaluation when a rule has
-                // zero reactant matches (prevents 0/0 division-by-zero crashes like Xp/Xtot).
-                if (!(countF > 0.0f)) {
-                    ruleProps[r] = 0.0f;
-                    continue;
-                }
-                float rate = rule.rate;
-                if (rule.isDynamicRate != 0u) {
-                    bool ok = true;
-                    rate = evalVm(rule.vmOffset, rule.vmLen, vmCode, obsValues, ok);
-                    if (!ok) {
-                        errorFlags[trajectory] = 3u;
-                        eventCounts[trajectory] = events;
-                        return;
+                for (uint r = 0; r < params.numRules; ++r) {
+                    const GpuGraphRule rule = rules[r];
+                    const uint c0 = mlCounts[rule.matchList0 * batchSize + trajectory];
+                    float countF = 0.0f;
+                    if (rule.isTwoComponent == 0u) {
+                        countF = (float)c0;
+                    } else if (rule.isInterchangeable != 0u) {
+                        countF = (c0 > 1u) ? (0.5f * (float)c0 * (float)(c0 - 1u)) : 0.0f;
+                    } else {
+                        const uint c1 = mlCounts[rule.matchList1 * batchSize + trajectory];
+                        countF = (float)c0 * (float)c1;
                     }
+                    if ((rule.pad0 & 0x04u) != 0u) {
+                        countF *= 0.5f;
+                    }
+                    if (!(countF > 0.0f)) {
+                        rulePropsBits[r * batchSize + trajectory] = 0u;
+                        continue;
+                    }
+                    float rate = rule.rate;
+                    if (rule.isDynamicRate != 0u) {
+                        bool ok = true;
+                        rate = evalVm(rule.vmOffset, rule.vmLen, vmCode,
+                                      obsValuesBits, batchSize, trajectory, ok);
+                        if (!ok) {
+                            errorFlags[trajectory] = 3u;
+                            eventCounts[trajectory] = events;
+                            return;
+                        }
+                    }
+                    const float prop = (rule.isTotalRate != 0u) ? rate : (rate * countF);
+                    rulePropsBits[r * batchSize + trajectory] = as_type<uint>(prop);
+                    total += prop;
                 }
-                const float prop = (rule.isTotalRate != 0u) ? rate : (rate * countF);
-                ruleProps[r] = prop;
-                total += prop;
             }
             if (!(total > 0.0f)) {
                 t_hi = targetTime;
@@ -1359,7 +1544,9 @@ kernel void nfnext_graph_batch(
             uint selectedRule = params.numRules;
             uint lastPositive = params.numRules;
             for (uint r = 0; r < params.numRules; ++r) {
-                const float prop = ruleProps[r];
+                const float prop = hasDynamicRules
+                    ? as_type<float>(rulePropsBits[r * batchSize + trajectory])
+                    : computeStaticRuleProp(trajectory, batchSize, rules[r], mlCounts);
                 if (!(prop > 0.0f)) continue;
                 lastPositive = r;
                 cum += prop;
@@ -1376,7 +1563,7 @@ kernel void nfnext_graph_batch(
             }
             const GpuGraphRule rule = rules[selectedRule];
             const GpuMatchListDef ml0 = matchLists[rule.matchList0];
-            const uint c0 = mlCounts[trajectory * params.numMatchLists + rule.matchList0];
+            const uint c0 = mlCounts[rule.matchList0 * batchSize + trajectory];
             if (c0 == 0u) {
                 if (++nullEvents >= maxNullEvents) {
                     errorFlags[trajectory] = 1u;
@@ -1392,7 +1579,7 @@ kernel void nfnext_graph_batch(
             nodes[0] = m0;
             if (rule.isTwoComponent != 0u) {
                 const GpuMatchListDef ml1 = matchLists[rule.matchList1];
-                const uint c1 = mlCounts[trajectory * params.numMatchLists + rule.matchList1];
+                const uint c1 = mlCounts[rule.matchList1 * batchSize + trajectory];
                 if (c1 == 0u) {
                     if (++nullEvents >= maxNullEvents) {
                         errorFlags[trajectory] = 1u;
@@ -1629,21 +1816,25 @@ kernel void nfnext_graph_batch(
                     const uint t = (uint)act.value;
                     const uint start = typeOffsets[t];
                     const uint cap = typeCaps[t];
-                    const uint hw = (t < 256u) ? typeHighWater[t] : cap;
+                    const uint hwIdx = t * batchSize + trajectory;
+                    const uint hw = typeHighWater[hwIdx];
+                    const uint liveCnt = typeLiveCount[hwIdx];
                     int slot = -1;
-                    for (uint cand = start; cand < start + hw; ++cand) {
-                        if (alive[pBase + cand] == 0) { slot = (int)cand; break; }
+                    if (liveCnt < hw) {
+                        for (uint cand = start; cand < start + hw; ++cand) {
+                            if (alive[pBase + cand] == 0) { slot = (int)cand; break; }
+                        }
                     }
-                    if (slot < 0 && t < 256u && hw < cap) {
+                    if (slot < 0 && hw < cap) {
                         const uint newSlot = start + hw;
-                        typeHighWater[t] = hw + 1u;
+                        typeHighWater[hwIdx] = hw + 1u;
                         bfsMark[newSlot] = 0u;
                         touchedMark[newSlot] = 0u;
-                        for (uint mlIdx = 0u; mlIdx < params.numMatchLists; ++mlIdx) {
-                            const GpuMatchListDef ml = matchLists[mlIdx];
-                            if (ml.anchorType == (int)t) {
-                                mlPos[mlBaseAll + ml.listOffset + hw] = -1;
-                            }
+                        const uint mlBegin = typeMlOffsets[t];
+                        const uint mlEnd = typeMlOffsets[t + 1u];
+                        for (uint ki = mlBegin; ki < mlEnd; ++ki) {
+                            const GpuMatchListDef ml = matchLists[typeMlIndices[ki]];
+                            mlPos[mlBaseAll + ml.listOffset + hw] = -1;
                         }
                         slot = (int)newSlot;
                     }
@@ -1653,6 +1844,7 @@ kernel void nfnext_graph_batch(
                         return;
                     }
                     alive[pBase + (uint)slot] = 1;
+                    typeLiveCount[hwIdx] = liveCnt + 1u;
                     molType[pBase + (uint)slot] = (int)t;
                     for (uint s = 0; s < params.maxSites; ++s) {
                         const uint sIdx = (pBase + (uint)slot) * params.maxSites + s;
@@ -1714,13 +1906,18 @@ kernel void nfnext_graph_batch(
                         siteBondMol[iM] = -1;
                         siteBondSite[iM] = -1;
                     }
-                    alive[pBase + (uint)m] = 0;
+                    if (alive[pBase + (uint)m] != 0) {
+                        alive[pBase + (uint)m] = 0;
+                        const uint mt = (uint)molType[pBase + (uint)m];
+                        typeLiveCount[mt * batchSize + trajectory] -= 1u;
+                    }
                 } else if (act.kind == 5u) {
                     uint dqh = 0u, dqt = 0u;
                     const int root = nodes[act.targetNode];
                     if (root >= 0 && alive[pBase + (uint)root] != 0) {
                         bfsQ[dqt++] = root;
                         alive[pBase + (uint)root] = 0;
+                        typeLiveCount[(uint)molType[pBase + (uint)root] * batchSize + trajectory] -= 1u;
                         addTouched(touchedBuf, touchedMark, touchedEpoch, params.totalCapacity,
                                    touchedCount, root, touchedOverflow);
                         while (dqh < dqt) {
@@ -1743,6 +1940,7 @@ kernel void nfnext_graph_batch(
                                             return;
                                         }
                                         alive[pBase + (uint)p] = 0;
+                                        typeLiveCount[(uint)molType[pBase + (uint)p] * batchSize + trajectory] -= 1u;
                                         bfsQ[dqt++] = p;
                                         addTouched(touchedBuf, touchedMark, touchedEpoch, params.totalCapacity,
                                                    touchedCount, p, touchedOverflow);
@@ -1758,12 +1956,12 @@ kernel void nfnext_graph_batch(
                 eventCounts[trajectory] = events;
                 return;
             }
-
             for (uint ti = 0; ti < touchedCount; ++ti) {
                 const int m = touchedBuf[ti];
-                const int st = findSlotType(m, params.numTypes, typeOffsets, typeCaps);
+                const int st = molType[pBase + (uint)m];
                 if (st >= 0) {
                     refreshMolecule(trajectory, pBase, m, st, params, typeOffsets,
+                                    typeMlOffsets, typeMlIndices,
                                     constraints, matchLists, alive, molType, siteState,
                                     siteBondMol, siteBondSite, mlItems, mlPos, mlCounts);
                 }
@@ -1774,8 +1972,9 @@ kernel void nfnext_graph_batch(
         for (uint oi = 0; oi < params.numObservables; ++oi) {
             bool bfsOverflow = false;
             const float val = evalObservable(
-                pBase, oi, params, typeOffsets, typeCaps, typeHighWater,
-                typeSiteCounts, constraints, obsNodes, obsBonds, obsTerms,
+                trajectory, pBase, oi, params, typeOffsets, typeCaps, typeHighWater,
+                typeSiteCounts, obsDirectMl, obsDirectWeight, mlCounts,
+                constraints, obsNodes, obsBonds, obsTerms,
                 observables, alive, molType, siteState, siteBondMol,
                 siteBondSite, bfsQ, bfsMark, bfsEpoch, bfsOverflow);
             if (bfsOverflow) {
@@ -1802,8 +2001,29 @@ struct GraphSimParams {
     std::uint32_t batchSize;
     std::uint32_t maxEvents;
     std::uint64_t baseSeed;
+    std::uint64_t dynamicObsMask;
+    std::uint32_t hasDynamicRules;
+    std::uint32_t pad0;
 };
-static_assert(sizeof(GraphSimParams) == 48);
+static_assert(sizeof(GraphSimParams) == 64);
+
+bool constraintsEquivalent(const std::vector<GpuSiteConstraint>& all,
+                           std::uint32_t offA, std::uint32_t cntA,
+                           std::uint32_t offB, std::uint32_t cntB) {
+    if (cntA != cntB) return false;
+    if (cntA == 0) return true;
+    auto keyOf = [](const GpuSiteConstraint& c) {
+        return std::tuple<std::uint16_t, std::uint8_t, std::int32_t>{c.site, c.kind, c.state};
+    };
+    std::vector<std::tuple<std::uint16_t, std::uint8_t, std::int32_t>> a, b;
+    a.reserve(cntA);
+    b.reserve(cntB);
+    for (std::uint32_t i = 0; i < cntA; ++i) a.push_back(keyOf(all[offA + i]));
+    for (std::uint32_t i = 0; i < cntB; ++i) b.push_back(keyOf(all[offB + i]));
+    std::sort(a.begin(), a.end());
+    std::sort(b.begin(), b.end());
+    return a == b;
+}
 
 } // namespace
 
@@ -1823,6 +2043,21 @@ NfnextDeviceOutput simulateNfnextGraphMetal(
     sampleTimes.reserve(request.sampleTimes.size());
     for (const double t : request.sampleTimes) sampleTimes.push_back(static_cast<float>(t));
 
+    // Precompute dynamic-rule observable dependency bitmask.
+    std::uint32_t hasDynamicRules = 0u;
+    std::uint64_t dynamicObsMask = 0ULL;
+    for (const auto& rule : plan.rules) {
+        if (rule.isDynamicRate != 0u) {
+            hasDynamicRules = 1u;
+            for (std::uint32_t pc = 0; pc < rule.vmLen; ++pc) {
+                const auto& ins = plan.vmCode[rule.vmOffset + pc];
+                if (ins.op == 1u && ins.index < 64u) {
+                    dynamicObsMask |= (1ULL << ins.index);
+                }
+            }
+        }
+    }
+
     GraphSimParams params{};
     params.numTypes = plan.numTypes;
     params.maxSites = plan.maxSites;
@@ -1835,75 +2070,147 @@ NfnextDeviceOutput simulateNfnextGraphMetal(
     params.batchSize = batchSize;
     params.maxEvents = static_cast<std::uint32_t>(request.maxEvents);
     params.baseSeed = request.seed;
+    params.dynamicObsMask = dynamicObsMask;
+    params.hasDynamicRules = hasDynamicRules;
+    params.pad0 = 0u;
+
+    // Precompute CSR per-type match list indices and O(1) match-list-backed observables.
+    std::vector<std::uint32_t> typeMlCounts(plan.numTypes, 0u);
+    for (const auto& ml : plan.matchLists) {
+        if (ml.anchorType >= 0 && static_cast<std::uint32_t>(ml.anchorType) < plan.numTypes) {
+            ++typeMlCounts[static_cast<std::size_t>(ml.anchorType)];
+        }
+    }
+    std::vector<std::uint32_t> typeMlOffsets(static_cast<std::size_t>(plan.numTypes) + 1u, 0u);
+    for (std::uint32_t t = 0; t < plan.numTypes; ++t) {
+        typeMlOffsets[t + 1u] = typeMlOffsets[t] + typeMlCounts[t];
+    }
+    std::vector<std::uint32_t> typeMlIndices(plan.matchLists.size(), 0u);
+    std::vector<std::uint32_t> typeMlWrite = typeMlOffsets;
+    for (std::uint32_t mlIdx = 0; mlIdx < static_cast<std::uint32_t>(plan.matchLists.size()); ++mlIdx) {
+        const auto& ml = plan.matchLists[mlIdx];
+        if (ml.anchorType >= 0 && static_cast<std::uint32_t>(ml.anchorType) < plan.numTypes) {
+            typeMlIndices[typeMlWrite[static_cast<std::size_t>(ml.anchorType)]++] = mlIdx;
+        }
+    }
+
+    std::vector<std::uint32_t> obsDirectMl(plan.observables.size(), 0xFFFFFFFFu);
+    std::vector<std::uint32_t> obsDirectWeight(plan.observables.size(), 0u);
+    for (std::size_t oi = 0; oi < plan.observables.size(); ++oi) {
+        const auto& obs = plan.observables[oi];
+        if (obs.isSpecies != 0u || obs.termCount != 1u) continue;
+        const auto& term = plan.obsTerms[obs.termOffset];
+        if (term.nodeCount == 1u && term.bondCount == 0u) {
+            const auto& n0 = plan.obsNodes[term.nodeOffset];
+            if (n0.molType < 0 || static_cast<std::uint32_t>(n0.molType) >= plan.numTypes) continue;
+            const std::uint32_t mlBegin = typeMlOffsets[static_cast<std::size_t>(n0.molType)];
+            const std::uint32_t mlEnd = typeMlOffsets[static_cast<std::size_t>(n0.molType) + 1u];
+            for (std::uint32_t k = mlBegin; k < mlEnd; ++k) {
+                const std::uint32_t mlIdx = typeMlIndices[k];
+                const auto& ml = plan.matchLists[mlIdx];
+                if (ml.partnerType < 0 &&
+                    constraintsEquivalent(plan.constraints,
+                                          ml.node0ConstraintOffset, ml.node0ConstraintCount,
+                                          n0.constraintOffset, n0.constraintCount)) {
+                    obsDirectMl[oi] = mlIdx;
+                    obsDirectWeight[oi] = term.weight;
+                    break;
+                }
+            }
+        } else if (term.nodeCount == 2u && term.bondCount == 1u) {
+            const auto& n0 = plan.obsNodes[term.nodeOffset];
+            const auto& n1 = plan.obsNodes[term.nodeOffset + 1u];
+            const auto& b = plan.obsBonds[term.bondOffset];
+            if (n0.molType < 0 || static_cast<std::uint32_t>(n0.molType) >= plan.numTypes) continue;
+            std::uint16_t s0 = 0, s1 = 0;
+            if (b.firstNode == 0u && b.secondNode == 1u) {
+                s0 = b.firstSite; s1 = b.secondSite;
+            } else if (b.firstNode == 1u && b.secondNode == 0u) {
+                s0 = b.secondSite; s1 = b.firstSite;
+            } else {
+                continue;
+            }
+            const std::uint32_t mlBegin = typeMlOffsets[static_cast<std::size_t>(n0.molType)];
+            const std::uint32_t mlEnd = typeMlOffsets[static_cast<std::size_t>(n0.molType) + 1u];
+            for (std::uint32_t k = mlBegin; k < mlEnd; ++k) {
+                const std::uint32_t mlIdx = typeMlIndices[k];
+                const auto& ml = plan.matchLists[mlIdx];
+                if (ml.partnerType == n1.molType &&
+                    ml.bondSite0 == s0 && ml.bondSite1 == s1 &&
+                    constraintsEquivalent(plan.constraints,
+                                          ml.node0ConstraintOffset, ml.node0ConstraintCount,
+                                          n0.constraintOffset, n0.constraintCount) &&
+                    constraintsEquivalent(plan.constraints,
+                                          ml.node1ConstraintOffset, ml.node1ConstraintCount,
+                                          n1.constraintOffset, n1.constraintCount)) {
+                    obsDirectMl[oi] = mlIdx;
+                    obsDirectWeight[oi] = term.weight;
+                    break;
+                }
+            }
+        }
+    }
 
     @autoreleasepool {
-        ObjCOwned<id<MTLDevice>> device(MTLCreateSystemDefaultDevice());
-        if (!device) throw std::runtime_error("NFnext Metal graph backend: no Metal device available");
-        ObjCOwned<id<MTLCommandQueue>> queue([device.get() newCommandQueue]);
-        if (!queue) throw std::runtime_error("NFnext Metal graph backend: failed to create command queue");
-
-        NSError* error = nil;
-        NSString* source = [NSString stringWithUTF8String:kNfnextGraphShader];
-        ObjCOwned<MTLCompileOptions*> compileOpts = makeSafeCompileOptions();
-        ObjCOwned<id<MTLLibrary>> library(
-            [device.get() newLibraryWithSource:source options:compileOpts.get() error:&error]);
-        if (!library) {
-            const std::string detail = error ? [[error localizedDescription] UTF8String] : "unknown shader error";
-            throw std::runtime_error("NFnext Metal graph backend: shader compile failed: " + detail);
-        }
-        ObjCOwned<id<MTLFunction>> function(
-            [library.get() newFunctionWithName:@"nfnext_graph_batch"]);
-        if (!function) throw std::runtime_error("NFnext Metal graph backend: kernel entry point missing");
-        ObjCOwned<id<MTLComputePipelineState>> pipeline(
-            [device.get() newComputePipelineStateWithFunction:function.get() error:&error]);
-        if (!pipeline) {
-            const std::string detail = error ? [[error localizedDescription] UTF8String] : "unknown pipeline error";
-            throw std::runtime_error("NFnext Metal graph backend: pipeline creation failed: " + detail);
-        }
+        id<MTLDevice> device = nil;
+        id<MTLCommandQueue> queue = nil;
+        id<MTLComputePipelineState> pipeline = nil;
+        metalRuntimeCache().getGraph(device, queue, pipeline, kNfnextGraphShader);
 
         const auto flagBytes = checkedBytes(request.batchSize, sizeof(std::uint32_t));
         const auto eventBytes = checkedBytes(request.batchSize, sizeof(std::uint64_t));
         const auto outputBytes = checkedBytes(outputValues, sizeof(float));
 
         std::vector<std::uint32_t> typeMeta;
-        typeMeta.reserve(static_cast<std::size_t>(plan.numTypes) * 3u);
+        typeMeta.reserve(static_cast<std::size_t>(plan.numTypes) * 4u + 1u +
+                         plan.matchLists.size() + plan.observables.size() * 2u);
         typeMeta.insert(typeMeta.end(), plan.typeOffsets.begin(), plan.typeOffsets.end());
         typeMeta.insert(typeMeta.end(), plan.typeCapacities.begin(), plan.typeCapacities.end());
         typeMeta.insert(typeMeta.end(), plan.typeSiteCounts.begin(), plan.typeSiteCounts.end());
+        typeMeta.insert(typeMeta.end(), typeMlOffsets.begin(), typeMlOffsets.end());
+        typeMeta.insert(typeMeta.end(), typeMlIndices.begin(), typeMlIndices.end());
+        typeMeta.insert(typeMeta.end(), obsDirectMl.begin(), obsDirectMl.end());
+        typeMeta.insert(typeMeta.end(), obsDirectWeight.begin(), obsDirectWeight.end());
+
         const std::size_t scratchSlots = checkedBytes(totalParticleSlots, 2u);
+        std::size_t markTotalUints = scratchSlots + checkedBytes(request.batchSize, static_cast<std::size_t>(plan.numTypes) * 2u);
+        if (hasDynamicRules != 0u) {
+            markTotalUints += checkedBytes(request.batchSize, plan.rules.size());
+            markTotalUints += checkedBytes(request.batchSize, plan.observables.size());
+        }
 
         ObjCOwned<id<MTLBuffer>> allBuffers[31] = {
-            makeBuffer(device.get(), &params, sizeof(params)),
-            makeBuffer(device.get(), typeMeta.data(), checkedBytes(typeMeta.size(), sizeof(std::uint32_t))),
-            makeBuffer(device.get(), nullptr, checkedBytes(scratchSlots, sizeof(std::int32_t))),
-            makeBuffer(device.get(), nullptr, checkedBytes(scratchSlots, sizeof(std::uint32_t))),
-            makeBuffer(device.get(), plan.initAlive.data(), checkedBytes(plan.initAlive.size(), sizeof(std::int8_t))),
-            makeBuffer(device.get(), plan.initMolType.data(), checkedBytes(plan.initMolType.size(), sizeof(std::int32_t))),
-            makeBuffer(device.get(), plan.initSiteState.data(), checkedBytes(plan.initSiteState.size(), sizeof(std::int32_t))),
-            makeBuffer(device.get(), plan.initSiteBondMol.data(), checkedBytes(plan.initSiteBondMol.size(), sizeof(std::int32_t))),
-            makeBuffer(device.get(), plan.initSiteBondSite.data(), checkedBytes(plan.initSiteBondSite.size(), sizeof(std::int32_t))),
-            makeBuffer(device.get(), plan.constraints.data(), checkedBytes(plan.constraints.size(), sizeof(GpuSiteConstraint))),
-            makeBuffer(device.get(), plan.matchLists.data(), checkedBytes(plan.matchLists.size(), sizeof(GpuMatchListDef))),
-            makeBuffer(device.get(), plan.actions.data(), checkedBytes(plan.actions.size(), sizeof(GpuRuleAction))),
-            makeBuffer(device.get(), plan.rules.data(), checkedBytes(plan.rules.size(), sizeof(GpuGraphRule))),
-            makeBuffer(device.get(), plan.vmCode.data(), checkedBytes(plan.vmCode.size(), sizeof(GpuVmInstr))),
-            makeBuffer(device.get(), plan.obsNodes.data(), checkedBytes(plan.obsNodes.size(), sizeof(GpuObsPatternNode))),
-            makeBuffer(device.get(), plan.obsBonds.data(), checkedBytes(plan.obsBonds.size(), sizeof(GpuObsPatternBond))),
-            makeBuffer(device.get(), plan.obsTerms.data(), checkedBytes(plan.obsTerms.size(), sizeof(GpuObsTermDef))),
-            makeBuffer(device.get(), plan.observables.data(), checkedBytes(plan.observables.size(), sizeof(GpuObsDef))),
-            makeBuffer(device.get(), sampleTimes.data(), checkedBytes(sampleTimes.size(), sizeof(float))),
-            makeBuffer(device.get(), nullptr, checkedBytes(totalParticleSlots, sizeof(std::int8_t))),
-            makeBuffer(device.get(), nullptr, checkedBytes(totalParticleSlots, sizeof(std::int32_t))),
-            makeBuffer(device.get(), nullptr, checkedBytes(totalSiteSlots, sizeof(std::int32_t))),
-            makeBuffer(device.get(), nullptr, checkedBytes(totalSiteSlots, sizeof(std::int32_t))),
-            makeBuffer(device.get(), nullptr, checkedBytes(totalSiteSlots, sizeof(std::int32_t))),
-            makeBuffer(device.get(), nullptr, checkedBytes(totalMlSlots, sizeof(std::int32_t))),
-            makeBuffer(device.get(), nullptr, checkedBytes(totalMlSlots, sizeof(std::int32_t))),
-            makeBuffer(device.get(), nullptr, checkedBytes(totalMlCounts, sizeof(std::uint32_t))),
-            makeBuffer(device.get(), nullptr, outputBytes),
-            makeBuffer(device.get(), nullptr, eventBytes),
-            makeBuffer(device.get(), nullptr, flagBytes),
-            makeBuffer(device.get(), plan.ruleFilters.data(), checkedBytes(plan.ruleFilters.size(), sizeof(GpuRuleFilter))),
+            makeBuffer(device, &params, sizeof(params)),
+            makeBuffer(device, typeMeta.data(), checkedBytes(typeMeta.size(), sizeof(std::uint32_t))),
+            makePrivateBuffer(device, checkedBytes(scratchSlots, sizeof(std::int32_t))),
+            makePrivateBuffer(device, checkedBytes(markTotalUints, sizeof(std::uint32_t))),
+            makeBuffer(device, plan.initAlive.data(), checkedBytes(plan.initAlive.size(), sizeof(std::int8_t))),
+            makeBuffer(device, plan.initMolType.data(), checkedBytes(plan.initMolType.size(), sizeof(std::int32_t))),
+            makeBuffer(device, plan.initSiteState.data(), checkedBytes(plan.initSiteState.size(), sizeof(std::int32_t))),
+            makeBuffer(device, plan.initSiteBondMol.data(), checkedBytes(plan.initSiteBondMol.size(), sizeof(std::int32_t))),
+            makeBuffer(device, plan.initSiteBondSite.data(), checkedBytes(plan.initSiteBondSite.size(), sizeof(std::int32_t))),
+            makeBuffer(device, plan.constraints.data(), checkedBytes(plan.constraints.size(), sizeof(GpuSiteConstraint))),
+            makeBuffer(device, plan.matchLists.data(), checkedBytes(plan.matchLists.size(), sizeof(GpuMatchListDef))),
+            makeBuffer(device, plan.actions.data(), checkedBytes(plan.actions.size(), sizeof(GpuRuleAction))),
+            makeBuffer(device, plan.rules.data(), checkedBytes(plan.rules.size(), sizeof(GpuGraphRule))),
+            makeBuffer(device, plan.vmCode.data(), checkedBytes(plan.vmCode.size(), sizeof(GpuVmInstr))),
+            makeBuffer(device, plan.obsNodes.data(), checkedBytes(plan.obsNodes.size(), sizeof(GpuObsPatternNode))),
+            makeBuffer(device, plan.obsBonds.data(), checkedBytes(plan.obsBonds.size(), sizeof(GpuObsPatternBond))),
+            makeBuffer(device, plan.obsTerms.data(), checkedBytes(plan.obsTerms.size(), sizeof(GpuObsTermDef))),
+            makeBuffer(device, plan.observables.data(), checkedBytes(plan.observables.size(), sizeof(GpuObsDef))),
+            makeBuffer(device, sampleTimes.data(), checkedBytes(sampleTimes.size(), sizeof(float))),
+            makePrivateBuffer(device, checkedBytes(totalParticleSlots, sizeof(std::int8_t))),
+            makePrivateBuffer(device, checkedBytes(totalParticleSlots, sizeof(std::int32_t))),
+            makePrivateBuffer(device, checkedBytes(totalSiteSlots, sizeof(std::int32_t))),
+            makePrivateBuffer(device, checkedBytes(totalSiteSlots, sizeof(std::int32_t))),
+            makePrivateBuffer(device, checkedBytes(totalSiteSlots, sizeof(std::int32_t))),
+            makePrivateBuffer(device, checkedBytes(totalMlSlots, sizeof(std::int32_t))),
+            makePrivateBuffer(device, checkedBytes(totalMlSlots, sizeof(std::int32_t))),
+            makePrivateBuffer(device, checkedBytes(totalMlCounts, sizeof(std::uint32_t))),
+            makeBuffer(device, nullptr, outputBytes),
+            makeBuffer(device, nullptr, eventBytes),
+            makeBuffer(device, nullptr, flagBytes),
+            makeBuffer(device, plan.ruleFilters.data(), checkedBytes(plan.ruleFilters.size(), sizeof(GpuRuleFilter))),
         };
         std::size_t totalBytes = 0;
         for (int i = 0; i < 31; ++i) {
@@ -1916,16 +2223,17 @@ NfnextDeviceOutput simulateNfnextGraphMetal(
         const auto setupEnd = std::chrono::steady_clock::now();
 
         const auto dispatchStart = std::chrono::steady_clock::now();
-        id<MTLCommandBuffer> command = [queue.get() commandBuffer];
+        id<MTLCommandBuffer> command = [queue commandBuffer];
         if (!command) throw std::runtime_error("NFnext Metal graph backend: failed to create command buffer");
         id<MTLComputeCommandEncoder> encoder = [command computeCommandEncoder];
         if (!encoder) throw std::runtime_error("NFnext Metal graph backend: failed to create compute encoder");
-        [encoder setComputePipelineState:pipeline.get()];
+        [encoder setComputePipelineState:pipeline];
         for (NSUInteger i = 0; i < 31; ++i) {
             [encoder setBuffer:allBuffers[i].get() offset:0 atIndex:i];
         }
         const MTLSize grid = MTLSizeMake(batchSize, 1, 1);
-        const NSUInteger groupWidth = std::min<NSUInteger>(64, pipeline.get().maxTotalThreadsPerThreadgroup);
+        const NSUInteger simdWidth = std::max<NSUInteger>(1, pipeline.threadExecutionWidth);
+        const NSUInteger groupWidth = std::min<NSUInteger>(simdWidth, std::max<NSUInteger>(1, batchSize));
         [encoder dispatchThreads:grid threadsPerThreadgroup:MTLSizeMake(groupWidth, 1, 1)];
         [encoder endEncoding];
         [command commit];
@@ -1951,7 +2259,7 @@ NfnextDeviceOutput simulateNfnextGraphMetal(
         }
 
         NfnextDeviceOutput output;
-        output.device = [[device.get() name] UTF8String];
+        output.device = [[device name] UTF8String];
         output.observables.resize(outputValues);
         if (outputBytes != 0) std::memcpy(output.observables.data(), [allBuffers[27].get() contents], outputBytes);
         output.eventCounts.resize(request.batchSize);
