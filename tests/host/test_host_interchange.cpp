@@ -278,7 +278,7 @@ TEST_CASE("bng3_interchange analyze supports all 12 analysis kinds", "[host][int
         std::string parseErr;
         REQUIRE(bng::host::JsonParser(r.json).parseRootObject(root, parseErr));
         const auto findMember = [](const bng::host::JsonValue& obj, const char* key) -> const bng::host::JsonValue* {
-            for (const auto& m : obj.objVal) {
+            for (const auto& m : obj.asObject()) {
                 if (m.first == key) return &m.second;
             }
             return nullptr;
@@ -290,7 +290,7 @@ TEST_CASE("bng3_interchange analyze supports all 12 analysis kinds", "[host][int
         const auto* paramNames = findMember(*resultObj, "parameterNames");
         REQUIRE(paramNames != nullptr);
         REQUIRE(paramNames->isArray());
-        const std::size_t P = paramNames->arrVal.size();
+        const std::size_t P = paramNames->asArray().size();
         REQUIRE(P >= 1);
 
         const auto* fisher = findMember(*resultObj, "fisherMatrix");
@@ -308,24 +308,24 @@ TEST_CASE("bng3_interchange analyze supports all 12 analysis kinds", "[host][int
         REQUIRE(normEigs != nullptr);
         REQUIRE(nullVecs != nullptr);
         REQUIRE(vif->isArray());
-        REQUIRE(vif->arrVal.size() == P);
+        REQUIRE(vif->asArray().size() == P);
         REQUIRE(normEigs->isArray());
-        REQUIRE(normEigs->arrVal.size() == P);
+        REQUIRE(normEigs->asArray().size() == P);
         REQUIRE(nullVecs->isArray());
 
         for (const auto* mat : {fisher, corr, cov, evecs}) {
             REQUIRE(mat->isArray());
-            REQUIRE(mat->arrVal.size() == P);
+            REQUIRE(mat->asArray().size() == P);
             for (std::size_t i = 0; i < P; ++i) {
-                REQUIRE(mat->arrVal[i].isArray());
-                REQUIRE(mat->arrVal[i].arrVal.size() == P);
+                REQUIRE(mat->asArray()[i].isArray());
+                REQUIRE(mat->asArray()[i].asArray().size() == P);
             }
         }
         for (std::size_t i = 0; i < P; ++i) {
-            CHECK(corr->arrVal[i].arrVal[i].numVal == Catch::Approx(1.0).margin(1e-9));
+            CHECK(corr->asArray()[i].asArray()[i].asNumber() == Catch::Approx(1.0).margin(1e-9));
             for (std::size_t j = 0; j < P; ++j) {
-                CHECK(fisher->arrVal[i].arrVal[j].numVal == Catch::Approx(fisher->arrVal[j].arrVal[i].numVal).margin(1e-9));
-                CHECK(corr->arrVal[i].arrVal[j].numVal == Catch::Approx(corr->arrVal[j].arrVal[i].numVal).margin(1e-9));
+                CHECK(fisher->asArray()[i].asArray()[j].asNumber() == Catch::Approx(fisher->asArray()[j].asArray()[i].asNumber()).margin(1e-9));
+                CHECK(corr->asArray()[i].asArray()[j].asNumber() == Catch::Approx(corr->asArray()[j].asArray()[i].asNumber()).margin(1e-9));
             }
         }
     }
