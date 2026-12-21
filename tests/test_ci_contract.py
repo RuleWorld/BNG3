@@ -892,11 +892,12 @@ def _assert_pr_concurrency(path: Path, label: str) -> None:
     concurrency = concurrency_of(path)
     assert concurrency.get("group") == (
         "${{ github.workflow }}-${{ github.event_name }}-"
-        "${{ github.event.pull_request.number || github.run_id }}"
-    ), f"{label} must replace PR work and isolate non-PR evidence"
+        "${{ github.event.pull_request.number || "
+        "(github.event_name == 'push' && github.ref) || github.run_id }}"
+    ), f"{label} must replace PR/branch-push work and isolate manual/scheduled evidence"
     assert concurrency.get("cancel-in-progress") == (
-        "${{ github.event_name == 'pull_request' }}"
-    ), f"{label} must only cancel superseded PR work"
+        "${{ github.event_name == 'pull_request' || github.event_name == 'push' }}"
+    ), f"{label} must cancel superseded PR and branch-push work only"
 
 
 def test_external_parity_jobs_use_pinned_oracle_checkouts_and_fail_closed():

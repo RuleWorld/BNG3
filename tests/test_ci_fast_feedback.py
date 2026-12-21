@@ -35,8 +35,9 @@ DRAFT_GATED_WORKFLOWS = (
     "analysis-oracle-parity.yml",
     "regenerate-bng2-ensembles.yml",
 )
-GROUP = "${{ github.workflow }}-${{ github.event_name }}-${{ github.event.pull_request.number || github.run_id }}"
+GROUP = "${{ github.workflow }}-${{ github.event_name }}-${{ github.event.pull_request.number || (github.event_name == 'push' && github.ref) || github.run_id }}"
 PR_ONLY = "${{ github.event_name == 'pull_request' }}"
+PR_OR_PUSH = "${{ github.event_name == 'pull_request' || github.event_name == 'push' }}"
 
 
 def ancestors(jobs, job_id, visiting=()):
@@ -69,12 +70,13 @@ def assert_builds_are_gated(jobs):
 
 
 @pytest.mark.parametrize("name", PR_WORKFLOWS)
-def test_only_superseded_pr_runs_are_cancelled(name):
+def test_only_superseded_pr_or_push_runs_are_cancelled(name):
     policy = parse_workflow(REPO / ".github/workflows" / name)["concurrency"]
-    # PR number stays stable across pushes; event + run_id isolates dispatch,
-    # scheduled and main evidence, even two dispatches of the same exact SHA.
+    # PR number stays stable across PR pushes and branch ref stays stable across
+    # main pushes so superseded runs cancel; event + run_id still isolates
+    # workflow_dispatch and schedule runs.
     assert policy["group"] == GROUP
-    assert policy["cancel-in-progress"] == PR_ONLY
+    assert policy["cancel-in-progress"] == PR_OR_PUSH
 
 
 @pytest.mark.parametrize("name", PR_WORKFLOWS)
@@ -156,6 +158,15 @@ def test_integration_checks_precede_python_fanout_and_sdist():
     matrix = jobs["python-test"]["strategy"]["matrix"]
     assert set(matrix["os"]) == {"ubuntu-22.04", "macos-15", "windows-2022"}
     assert matrix["python-version"] == ["3.9", "3.10", "3.11", "3.12", "3.13", "3.14"]
+    py_if = jobs["python-test"].get("if", "")
+    assert "matrix.os == 'ubuntu-22.04'" in py_if
+    assert "matrix.python-version == '3.12'" in py_if
+    assert "github.event_name != 'pull_request'" in py_if
+    assert "full-matrix" in py_if
+    val_if = jobs["validation"].get("if", "")
+    assert "matrix.os == 'ubuntu-22.04'" in val_if
+    assert "github.event_name != 'pull_request'" in val_if
+    assert "full-matrix" in val_if
 
 
 @pytest.mark.parametrize("job_id", ["cpp-build", "python-test", "validation"])
