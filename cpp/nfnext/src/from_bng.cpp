@@ -11086,6 +11086,9 @@ BngExecutionResult executeFromBioNetGen(const bng::compile::CompiledModel& sourc
                                                         state.complexMembers(anchor, scratchMembers);
                                                         lastComplexAnchor = anchor;
                                                     }
+                                                } else if (lastComplexAnchor.valid() || !scratchMembers.empty()) {
+                                                    scratchMembers.clear();
+                                                    lastComplexAnchor = {};
                                                 }
                                                 const double localVal = evaluateObservableLocally(
                                                     observables[lb.observable_index], scratchMembers,
@@ -11374,6 +11377,9 @@ BngExecutionResult executeFromBioNetGen(const bng::compile::CompiledModel& sourc
                                             state.complexMembers(anchor, scratchMembers);
                                             lastComplexAnchor = anchor;
                                         }
+                                    } else if (lastComplexAnchor.valid() || !scratchMembers.empty()) {
+                                        scratchMembers.clear();
+                                        lastComplexAnchor = {};
                                     }
                                     const double localVal = evaluateObservableLocally(
                                         observables[lb.observable_index], scratchMembers, anchor, lb.molecule_scope);
