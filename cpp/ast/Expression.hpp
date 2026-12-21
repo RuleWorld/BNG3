@@ -26,6 +26,10 @@ public:
         const std::string&, const std::vector<double>&)>;
     using FunctionPredicate = std::function<bool(const std::string&)>;
     Expression();
+    Expression(const Expression&) = default;
+    Expression& operator=(const Expression&) = default;
+    Expression(Expression&&) noexcept = default;
+    Expression& operator=(Expression&&) noexcept = default;
 
     static Expression number(double value);
     static Expression identifier(std::string name);

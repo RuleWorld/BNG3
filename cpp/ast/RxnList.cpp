@@ -93,7 +93,49 @@ std::string reactionSignature(
     return out;
 }
 
+inline std::size_t hashFastRxn(
+    std::size_t r0, std::size_t r1,
+    std::size_t p0, std::size_t p1,
+    std::uint8_t nR, std::uint8_t nP, std::uint8_t flags,
+    std::string_view rateLaw) noexcept {
+    std::uint64_t h = 14695981039346656037ULL;
+    auto mix = [&](std::uint64_t v) {
+        h ^= v;
+        h *= 1099511628211ULL;
+    };
+    mix(r0);
+    mix(r1);
+    mix(p0);
+    mix(p1);
+    mix((static_cast<std::uint64_t>(nR) << 16) |
+        (static_cast<std::uint64_t>(nP) << 8) |
+        static_cast<std::uint64_t>(flags));
+    for (unsigned char c : rateLaw) {
+        h ^= c;
+        h *= 1099511628211ULL;
+    }
+    h ^= (h >> 33);
+    h *= 0xff51afd7ed558ccdULL;
+    h ^= (h >> 33);
+    return static_cast<std::size_t>(h);
+}
+
 } // namespace
+
+void RxnList::growFastTable() {
+    const std::size_t newCap = fastTable_.empty() ? 64 : (fastTable_.size() * 2);
+    std::vector<FastSlot> next(newCap);
+    const std::size_t mask = newCap - 1;
+    for (auto& old : fastTable_) {
+        if (!old.occupied) continue;
+        std::size_t pos = old.hash & mask;
+        while (next[pos].occupied) {
+            pos = (pos + 1) & mask;
+        }
+        next[pos] = std::move(old);
+    }
+    fastTable_.swap(next);
+}
 
 bool RxnList::add(Rxn reaction) {
     // BNG2 (Perl2/RxnList.pm::add) drops null reactions whose reactant and
@@ -150,6 +192,60 @@ bool RxnList::add(Rxn reaction) {
     if (nR > 0 && nR == nP && !isConsumingDelayed && std::equal(rPtr, rPtr + nR, pPtr)) {
         return false;
     }
+
+    // Fast path: <=2 reactants, <=2 products, no delay expression, and no
+    // origin-rule boundary (strictly disjoint from the general string-signature table).
+    if (nR <= 2 && nP <= 2 && !reaction.getDelayExpression().has_value() &&
+        !keepOriginRuleInSignature(reaction)) {
+        const std::size_t r0 = (nR >= 1) ? rPtr[0] : 0;
+        const std::size_t r1 = (nR == 2) ? rPtr[1] : 0;
+        const std::size_t p0 = (nP >= 1) ? pPtr[0] : 0;
+        const std::size_t p1 = (nP == 2) ? pPtr[1] : 0;
+        const std::uint8_t flags =
+            (reaction.isTotalRate() ? 1u : 0u) |
+            (reaction.isAbsoluteFlux() ? 2u : 0u);
+        const std::string& rateLaw = reaction.getRateLaw();
+        const std::size_t h = hashFastRxn(r0, r1, p0, p1,
+                                          static_cast<std::uint8_t>(nR),
+                                          static_cast<std::uint8_t>(nP),
+                                          flags, rateLaw);
+
+        if (fastTable_.empty() || (fastCount_ + 1) * 10 >= fastTable_.size() * 7) {
+            growFastTable();
+        }
+        const std::size_t mask = fastTable_.size() - 1;
+        std::size_t pos = h & mask;
+        while (fastTable_[pos].occupied) {
+            const auto& slot = fastTable_[pos];
+            if (slot.hash == h &&
+                slot.nR == nR && slot.nP == nP && slot.flags == flags &&
+                slot.r0 == r0 && slot.r1 == r1 &&
+                slot.p0 == p0 && slot.p1 == p1 &&
+                slot.rateLaw == rateLaw) {
+                reactions_[slot.rxnIdx].addFactor(reaction.getFactor());
+                reactions_[slot.rxnIdx].addOriginRuleName(reaction.getOriginRuleName());
+                return false;
+            }
+            pos = (pos + 1) & mask;
+        }
+
+        auto& dst = fastTable_[pos];
+        dst.r0 = r0;
+        dst.r1 = r1;
+        dst.p0 = p0;
+        dst.p1 = p1;
+        dst.hash = h;
+        dst.rxnIdx = reactions_.size();
+        dst.nR = static_cast<std::uint8_t>(nR);
+        dst.nP = static_cast<std::uint8_t>(nP);
+        dst.flags = flags;
+        dst.occupied = true;
+        dst.rateLaw = rateLaw;
+        ++fastCount_;
+        reactions_.push_back(std::move(reaction));
+        return true;
+    }
+
     const auto signature = reactionSignature(reaction, rPtr, nR, pPtr, nP);
     const auto existing = indexBySignature_.find(signature);
     if (existing != indexBySignature_.end()) {
