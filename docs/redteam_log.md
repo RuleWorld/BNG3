@@ -51,6 +51,72 @@ Persistent log of daily adversarial bug-hunting and bug-fixing passes across `Ru
 
 ---
 
+## 2026-12-18
+
+- **Base**: `origin/fix/daily-redteam-2026-12-18-df` (`95558586`) — stacked on `#1189`
+- **Branch**: `fix/daily-redteam-2026-12-18`
+- **Hunted lanes**:
+  - **Lane 7**: Exporters & Cross-Backend Serialization (`PythonExportWriter`, `MatlabWriter`, `CppExportWriter`, `MexWriter`, `NetWriter`/`NetReader`, `SbmlWriter`, `XmlWriter`, and `python/bionetgen/jax_ode.py`)
+  - **Lane 4 & non-NFnext Lane 5**: ODE/DAE/IDA analytical Jacobians, Euler/RK4 DAE manifold projection, `delay()` / `delay=tau` across ODE/SSA/PLA/PSA, and time-indexed `tfun` discontinuities
+- **Open PRs deduplicated against**: #1189 (native event trigger piecewise-constant parameter factors, stack base), #1188 (NFnext perf), #1187 (MCP server), #1185 (C++ atomizer), #1161 (WASM Host ABI v1).
+
+### Fixed Bugs
+
+1. **RT-2026-12-18-01 (High — `cpp/engine/PsaSimulator.cpp`)**: `PsaSimulator::flushDueCompletions()` calls `rebuildPropensityTotals()` (which only re-sums the stale `a[]` array) without recomputing dependent reaction propensities `a[j]` and scaling factors `s[j]` after delayed completions modify species populations.
+   - **Minimal reproducer**: `A() -> B() 20.0 delay=1.0`, `B() -> C() 5.0` starting from `A(0)=10`, simulated to `t_end=4.0` with `method=>"psa"`.
+   - **Independent oracle comparison**: Exact analytical solution, native ODE, SSA, and PLA all yield `A(4)=0.0, B(4)=0.0, C(4)=10.0`. Before fix, PSA froze `B -> C` at zero propensity after `A` depleted and produced `B(4)=10.0, C(4)=0.0`.
+   - **Root cause**: `flushDueCompletions()` updated `c[]` and called `rebuildPropensityTotals()` directly instead of re-evaluating `evalPropensity(jrxn, s[jrxn])` across `rxnUpdateRxn_[completedRxn]` for every completed reaction.
+   - **Fix commit**: `4d70e45d` (`fix(psa): recompute dependent propensities after delayed reaction completions`).
+   - **Regression test**: `tests/python/test_redteam_2026_12_18.py::test_psa_delayed_completion_updates_downstream_propensities`.
+
+2. **RT-2026-12-18-02 (High — `cpp/engine/SimulationSession.hpp`, `cpp/engine/PlaSimulator.cpp`, `cpp/engine/PsaSimulator.cpp`, `cpp/engine/OdeIntegrator.cpp`)**: PLA and PSA store pending delayed reaction completions in a local stack priority queue and never persist or restore them via `network_.simulationSession`, silently losing all in-flight mass across `continue=>1`.
+   - **Minimal reproducer**: `A() -> B() 1.0 delay=1.0` starting from `A(0)=200`, `simulate({method=>"pla"|"psa",t_end=>0.5,n_steps=>5,seed=>42})` followed by `simulate({method=>"pla"|"psa",t_end=>10.0,n_steps=>19,continue=>1,seed=>42})`.
+   - **Independent oracle comparison**: Exact mass conservation requires `A(10) + B(10) = 200` (satisfied by ODE DDE to `4e-8` and SSA `continue=>1`). Before fix, both PLA and PSA dropped all 88 in-flight molecules at `t=0.5`, leaving `A(10) + B(10) = 112.0`.
+   - **Root cause**: `PlaSimulator::simulate` and `PsaSimulator::simulate` already snapshotted/replaced `SimulationSession` for RNG state, but kept `pendingCompletions` local instead of serializing them (with multiplicity `count`) into `SimulationSession::pendingCompletions`.
+   - **Fix commit**: `866167b8` (`fix(pla,psa): persist pending delayed completions across continue=>1`).
+   - **Regression tests**: `tests/python/test_redteam_2026_12_18.py::test_pla_and_psa_preserve_delayed_completions_across_continue[pla|psa]`.
+
+3. **RT-2026-12-18-03 (High — `cpp/io/PythonExportWriter.cpp`)**: `writeCPYfile()` emits runtime helper function definitions (`_bng_truthy`, `_bng_min`, `_bng_max`, etc.) before rendering reaction `delay=` expressions, causing exported Python DDE scripts whose `delay=` uses any helper builtin to crash with `NameError`.
+   - **Minimal reproducer**: `A() -> B() k delay=if(flag, min(t1, t2), max(t1, t2))` exported via `writeCPYfile()`.
+   - **Independent oracle comparison**: Native ODE DDE matches the analytical delayed exponential (`B(t) = 10*(1 - exp(-0.5*(t-1)))` for `t > 1`). Before fix, executing the exported `*_pyode.py` crashed with `NameError: name '_bng_truthy' is not defined` (and omitted `_bng_min`/`_bng_max`).
+   - **Root cause**: `lagExprs` were rendered via `renderExprToPython(expandedDelay, ..., helpers)` after the `if (helpers.need...)` helper-emission block had already written to `py`.
+   - **Fix commit**: `08803cbc` (`fix(io): emit Python export helpers referenced by reaction delay expressions`).
+   - **Regression test**: `tests/python/test_redteam_2026_12_18.py::test_python_dde_export_emits_helpers_used_in_delay_expression`.
+
+4. **RT-2026-12-18-04 (High — `cpp/io/PythonExportWriter.cpp`)**: Exported Python ODE/DDE scripts do not split integration at time-indexed `tfun(..., time, method=>"step")` discontinuity knots, causing adaptive SciPy integrators (`odeint` / `solve_ivp`) to step completely over narrow step pulses.
+   - **Minimal reproducer**: `src() = tfun([0.0, 1.0, 1.05, 10.0], [0.0, 100.0, 0.0, 0.0], time, method=>"step")`, `0 -> A() src()`, exported with `writeCPYfile({t_end=>10,n_steps=>10,stiff=>1|0})`.
+   - **Independent oracle comparison**: Exact analytical integral is `5.0`, and native CVODE yields `5.000000`. Before fix, exported Python scripts produced `0.0` for both `stiff=1` and `stiff=0`.
+   - **Root cause**: `PythonExportWriter` recorded `_bng_tfun` table arrays in `calc_ratelaws` without collecting time-indexed step jump knots or splitting `simulate()` into smooth sub-intervals with left-limit right endpoints.
+   - **Fix commit**: `2122e91d` (`fix(io): split Python ODE/DDE export integration at step-TFUN discontinuity knots`).
+   - **Regression tests**: `tests/python/test_redteam_2026_12_18.py::test_python_export_respects_tfun_step_discontinuity_knots[1|0]`.
+
+5. **RT-2026-12-18-05 (High — `python/bionetgen/jax_ode.py`)**: JAX ODE TFUN fails with `FileNotFoundError` on model-relative TFUN file paths and integrates across time-indexed `method=>"step"` discontinuity knots without splitting RK4 steps or using left-limits, causing severe numerical errors.
+   - **Minimal reproducers**:
+     - Relative file: `tfun('pulse.tfun', time, method=>"step")` inside a `.bngl` loaded from a non-CWD directory.
+     - Narrow pulse: `tfun([0.0, 1.0, 1.05, 10.0], [0.0, 100.0, 0.0, 0.0], time, method=>"step")` with `t_end=10, n_steps=10`.
+     - Grid-aligned jump: `tfun([2.0, 4.0], [3.0, 7.0], time, method=>"step")` with `t_end=5, n_steps=50`.
+   - **Independent oracle comparison**: Native CVODE and exact analytical integrals give `5.0` (relative file), `5.0` (narrow pulse), and `19.0` (grid-aligned jump). Before fix, `simulate_jax_ode` raised `FileNotFoundError` on relative files, produced `33.3333` (`+567%` error) on the narrow pulse, and produced `19.0667` (`+0.067` error) on the grid-aligned jump.
+   - **Root cause**: `_eval_expr` only checked `os.path.exists(tfun_path)` relative to CWD instead of `model.source_path`'s directory, and `simulate_jax_ode` ran a uniform `lax.scan` RK4 loop whose `k4` stage evaluated post-jump values at step boundaries and skipped interior sub-interval pulses.
+   - **Fix commit**: `47ebee44` (`fix(jax): resolve relative TFUN files and split RK4 steps at step-TFUN knots`).
+   - **Regression tests**:
+     - `tests/python/test_redteam_2026_12_18.py::test_jax_ode_resolves_relative_tfun_file_from_model_directory`
+     - `tests/python/test_redteam_2026_12_18.py::test_jax_ode_respects_step_tfun_discontinuity_knots_and_left_limit`
+
+### Deferred / Reproduced Only
+
+- **Step-TFUN knot splitting in MATLAB (`MatlabWriter.cpp`), C++ (`CppExportWriter.cpp`), and MEX (`MexWriter.cpp`) exporters**: Inspected generated outputs for narrow step-TFUN pulses; like `PythonExportWriter` prior to `2122e91d`, those three exporters embed the TFUN table arrays without explicit step-knot breakpoints. Deferred to a follow-up pass to keep this PR focused (5 verified fixes) and because MATLAB/MEX execution oracles are not installed locally for end-to-end runtime verification.
+
+### Probed / Clean Surfaces
+
+- **ODE Analytical Jacobians & Dense vs Sparse/GMRES CVODE** (`cpp/engine/OdeIntegrator.cpp`): `pow(A, B)` with state-dependent exponent, `A^1.5 + sqrt(A)` from `A(0)=0`, homodimer multiplicity functional rates (`Molecules` vs `Species`), stiff Robertson with `TotalRate` functional rates, `Sat`/`Hill`/`min`/`max`/`if`/`mratio`/`factorial` — all dense vs sparse agreed to `<= 1.01e-8`.
+- **DAE Algebraic Rules across IDA (dense & sparse), RK4, and Euler** (`cpp/engine/OdeIntegrator.cpp`): nonlinear time-varying quadratic DAE (`Z^2 + Z - X - 1 - 0.5*t = 0`), negative algebraic variable (`Z = X - 5`), coupled 2-variable nonlinear DAE — all satisfied algebraic residual `<= 9.3e-12` and matched IDA dense within solver order tolerances.
+- **SBML Export (`writeSBML`) vs `libRoadRunner`**: `rint`/`quotient`/`rem`/`factorial`/`^` associativity, inline linear & step `tfun`, `Sat`/`Hill`/`MM` (4-arg), nested logical `&&`/`!`/`^^`/`if` — all passed `<= 1.2e-8`.
+- **`.net` Round-Trip (`NetWriter` -> `NetReader` -> ODE)**: consuming & catalytic `NonConsuming` delayed reactions, observable-indexed step `tfun`, `2^3^2` & `-2^2`, `Sat`/`Hill`/`MM`, compartments + `TotalRate` — all passed `<= 5e-13`.
+- **XML Export (`writeXML`) vs Native `NFsim`**: bidirectional `%tag` local function and bivalent homodimer symmetry — both ran cleanly and matched BNG3 NF trajectories.
+- **Delayed Reaction Edge Cases**: fixed species `$A` with `delay=tau` (ODE/SSA/PLA/PSA), compartment volume scaling with `delay=tau` (ODE exact `50/7` & `40.0`, SSA/PLA/PSA 30-run ensemble means consistent), ODE & SSA `continue=>1` with both `delay=tau` and `delay(expr, tau)`, fail-closed rejection of `delay(x, tau)` in PLA/PSA and consuming `NonConsuming` negative net stoichiometry.
+- **JAX ODE**: observable-indexed linear `tfun` (`1.73e-4` vs native ODE) and math builtins (`rint`, `quotient`, `rem`, `2^3^2`, `-2^2`, `factorial`, `mratio`: `5.51e-6` vs native ODE).
+
+
 ## 2026-12-19
 
 - **Base**: `origin/fix/daily-redteam-2026-12-19-df` (`decf5336`) — stacked on `#1202`

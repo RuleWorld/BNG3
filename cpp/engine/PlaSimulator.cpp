@@ -1295,6 +1295,33 @@ OdeResult PlaSimulator::simulate(const OdeOptions& opts, const PlaConfig& config
         }
     };
     std::priority_queue<PendingDelay, std::vector<PendingDelay>, std::greater<PendingDelay>> pendingCompletions;
+    if (opts.continueSimulation) {
+        for (const auto& pending : session.pendingCompletions) {
+            if (pending.reaction < compiledRxns_.size() && pending.count > 0.0) {
+                pendingCompletions.push({pending.localOffset(tStart), pending.reaction, pending.count});
+            }
+        }
+    }
+    session.pendingCompletions.clear();
+
+    auto saveSessionState = [&]() {
+        session.pendingCompletions.clear();
+        while (!pendingCompletions.empty()) {
+            const PendingDelay item = pendingCompletions.top();
+            pendingCompletions.pop();
+            session.pendingCompletions.push_back({
+                tStart + item.completionElapsed,
+                tStart,
+                item.completionElapsed,
+                item.rxnIdx,
+                session.nextCompletionOrder++,
+                item.count,
+            });
+        }
+        session.rng = rng;
+        session.rngInitialized = true;
+        network_.replaceSimulationSession(std::move(session));
+    };
 
     auto applyDelayedCompletion = [&](std::vector<double>& st, const PendingDelay& item) {
         const auto& rxn = compiledRxns_[item.rxnIdx];
@@ -1744,6 +1771,7 @@ OdeResult PlaSimulator::simulate(const OdeOptions& opts, const PlaConfig& config
         updateObservables(state, obsValues);
         result.observables.push_back(obsValues);
         populateResultFunctions(result);
+        saveSessionState();
         return result;
     }
 
@@ -2086,9 +2114,7 @@ OdeResult PlaSimulator::simulate(const OdeOptions& opts, const PlaConfig& config
     }
 
     populateResultFunctions(result);
-    session.rng = rng;
-    session.rngInitialized = true;
-    network_.replaceSimulationSession(std::move(session));
+    saveSessionState();
     return result;
 }
 
