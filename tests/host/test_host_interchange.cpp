@@ -342,6 +342,26 @@ TEST_CASE("bng3_interchange analyze supports all 12 analysis kinds", "[host][int
         REQUIRE(r.json.find("\"forwardCount\"") != std::string::npos);
     }
     {
+        // Issue #1217 regression: strictly monostable reversible binding (2 conservation laws)
+        // must not emit spurious SADDLE_NODE bifurcations through host interchange.
+        const std::string bindingBngl =
+            "begin model\n"
+            "begin parameters\n  kf 0.1\n  kr 0.5\nend parameters\n"
+            "begin molecule types\n  A(b)\n  B(a)\nend molecule types\n"
+            "begin seed species\n  A(b) 100\n  B(a) 80\nend seed species\n"
+            "begin observables\n  Molecules C A(b!1).B(a!1)\nend observables\n"
+            "begin reaction rules\n  A(b) + B(a) <-> A(b!1).B(a!1) kf, kr\nend reaction rules\n"
+            "end model\n";
+        auto r = client.call(
+            std::string(R"({"op":"analyze","analysis":"bifurcation_stability","bngl_source":)") +
+            jsonEscapeRaw(bindingBngl) +
+            R"(,"options":{"parameter_name":"kf","param_min":0.01,"param_max":1.0,"num_steps":40,"bidirectional":true}})");
+        REQUIRE(r.json.find("\"ok\":true") != std::string::npos);
+        REQUIRE(r.json.find("\"hasSaddleNode\": false") != std::string::npos);
+        REQUIRE(r.json.find("\"hasBistability\": false") != std::string::npos);
+        REQUIRE(r.json.find("SADDLE_NODE") == std::string::npos);
+    }
+    {
         auto r = client.call(std::string(R"({"op":"analyze","analysis":"network_metrics","bngl_source":)") + bnglEsc + "}");
         REQUIRE(r.json.find("\"ok\":true") != std::string::npos);
         REQUIRE(r.json.find("\"numNodes\"") != std::string::npos);

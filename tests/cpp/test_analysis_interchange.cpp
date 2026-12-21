@@ -1628,6 +1628,184 @@ end model
     CHECK(hyst.toJSON().find("\"hasHysteresis\": true") != std::string::npos);
 }
 
+TEST_CASE("Issue 1217 reproducer: monostable conserved models must not emit spurious SADDLE_NODE", "[analysis][bifurcation][repro1217]") {
+    // Reproducer 1: Reversible binding A + B <-> C (strictly monostable, 2 conservation laws)
+    {
+        auto [model, net] = buildNetwork(R"bngl(
+begin model
+begin parameters
+  kf 0.1
+  kr 0.5
+end parameters
+begin molecule types
+  A(b)
+  B(a)
+end molecule types
+begin seed species
+  A(b) 100
+  B(a) 80
+end seed species
+begin observables
+  Molecules C A(b!1).B(a!1)
+end observables
+begin reaction rules
+  A(b) + B(a) <-> A(b!1).B(a!1) kf, kr
+end reaction rules
+end model
+)bngl");
+        bng::analysis::BifurcationOptions opts;
+        opts.parameterName = "kf";
+        opts.paramMin = 0.01;
+        opts.paramMax = 1.0;
+        opts.numSteps = 40;
+        opts.bidirectional = true;
+        const auto res = bng::analysis::BifurcationAnalyzer::analyze(*model, net, opts);
+        INFO("Repro 1 JSON:\n" << res.toJSON());
+        for (std::size_t i = 0; i < std::min<std::size_t>(5, res.forwardBranch.size()); ++i) {
+            const auto& pt = res.forwardBranch[i];
+            INFO("fwd[" << i << "] p=" << pt.paramValue << " conv=" << pt.converged
+                 << " nEig=" << pt.eigenvalues.size() << " maxRe=" << pt.maxRealEigenvalue);
+        }
+        CHECK_FALSE(res.hasBistability);
+        CHECK_FALSE(res.hasHopf);
+        CHECK_FALSE(res.hasSaddleNode);
+        CHECK(res.bifurcations.empty());
+    }
+
+    // Reproducer 2: Goldbeter-Koshland phosphorylation (strictly monostable, 3 conservation laws)
+    {
+        auto [model, net] = buildNetwork(R"bngl(
+begin model
+begin parameters
+  kon1 1.0
+  koff1 0.1
+  kcat1 1.0
+  kon2 1.0
+  koff2 0.1
+  kcat2 1.0
+end parameters
+begin molecule types
+  E(s)
+  F(s)
+  S(e,p~0~1)
+end molecule types
+begin seed species
+  E(s) 1.0
+  F(s) 1.0
+  S(e,p~0) 100.0
+end seed species
+begin observables
+  Molecules P S(e,p~1)
+end observables
+begin reaction rules
+  E(s) + S(e,p~0) <-> E(s!1).S(e!1,p~0) kon1, koff1
+  E(s!1).S(e!1,p~0) -> E(s) + S(e,p~1) kcat1
+  F(s) + S(e,p~1) <-> F(s!1).S(e!1,p~1) kon2, koff2
+  F(s!1).S(e!1,p~1) -> F(s) + S(e,p~0) kcat2
+end reaction rules
+end model
+)bngl");
+        bng::analysis::BifurcationOptions opts;
+        opts.parameterName = "kcat1";
+        opts.paramMin = 0.1;
+        opts.paramMax = 5.0;
+        opts.numSteps = 40;
+        opts.bidirectional = true;
+        const auto res = bng::analysis::BifurcationAnalyzer::analyze(*model, net, opts);
+        INFO("Repro 2 JSON:\n" << res.toJSON());
+        CHECK_FALSE(res.hasBistability);
+        CHECK_FALSE(res.hasHopf);
+        CHECK_FALSE(res.hasSaddleNode);
+        CHECK(res.bifurcations.empty());
+    }
+
+    // Absorbing-boundary transcritical SIS model (S + I -> 2I, I -> S, 1 conservation law):
+    // Must not misclassify the unstable I=0 boundary vs stable endemic branch as bistability/hysteresis.
+    {
+        auto [model, net] = buildNetwork(R"bngl(
+begin model
+begin parameters
+  beta 0.01
+  gamma 1.0
+end parameters
+begin molecule types
+  S()
+  I()
+end molecule types
+begin seed species
+  S() 95
+  I() 5
+end seed species
+begin observables
+  Molecules Infected I()
+end observables
+begin reaction rules
+  S() + I() -> I() + I() beta
+  I() -> S() gamma
+end reaction rules
+end model
+)bngl");
+        bng::analysis::BifurcationOptions opts;
+        opts.parameterName = "beta";
+        opts.paramMin = 0.002;
+        opts.paramMax = 0.03;
+        opts.numSteps = 30;
+        opts.bidirectional = true;
+        const auto res = bng::analysis::BifurcationAnalyzer::analyze(*model, net, opts);
+        INFO("SIS JSON:\n" << res.toJSON());
+        CHECK_FALSE(res.hasBistability);
+        const auto hyst = bng::analysis::BifurcationAnalyzer::quantifyHysteresis(res);
+        CHECK_FALSE(hyst.hasHysteresis);
+    }
+
+    // Conserved bistable autocatalytic switch (A + B = 100, 1 conservation law):
+    // Must still detect genuine bistability and saddle-node fold bifurcations.
+    {
+        auto [model, net] = buildNetwork(R"bngl(
+begin model
+begin parameters
+  k_basal 0.01
+  k_fb 0.001
+  k_off 1.0
+end parameters
+begin molecule types
+  A()
+  B()
+end molecule types
+begin seed species
+  A() 99
+  B() 1
+end seed species
+begin observables
+  Molecules B_obs B()
+end observables
+begin reaction rules
+  A() -> B() k_basal
+  B() -> A() k_off
+  A() + B() + B() -> B() + B() + B() k_fb
+end reaction rules
+end model
+)bngl");
+        bng::analysis::BifurcationOptions opts;
+        opts.parameterName = "k_off";
+        opts.paramMin = 0.1;
+        opts.paramMax = 3.5;
+        opts.numSteps = 35;
+        opts.bidirectional = true;
+        const auto res = bng::analysis::BifurcationAnalyzer::analyze(*model, net, opts);
+        INFO("Conserved bistable JSON:\n" << res.toJSON());
+        CHECK(res.hasBistability);
+        CHECK(res.hasSaddleNode);
+        bool foundFoldEvent = false;
+        for (const auto& ev : res.bifurcations) {
+            if (ev.type == "SADDLE_NODE") {
+                foundFoldEvent = true;
+            }
+        }
+        CHECK(foundFoldEvent);
+    }
+}
+
 TEST_CASE("BpslEvaluator verifies oscillators, adaptation, overshoot, monotonicity, and bounds", "[analysis][bpsl]") {
     std::vector<double> t(201);
     std::vector<double> osc(201), adapt(201), monoInc(201), monoDec(201);
