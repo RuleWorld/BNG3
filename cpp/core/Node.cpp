@@ -25,35 +25,9 @@ inline void appendInt(std::string& out, int value) {
     }
 }
 
-int compareNodeTypesStrict(const NodeType& a, const NodeType& b) {
-    if (&a == &b) return 0;
-    if (a.get_type_name() != b.get_type_name()) {
-        return a.get_type_name() < b.get_type_name() ? -1 : 1;
-    }
-    // Distinguish molecule vs component types that share a name (for example a
-    // molecule named X and a component named X on another molecule).
-    const bool aHasParent = a.has_parent_type();
-    const bool bHasParent = b.has_parent_type();
-    if (aHasParent != bHasParent) {
-        return aHasParent ? 1 : -1;
-    }
-    if (aHasParent && bHasParent) {
-        const auto& aParent = a.get_parent_type();
-        const auto& bParent = b.get_parent_type();
-        if (&aParent != &bParent && aParent.get_type_name() != bParent.get_type_name()) {
-            return aParent.get_type_name() < bParent.get_type_name() ? -1 : 1;
-        }
-    }
-    return 0;
-}
-
-int compareStatesStrict(const State& a, const State& b) {
-    // Use State::less (which compares exact state values without wildcard
-    // matching) rather than State::operator== (where "?" matches everything
-    // and breaks strict weak ordering transitivity).
-    if (a.less(b)) return -1;
-    if (b.less(a)) return 1;
-    return 0;
+NullState* sharedNullState() {
+    static NullState instance(NULL_STATE_TYPE);
+    return &instance;
 }
 
 NullState* sharedNullState() {
@@ -341,15 +315,25 @@ Node::operator< ( const Node & node2 ) const
 bool
 Node::less ( const Node * node1, const Node * node2 )
 {
-    const int typeCmp = compareNodeTypesStrict( node1->get_type(), node2->get_type() );
+    const int typeCmp = compare_node_types_strict( node1->get_type(), node2->get_type() );
     if ( typeCmp != 0 )
         return ( typeCmp < 0 );
 
-    const int stateCmp = compareStatesStrict( node1->get_state(), node2->get_state() );
+    const int stateCmp = compare_states_strict( node1->get_state(), node2->get_state() );
     if ( stateCmp != 0 )
         return ( stateCmp < 0 );
 
     return ( node1->index < node2->index );
+}
+
+bool
+Node::less_ignoring_index ( const Node * node1, const Node * node2 )
+{
+    const int typeCmp = compare_node_types_strict( node1->get_type(), node2->get_type() );
+    if ( typeCmp != 0 )
+        return ( typeCmp < 0 );
+
+    return compare_states_strict( node1->get_state(), node2->get_state() ) < 0;
 }
 
 
@@ -611,9 +595,9 @@ Node::append_BNG2_string ( std::string & out,
 
     std::sort( childrenData, childrenData + nChildren,
         []( const ChildSortEntry& a, const ChildSortEntry& b ) -> bool {
-            const int typeCmp = compareNodeTypesStrict( a.node->get_type(), b.node->get_type() );
+            const int typeCmp = compare_node_types_strict( a.node->get_type(), b.node->get_type() );
             if ( typeCmp != 0 ) return typeCmp < 0;
-            const int stateCmp = compareStatesStrict( a.node->get_state(), b.node->get_state() );
+            const int stateCmp = compare_states_strict( a.node->get_state(), b.node->get_state() );
             if ( stateCmp != 0 ) return stateCmp < 0;
             if ( a.node->get_type().is_entity_subtype() )
             {

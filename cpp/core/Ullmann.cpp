@@ -322,7 +322,10 @@ UllmannSGIso::build_M0 ( )
 
     const size_t mat_words = pa * nWords;
     if ( M_bits.size() < mat_words ) M_bits.resize( mat_words );
-    std::memset( M_bits.data(), 0, mat_words * sizeof(uint64_t) );
+    if ( nWords > 1 )
+    {
+        std::memset( M_bits.data(), 0, mat_words * sizeof(uint64_t) );
+    }
 
     auto find_constraint = [&]( size_t row_idx ) -> const Node * {
         for ( const auto & c : constraints_ )
@@ -331,6 +334,9 @@ UllmannSGIso::build_M0 ( )
         }
         return nullptr;
     };
+
+    const auto * entries = gidx.entries.data();
+    const bool single_word = (nWords == 1);
 
     auto fill_row = [&]( size_t i ) -> bool {
         const Node * node_a = rowOrder[i];
@@ -341,10 +347,13 @@ UllmannSGIso::build_M0 ( )
         const StateType * state_type_a = row_state_type[i];
         const uint8_t match_kind = row_match_kind[i];
         const LabelState * label_state_a = row_label_state[i];
-        uint64_t * row_bits = M_bits.data() + i * nWords;
 
         const auto * bucket = gidx.find_bucket( type_hash_a );
         if ( bucket == nullptr ) return false;
+
+        const uint32_t start = bucket->start;
+        const uint32_t end = bucket->end;
+        const bool uniform_same_type = (bucket->uniform_type == type_a);
 
         auto node_matches = [&]( const Node * node_b ) -> bool {
             if ( match_kind == 1 )
@@ -361,10 +370,6 @@ UllmannSGIso::build_M0 ( )
             return node_a->matches_without_type_check( *node_b );
         };
 
-        const auto * entries = gidx.entries.data();
-        const uint32_t start = bucket->start;
-        const uint32_t end = bucket->end;
-
         if ( !constraints_.empty() )
         {
             if ( const Node * pinned = find_constraint( i ) )
@@ -375,32 +380,125 @@ UllmannSGIso::build_M0 ( )
                     if ( ent.node != pinned ) continue;
                     if ( in_deg_a > ent.in_deg || required_out_deg_a > ent.out_deg )
                         return false;
-                    const NodeType * type_b = &pinned->get_type();
-                    if ( type_b != type_a && !type_a->equals_slow( *type_b ) )
+                    if ( !uniform_same_type && ent.type != type_a && !type_a->equals_slow( *ent.type ) )
                         return false;
                     if ( !node_matches( pinned ) )
                         return false;
                     const uint32_t b = ent.b_idx;
-                    row_bits[b >> 6] |= (1ULL << (b & 63));
+                    if ( single_word )
+                        M_bits[i] = (1ULL << b);
+                    else
+                        M_bits[i * nWords + (b >> 6)] |= (1ULL << (b & 63));
                     return true;
                 }
                 return false;
             }
         }
 
+        if ( single_word )
+        {
+            uint64_t mask = 0;
+            if ( uniform_same_type )
+            {
+                if ( match_kind == 1 )
+                {
+                    for ( uint32_t k = start; k < end; ++k )
+                    {
+                        const auto & ent = entries[k];
+                        if ( in_deg_a > ent.in_deg || required_out_deg_a > ent.out_deg )
+                            continue;
+                        if ( &ent.node->get_state().get_type() == state_type_a ||
+                             node_a->matches_without_type_check( *ent.node ) )
+                        {
+                            mask |= (1ULL << ent.b_idx);
+                        }
+                    }
+                }
+                else if ( match_kind == 2 )
+                {
+                    if ( label_state_a == &BOUND_STATE || label_state_a == &UNBOUND_STATE )
+                    {
+                        const State * other_bond = (label_state_a == &BOUND_STATE)
+                            ? static_cast<const State*>(&UNBOUND_STATE)
+                            : static_cast<const State*>(&BOUND_STATE);
+                        for ( uint32_t k = start; k < end; ++k )
+                        {
+                            const auto & ent = entries[k];
+                            if ( in_deg_a > ent.in_deg || required_out_deg_a > ent.out_deg )
+                                continue;
+                            const State & sb = ent.node->get_state();
+                            if ( &sb == label_state_a )
+                            {
+                                mask |= (1ULL << ent.b_idx);
+                            }
+                            else if ( &sb != other_bond )
+                            {
+                                if ( (&sb.get_type() == state_type_a)
+                                     ? label_state_a->equals_same_type( static_cast<const LabelState &>(sb) )
+                                     : node_a->matches_without_type_check( *ent.node ) )
+                                {
+                                    mask |= (1ULL << ent.b_idx);
+                                }
+                            }
+                        }
+                    }
+                    else
+                    {
+                        for ( uint32_t k = start; k < end; ++k )
+                        {
+                            const auto & ent = entries[k];
+                            if ( in_deg_a > ent.in_deg || required_out_deg_a > ent.out_deg )
+                                continue;
+                            const State & sb = ent.node->get_state();
+                            if ( &sb == label_state_a ||
+                                 ((&sb.get_type() == state_type_a)
+                                  ? label_state_a->equals_same_type( static_cast<const LabelState &>(sb) )
+                                  : node_a->matches_without_type_check( *ent.node )) )
+                            {
+                                mask |= (1ULL << ent.b_idx);
+                            }
+                        }
+                    }
+                }
+                else
+                {
+                    for ( uint32_t k = start; k < end; ++k )
+                    {
+                        const auto & ent = entries[k];
+                        if ( in_deg_a > ent.in_deg || required_out_deg_a > ent.out_deg )
+                            continue;
+                        if ( node_a->matches_without_type_check( *ent.node ) )
+                            mask |= (1ULL << ent.b_idx);
+                    }
+                }
+            }
+            else
+            {
+                for ( uint32_t k = start; k < end; ++k )
+                {
+                    const auto & ent = entries[k];
+                    if ( in_deg_a > ent.in_deg || required_out_deg_a > ent.out_deg )
+                        continue;
+                    if ( ent.type != type_a && !type_a->equals_slow( *ent.type ) )
+                        continue;
+                    if ( node_matches( ent.node ) )
+                        mask |= (1ULL << ent.b_idx);
+                }
+            }
+            M_bits[i] = mask;
+            return mask != 0;
+        }
+
+        uint64_t * row_bits = M_bits.data() + i * nWords;
         bool any_match = false;
         for ( uint32_t k = start; k < end; ++k )
         {
             const auto & ent = entries[k];
             if ( in_deg_a > ent.in_deg || required_out_deg_a > ent.out_deg )
                 continue;
-
-            const Node * node_b = ent.node;
-            const NodeType * type_b = &node_b->get_type();
-            if ( type_b != type_a && !type_a->equals_slow( *type_b ) )
+            if ( !uniform_same_type && ent.type != type_a && !type_a->equals_slow( *ent.type ) )
                 continue;
-
-            if ( node_matches( node_b ) )
+            if ( node_matches( ent.node ) )
             {
                 const uint32_t b = ent.b_idx;
                 row_bits[b >> 6] |= (1ULL << (b & 63));

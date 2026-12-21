@@ -641,3 +641,119 @@ TEST_CASE("Node SmallNodeVector spill and inline/shared State copy-on-write", "[
     BNGcore::Node molCheck(molA);
     REQUIRE(&molCheck.get_state().get_type() == &BNGcore::NULL_STATE_TYPE);
 }
+
+TEST_CASE("Strict node/state compare and stack/heap Nauty canonicalization preserve exact labels") {
+    BNGcore::LabelStateType stType("st", "0");
+    stType.add_state("1");
+    stType.add_state("P");
+    BNGcore::EntityType molA("A", BNGcore::ENTITY_NODE_TYPE, BNGcore::NULL_STATE_TYPE);
+    BNGcore::EntityType molB("B", BNGcore::ENTITY_NODE_TYPE, BNGcore::NULL_STATE_TYPE);
+    BNGcore::EntityType compX_A("x", molA, stType);
+    BNGcore::EntityType compX_B("x", molB, stType);
+
+    // compare_node_types_strict: pointer identity, lexical name, and parent-type tie-break.
+    REQUIRE(BNGcore::compare_node_types_strict(molA, molA) == 0);
+    REQUIRE(BNGcore::compare_node_types_strict(molA, molB) < 0);
+    REQUIRE(BNGcore::compare_node_types_strict(molB, molA) > 0);
+    REQUIRE(BNGcore::compare_node_types_strict(compX_A, compX_B) < 0);
+    REQUIRE(BNGcore::compare_node_types_strict(compX_B, compX_A) > 0);
+
+    // compare_states_strict: singleton identity, same-type LabelState, and BondState ordering.
+    BNGcore::LabelState s0(stType, "0");
+    BNGcore::LabelState s1(stType, "1");
+    BNGcore::LabelState sP(stType, "P");
+    REQUIRE(BNGcore::compare_states_strict(s0, s0) == 0);
+    REQUIRE(BNGcore::compare_states_strict(s0, s1) < 0);
+    REQUIRE(BNGcore::compare_states_strict(sP, s1) > 0);
+    REQUIRE(BNGcore::compare_states_strict(BNGcore::BOUND_STATE, BNGcore::BOUND_STATE) == 0);
+    REQUIRE(BNGcore::compare_states_strict(BNGcore::BOUND_STATE, BNGcore::UNBOUND_STATE) != 0);
+
+    // Verify canonical labeling on a large symmetric ring (>128 nodes, exercising heap fallback)
+    // and repeated calls reusing the persistent Nauty canonical-graph buffer.
+    auto buildRing = [&](int numMols, bool reverseAdd) {
+        BNGcore::PatternGraph g;
+        std::vector<BNGcore::Node*> lefts;
+        std::vector<BNGcore::Node*> rights;
+        for (int i = 0; i < numMols; ++i) {
+            int idx = reverseAdd ? (numMols - 1 - i) : i;
+            auto* m = new BNGcore::Node(molA);
+            auto* c1 = new BNGcore::Node(compX_A);
+            auto* c2 = new BNGcore::Node(compX_A);
+            c1->set_state((idx % 2 == 0) ? s0 : s1);
+            c2->set_state(s0);
+            g.add_node(m);
+            g.add_node(c1);
+            g.add_node(c2);
+            g.add_edge(m, c1);
+            g.add_edge(m, c2);
+            lefts.push_back(c1);
+            rights.push_back(c2);
+        }
+        for (int i = 0; i < numMols; ++i) {
+            auto* b = new BNGcore::Node(BNGcore::BOND_NODE_TYPE);
+            b->set_state(BNGcore::BOUND_STATE);
+            g.add_node(b);
+            g.add_edge(rights[static_cast<std::size_t>(i)], b);
+            g.add_edge(lefts[static_cast<std::size_t>((i + 1) % numMols)], b);
+        }
+        return g;
+    };
+
+    // 40 molecules * 4 nodes = 160 nodes (> kStackMax=128)
+    auto gLarge1 = buildRing(40, false);
+    auto gLarge2 = buildRing(40, true);
+    const std::string lbl1 = gLarge1.get_label_ref();
+    const std::string lbl2 = gLarge2.get_label();
+    REQUIRE(!lbl1.empty());
+    REQUIRE(lbl1 == lbl2);
+
+    // Small symmetric graph immediately after large graph (persistent Nauty buffer shrink/reuse).
+    auto gSmall1 = buildRing(4, false);
+    auto gSmall2 = buildRing(4, true);
+    REQUIRE(gSmall1.get_label_ref() == gSmall2.get_label());
+}
+
+TEST_CASE("PatternGraph::structure_version invalidates PatternMatching cache on mutation") {
+    BNGcore::LabelStateType stType("st", "0");
+    stType.add_state("1");
+    BNGcore::EntityType molA("A", BNGcore::ENTITY_NODE_TYPE, BNGcore::NULL_STATE_TYPE);
+    BNGcore::EntityType compX("x", molA, stType);
+
+    // Target: A(x~1)
+    BNGcore::PatternGraph target;
+    auto* tm = new BNGcore::Node(molA);
+    auto* tc = new BNGcore::Node(compX);
+    tc->set_state(BNGcore::LabelState(stType, "1"));
+    target.add_node(tm);
+    target.add_node(tc);
+    target.add_edge(tm, tc);
+
+    // Pattern: initially A(x~0) -> 0 matches
+    BNGcore::PatternGraph pattern;
+    auto* pm = new BNGcore::Node(molA);
+    auto* pc = new BNGcore::Node(compX);
+    pc->set_state(BNGcore::LabelState(stType, "0"));
+    pattern.add_node(pm);
+    pattern.add_node(pc);
+    pattern.add_edge(pm, pc);
+
+    const uint64_t v0 = pattern.structure_version();
+    REQUIRE(!bng::core::patternMatchesSpecies(pattern, target));
+    REQUIRE(bng::core::countPatternMatches(pattern, target) == 0);
+
+    // Mutate pattern state in-place to A(x~1) -> must bump structure_version and match!
+    REQUIRE(pattern.set_node_state(pc, BNGcore::LabelState(stType, "1")));
+    const uint64_t v1 = pattern.structure_version();
+    REQUIRE(v1 != v0);
+    REQUIRE(bng::core::patternMatchesSpecies(pattern, target));
+    REQUIRE(bng::core::countPatternMatches(pattern, target) == 1);
+
+    // Add a required bound bond node -> must bump structure_version and stop matching!
+    auto* pb = new BNGcore::Node(BNGcore::BOND_NODE_TYPE);
+    pb->set_state(BNGcore::BOUND_STATE);
+    pattern.add_node(pb);
+    pattern.add_edge(pc, pb);
+    REQUIRE(pattern.structure_version() != v1);
+    REQUIRE(!bng::core::patternMatchesSpecies(pattern, target));
+    REQUIRE(bng::core::countPatternMatches(pattern, target) == 0);
+}

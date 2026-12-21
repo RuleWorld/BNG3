@@ -1,5 +1,7 @@
 #include "core/PatternMatching.hpp"
 
+#include <array>
+#include <memory>
 #include <set>
 #include <unordered_map>
 #include <unordered_set>
@@ -139,14 +141,46 @@ inline bool matchRespectsBioNetGenSemantics(
     return true;
 }
 
+struct CachedPatternEntry {
+    const BNGcore::PatternGraph* pattern = nullptr;
+    uint64_t version = 0;
+    CompiledPatternSpec spec;
+    std::unique_ptr<BNGcore::UllmannSGIso> matcher;
+};
+
+CachedPatternEntry& acquireCachedMatcher(
+    const BNGcore::PatternGraph& pattern,
+    const BNGcore::PatternGraph& target) {
+    constexpr std::size_t kCacheSize = 16;
+    thread_local std::array<CachedPatternEntry, kCacheSize> cache{};
+    thread_local std::size_t nextEvict = 0;
+
+    const uint64_t ver = pattern.structure_version();
+    for (auto& entry : cache) {
+        if (entry.pattern == &pattern && entry.version == ver && entry.matcher) {
+            entry.matcher->reset_target(target);
+            return entry;
+        }
+    }
+
+    auto& slot = cache[nextEvict];
+    nextEvict = (nextEvict + 1) & (kCacheSize - 1);
+    slot.pattern = &pattern;
+    slot.version = ver;
+    slot.spec = compilePatternSpec(pattern);
+    slot.matcher = std::make_unique<BNGcore::UllmannSGIso>(pattern, target);
+    return slot;
+}
+
 } // namespace
 
 bool patternMatchesSpecies(const BNGcore::PatternGraph& pattern,
                            const BNGcore::PatternGraph& target) {
     if (pattern.empty()) return true;
     if (target.empty()) return false;
-    const auto spec = compilePatternSpec(pattern);
-    BNGcore::UllmannSGIso matcher(pattern, target);
+    auto& entry = acquireCachedMatcher(pattern, target);
+    const auto& spec = entry.spec;
+    auto& matcher = *entry.matcher;
     bool matched = false;
     matcher.for_each_match([&](BNGcore::Node* const* cur, std::size_t pa) -> bool {
         if (matchRespectsBioNetGenSemantics(spec, cur, pa)) {
@@ -171,8 +205,9 @@ bool patternMatchesSpecies(const ast::SpeciesGraph& patternSpecies,
 std::size_t countPatternMatches(const BNGcore::PatternGraph& pattern,
                                 const BNGcore::PatternGraph& target) {
     if (pattern.empty() || target.empty()) return 0;
-    const auto spec = compilePatternSpec(pattern);
-    BNGcore::UllmannSGIso matcher(pattern, target);
+    auto& entry = acquireCachedMatcher(pattern, target);
+    const auto& spec = entry.spec;
+    auto& matcher = *entry.matcher;
     if (!spec.hasWildcardBond) {
         std::size_t count = 0;
         matcher.for_each_match([&](BNGcore::Node* const* cur, std::size_t pa) -> bool {
@@ -233,10 +268,11 @@ std::size_t countPatternMatchesForScopedMoleculeImpl(
     if (scopedMolecule == nullptr) return 0;
     if (pattern.empty() || target.empty()) return 0;
 
-    const auto spec = compilePatternSpec(pattern);
+    auto& entry = acquireCachedMatcher(pattern, target);
+    const auto& spec = entry.spec;
     if (spec.firstMolNode == nullptr) return 0;
 
-    BNGcore::UllmannSGIso matcher(pattern, target);
+    auto& matcher = *entry.matcher;
     // Pin the first pattern molecule to `scopedMolecule` directly in M0 so
     // refinement and backtracking only explore embeddings anchored at this molecule.
     matcher.constrain_node(spec.firstMolNode, scopedMolecule);
