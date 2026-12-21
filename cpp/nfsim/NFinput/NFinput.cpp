@@ -2438,9 +2438,23 @@ static string initStartSpeciesBody(
 				for (Element *m = pListOfMol->FirstChildElement("Molecule"); m != nullptr; m = m->NextSiblingElement("Molecule")) {
 					molCount++;
 				}
+				Element *pFixedBonds = pListOfMol->NextSiblingElement("ListOfBonds");
+				bool fixedHasBond = pFixedBonds && pFixedBonds->FirstChildElement("Bond");
 				if (molCount > 1) {
 					cerr << "ERROR: Fixed multi-molecule species '" << speciesName
 						 << "' is not supported in NFsim. Only single-molecule fixed species are supported." << endl;
+					return "";
+				} else if (fixedHasBond) {
+					cerr << "ERROR: Fixed species '" << speciesName << "'"
+						 << (pSpec->Attribute("name") ? string(" (") + pSpec->Attribute("name") + ")" : string())
+						 << " has a bond, which is not supported in NFsim."
+						 << " Only single-molecule fixed species with no bonds are supported." << endl;
+					return "";
+				} else if (found_population) {
+					cerr << "ERROR: Fixed species '" << speciesName << "'"
+						 << (pSpec->Attribute("name") ? string(" (") + pSpec->Attribute("name") + ")" : string())
+						 << " is of a population molecule type, which is not supported in NFsim."
+						 << " Only fixed species of particle molecule types are supported." << endl;
 					return "";
 				} else {
 					Element *pFirstMol = pListOfMol->FirstChildElement("Molecule");

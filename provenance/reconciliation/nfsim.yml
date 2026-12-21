@@ -3,7 +3,7 @@
   "schema_version": 1,
   "source": "nfsim",
   "represented_revision": "a6f9fa945c9d6e1e122e789c952260112c93f157",
-  "cutoff_revision": "a0a586be736afdeca8c47318066fe3125a68b586",
+  "cutoff_revision": "d6e5cf97fb6e1b730bd254fa51b294ee9d69aeaf",
   "owner": "akutuva21",
   "entries": [
     {
@@ -1266,6 +1266,26 @@
       "tests": [],
       "reviewer": "Antigravity technical reconciliation",
       "rationale": "Merge commit recording PR #191; parent commit is classified individually."
+    },
+    {
+      "source_revision": "e31bebb59b21b96c8f4ed5b4d2d89d023fa55642",
+      "capability": "Hold fixed ($) species by component states, not molecule type (#186)",
+      "classification": "incorporated-equivalently",
+      "bng3_reference": "cpp/nfsim/NFcore/moleculeType.cpp; cpp/nfsim/NFcore/system.cpp; cpp/nfsim/NFinput/NFinput.cpp",
+      "tests": [
+        "tests/validation/nfsim_upstream_sync.py::test_upstream_xml_regressions"
+      ],
+      "reviewer": "Antigravity technical reconciliation",
+      "rationale": "BNG3's embedded NFsim holds fixed ($) species by exact component states and compartment (MoleculeType::addFixedSpec) and now refuses self-bonded and population-type fixed species at XML load matching NFsim #186."
+    },
+    {
+      "source_revision": "d6e5cf97fb6e1b730bd254fa51b294ee9d69aeaf",
+      "capability": "Merge pull request #189 from akutuva21/fix/186-fixed-species-component-states",
+      "classification": "not-applicable",
+      "bng3_reference": "provenance/reconciliation/nfsim.yml",
+      "tests": [],
+      "reviewer": "Antigravity technical reconciliation",
+      "rationale": "Merge commit recording PR #189; parent commit e31bebb5 is classified individually."
     }
   ]
 }

@@ -40,7 +40,7 @@ struct ParamList =>
 sub copyConstant
 {
     my $plist = shift @_;
- 
+
     my $plist_copy = ParamList::new();
     foreach my $param ( @{$plist->Array} )
     {
@@ -48,11 +48,11 @@ sub copyConstant
         my $param_copy = $param->copyConstant( $plist );
         $plist_copy->add( $param_copy );
     }
-    
+
     # check and sort paramlist
 	if ( my $err = $plist_copy->check() ) {  print "complain about parameter check\n";  return undef;  }
-	if ( my $err = $plist_copy->sort()  ) {  print "complain about parameter sort\n";   return undef;  }    
-    
+	if ( my $err = $plist_copy->sort()  ) {  print "complain about parameter sort\n";   return undef;  }
+
     return $plist_copy;
 }
 
@@ -93,7 +93,7 @@ sub lookup
     my $plist = shift @_;
     my $name  = shift @_;
 
-    my $param;  
+    my $param;
     if ( exists $plist->Hash->{$name} )
     {
         return $plist->Hash->{$name}, "";
@@ -117,10 +117,10 @@ sub lookup
 sub getChildList
 {
     my $plist = shift;
-    
+
     my $child = ParamList::new();
     $child->Parent( $plist );
-    
+
     return $child;
 }
 
@@ -139,7 +139,7 @@ sub getName
 {
     my $plist    = shift;
     my $basename = (@_) ? shift : "k";
-  
+
     # Find unused name
     # Optimization: start from the number of parameters to likely find a free spot faster
     # if many parameters with the same basename exist.
@@ -148,7 +148,7 @@ sub getName
     {
         ++$index;
     }
-    
+
     # Fallback if we jumped too far
     if ($index > 1) {
         my $low = 1;
@@ -174,7 +174,7 @@ sub evaluate
     my $plist  = shift @_;
     my $name   = shift @_;
     my $args   = @_ ? shift @_ : [];
-    my $level  = @_ ? shift @_ : 0;  
+    my $level  = @_ ? shift @_ : 0;
 
     my ($param,$err) = $plist->lookup($name);
     if (defined $param)
@@ -183,7 +183,7 @@ sub evaluate
         return $param->evaluate($args, $plist, $level + 1);
     }
     elsif ( isReal($name) )
-    {   
+    {
         # in a few cases, a simple number may appear where a parameter name is expected
         # (e.g. Concentration). In these cases, just return the value.
         return $name;
@@ -226,10 +226,10 @@ sub readString
 
     # Remove leading whitespace
     $$sptr =~ s/^\s*//;
-    
+
     # Remove leading numeric index, if any
     $$sptr =~ s/^\d+\s+//; # Can't deprecate this because indices used in NET files
-    
+
     # Remove leading label, if any
 	if ( $$sptr =~ s/^(\w+)\s*:\s+// )
 	{
@@ -237,11 +237,11 @@ sub readString
 		my $label = $1;
 		if ($label =~ /^\d/) {  return "Syntax error (label begins with a number) at '$label'";  }
 	}
-		
+
 	# Check name for leading number
 	my $sptr_left = $$sptr;
 	unless ( $sptr_left =~ s/^([A-Za-z_]\w*)// )
-	{ 
+	{
 		return "Syntax error (parameter name begins with a number) at '$$sptr'";
 	}
     $name = $1;
@@ -263,6 +263,13 @@ sub readString
     # string should be empty now.
     if ($$sptr) {  return "Syntax error (invalid trailing characters) at $$sptr";  }
     $expr->setAllowForward(0);
+
+    # Reject tfun() in the parameters block (issue #392): parameters must be constants
+    my ($assigned_param) = $plist->lookup($name);
+    if ( defined $assigned_param && defined $assigned_param->Expr && $assigned_param->Expr->hasTfun() )
+    {
+        return "tfun() cannot be used in the parameters block (parameter '$name'); define it in the functions block instead";
+    }
 
     if ( $comment ne '' )
     {
@@ -315,7 +322,7 @@ sub readXML
             }
             else
             {   # redefining parameters is not allowed
-                $err = "Parameter->readXML: attempt to redefine parameter $name is not allowed"; 
+                $err = "Parameter->readXML: attempt to redefine parameter $name is not allowed";
                 return $err;
             }
         }
@@ -372,7 +379,7 @@ sub add
 
     # Find existing parameter
     (my $old_param) = $plist->lookup( $param->Name );
-    
+
     # Is this a new parameter definition or a redefinition?
     if ( defined $old_param )
     {   # overwriting exisitng parameter!
@@ -459,14 +466,14 @@ sub set
         # Return leaving param unset if no rhs
 #        if ($rhs eq '')
 #        {
-#        	return '';   
+#        	return '';
 #        }
     }
 
 	# Return leaving param unset if no rhs
     if ($rhs eq '')
     {
-     	return '';   
+         return '';
     }
 
 #    if ($param->Expr ne '')
@@ -483,12 +490,12 @@ sub set
     {
         my $expr = Expression->new( Type=>'NUM', Arglist=>[$rhs] );
         $rhs = $expr;
-    } 
+    }
 
     # Set Param->Expression
     $param->Expr($rhs);
     delete $plist->ProvisionalFunc->{$param->Name};
-    
+
     # Set Param->Type
     if ($type ne '')
     {
@@ -499,16 +506,16 @@ sub set
         elsif ( $type eq 'Function' )
         {
             # create a function out of the RHS expression
-            my $fun = Function->new();   
+            my $fun = Function->new();
             $fun->Name($param->Name);
             $fun->Expr($param->Expr);
             # look for variables with expression
-            my $vhash = $param->Expr->getVariables($plist);       
+            my $vhash = $param->Expr->getVariables($plist);
             #  find local variables and assign as function arguments
             my @args = keys %{$vhash->{Local}};
-            $fun->Args([@args]);           
+            $fun->Args([@args]);
             # finally, point param Ref field to this function
-            $param->Ref($fun);                
+            $param->Ref($fun);
         }
     }
     elsif ($rhs->Type eq 'NUM')
@@ -519,8 +526,8 @@ sub set
     {
         # Get hash of variables reference in Expr
         my $vhash = $param->Expr->getVariables($plist);
-        # If expression has undefined parameter types make it a 'Function' type to be safe
-        if ( exists $vhash->{'Observable'} || exists $vhash->{'Function'} || exists $vhash->{'UNDEF'} ) 
+        # If expression has undefined parameter types or tfun() calls, make it a 'Function' type
+        if ( exists $vhash->{'Observable'} || exists $vhash->{'Function'} || exists $vhash->{'UNDEF'} || $param->Expr->hasTfun() )
         {
             $param->setType('Function');
             my $fun= Function->new();
@@ -530,7 +537,7 @@ sub set
             $fun->Args([@args]);
             $param->Ref($fun);
             # Track parameters provisionally typed as Function solely due to forward references (issue #344)
-            if ( exists $vhash->{'UNDEF'} && !exists $vhash->{'Observable'} && !exists $vhash->{'Function'} )
+            if ( exists $vhash->{'UNDEF'} && !exists $vhash->{'Observable'} && !exists $vhash->{'Function'} && !$param->Expr->hasTfun() )
             {
                 $plist->ProvisionalFunc->{$param->Name} = 1;
             }
@@ -580,7 +587,7 @@ sub toString
 # This serves an input file in SSC which contains information corresponding to our parameters block in BNG
 sub writeSSCcfg
 {
-    my $plist = shift;   
+    my $plist = shift;
 
     my $out = "# begin parameters\n";
     my $iparam = 1;
@@ -622,7 +629,7 @@ sub writeBNGL
     my $out .= "begin parameters\n";
     foreach my $param (@{$plist->Array})
     {
-        next unless ( $param->Type =~ /^Constant/ ); 
+        next unless ( $param->Type =~ /^Constant/ );
 
         if ( $user_params->{'pretty_formatting'} )
         {   # no parameter index
@@ -637,7 +644,7 @@ sub writeBNGL
 
         if ( $user_params->{'evaluate_expressions'} )
         {   # evaluate expression (return a number)
-     	    $out .= $param->evaluate([], $plist);            
+             $out .= $param->evaluate([], $plist);
         }
         else
         {   # write parameter expression as a string
@@ -655,10 +662,10 @@ sub writeBNGL
             $out .= "  # " . $param->Type . (($comment ne '') ? "  $comment" : "") . "\n";
         }
 
-        ++$iparam; 
+        ++$iparam;
     }
     $out .= "end parameters\n";
-    
+
     return $out;
 }
 
@@ -683,7 +690,7 @@ sub writeFunctions
         {
 		    my $type= $param->Type;
             next unless ( $param->Type eq 'Function' );
-        
+
             my $string = $param->Ref->toString( $plist, 1);
             $string =~ /\=/g;
             $max_length = ( pos $string > $max_length ) ? pos $string : $max_length;
@@ -696,7 +703,7 @@ sub writeFunctions
     {
 		my $type= $param->Type;
         next unless ( $param->Type eq 'Function' );
-        
+
         if ( $user_params->{'pretty_formatting'} )
         {   # no function index
             $out .= '  ' . $param->Ref->toString( $plist, 1, $max_length) . "\n";
@@ -710,10 +717,10 @@ sub writeFunctions
         ++$iparam;
     }
     $out.="end functions\n";
-	
+
 	# Don't output null block
     if ( $iparam==1 ){  $out = '';  }
- 
+
     return $out;
 }
 
@@ -728,7 +735,7 @@ sub writeFunctions
 sub copyFunctions
 {
     my $plist = shift;
-    
+
     my $fcn_copies = [];
     foreach my $param ( @{$plist->Array} )
     {
@@ -739,7 +746,7 @@ sub copyFunctions
             push @$fcn_copies, $fcn_copy;
         }
     }
-    
+
     return $fcn_copies;
 }
 
@@ -756,17 +763,17 @@ sub deleteLocal
 {
     my $plist = shift;
     my $pname = shift;
-    
+
     # Find parameter
     my ($param,$err) = $plist->lookup($pname);
     if ($err) {  return($err);  }
-    
+
     # check that this is a local type
     if ($param->Type ne 'Local') {  return "Parameter $pname is not a local parameter";  }
-    
+
     # remove param from lookup hash
     delete $plist->Hash->{$pname};
-    
+
     # undefine parameter object
     %{$param} = ();
     $param = undef;
@@ -787,14 +794,14 @@ sub deleteParam
 {
     my $plist = shift;
     my $pname = shift;
-    
+
     # Find parameter
     my ($param,$err) = $plist->lookup($pname);
     if ($err) {  return($err);  }
-    
+
     # remove param from hash
     delete $plist->Hash->{$pname};
-    
+
     # remove param from array more efficiently (splice in loop avoids full array copy)
     for (my $i = 0; $i < @{$plist->Array}; $i++) {
         if ($plist->Array->[$i] == $param) {
@@ -831,7 +838,7 @@ sub check
 {
     my $plist = shift;
     my $err  = '';
-  
+
     foreach my $param (@{$plist->Unchecked})
     {
         # Check that variable has defined value
@@ -864,7 +871,7 @@ sub check
             last;
         }
     }
-  
+
     # Reset list of Unchecked parameters if all parameters passed checks.
     unless ( $err )
     {
@@ -973,7 +980,7 @@ sub _visit_function
     {
         $plist = shift;
         $err   = '';
-    
+
         $plist->Array( [sort by_depends @{$plist->Array}] );
         return($err);
     }
@@ -996,7 +1003,7 @@ sub _visit_function
         {
             return(0);
         }
-    
+
         if ($dep_b)
         {   #printf "%s depends on %s\n", $b->Name, $a->Name;
             return(-1);
@@ -1022,20 +1029,20 @@ sub _visit_function
 sub indexParams
 {
     my $plist = shift;
-    my $err;  
-    
+    my $err;
+
     # check parameter list for undefined and cyclic dependency
     ($err) = $plist->check();
     if ( $err ) { return ( undef, $err) };
-    
+
     # sort paramlist by dependency!
     ($err) = $plist->sort();
-    if ( $err ) { return ( undef, $err) };    
+    if ( $err ) { return ( undef, $err) };
 
     # index parameter types
     my $n_expressions = 0;
     my $n_observables = 0;
-        
+
     # loop through parameters and generate
     foreach my $param ( @{ $plist->Array } )
     {
@@ -1048,10 +1055,10 @@ sub indexParams
             ++$n_expressions;
         }
         elsif ( $type eq 'ConstantExpression' )
-        {        
+        {
             $param->Index( $n_expressions );
             $param->CVodeRef( "NV_Ith_S(expressions,$n_expressions)" );
-            ++$n_expressions;    
+            ++$n_expressions;
         }
         elsif ( $type eq 'Observable' )
         {
@@ -1082,18 +1089,18 @@ sub indexParams
 sub getCVodeExpressionDefs
 {
     my $plist = shift;
-    
+
     # !!! Assume that parameter list is checked and sorted by dependency !!!
 
     # expression definition string
     my $expr_defs = '';
     # to hold errors..
-    my $err;  
+    my $err;
     # count constants
-    my $n_constants   = 0;   
+    my $n_constants   = 0;
     # size of the indent
     my $indent = '    ';
-    
+
     # loop through parameters and generate
     foreach my $param ( @{ $plist->Array } )
     {
@@ -1106,9 +1113,9 @@ sub getCVodeExpressionDefs
             ++$n_constants;
         }
         elsif ( $type eq 'ConstantExpression' )
-        {   
+        {
             # constant expressions are defined in terms of other expressions
-            $expr_defs .= $indent . $param->getCVodeName() . " = " .  $param->Expr->toCVodeString( $plist ) . ";\n";    
+            $expr_defs .= $indent . $param->getCVodeName() . " = " .  $param->Expr->toCVodeString( $plist ) . ";\n";
         }
     }
 
@@ -1128,20 +1135,20 @@ sub getCVodeExpressionDefs
 sub getMatlabExpressionDefs
 {
     my $plist = shift;
-    
+
     # !!! Assume that parameter list is checked and sorted by dependency !!!
 
     # expression definition string
     my $expr_defs = '';
     # to hold errors..
-    my $err;  
+    my $err;
     # count constants
-    my $n_constants = 0;   
+    my $n_constants = 0;
     # size of the indent
     my $indent = '    ';
     # matlab array index offset
     my $offset = 1;
-    
+
     # loop through parameters and generate
     foreach my $param ( @{ $plist->Array } )
     {
@@ -1154,9 +1161,9 @@ sub getMatlabExpressionDefs
             ++$n_constants;
         }
         elsif ( $type eq 'ConstantExpression' )
-        {   
+        {
             # constant expressions are defined in terms of other expressions
-            $expr_defs .= $indent . $param->getMatlabName() . " = " .  $param->Expr->toMatlabString( $plist ) . ";\n";    
+            $expr_defs .= $indent . $param->getMatlabName() . " = " .  $param->Expr->toMatlabString( $plist ) . ";\n";
         }
     }
 
@@ -1179,10 +1186,10 @@ sub getCVodeObservableDefs
     # expression definition string
     my $obsrv_defs = '';
     # to hold errors..
-    my $err;   
+    my $err;
     # size of the indent
     my $indent = '    ';
-    
+
     # loop through parameters and generate observable definitions
     foreach my $param ( @{ $plist->Array } )
     {
@@ -1213,10 +1220,10 @@ sub getMatlabObservableDefs
     # expression definition string
     my $obsrv_defs = '';
     # to hold errors..
-    my $err;   
+    my $err;
     # size of the indent
     my $indent = '    ';
-    
+
     # loop through parameters and generate observable definitions
     foreach my $param ( @{ $plist->Array } )
     {
@@ -1244,22 +1251,22 @@ sub getMatlabObservableDefs
 sub getMatlabConstantNames
 {
     my $plist = shift @_;
-    
+
     my $err;
-    
+
     my @default_values = ();
-    my @constant_names = ();  
+    my @constant_names = ();
 
     # loop through parameters and generate names and values for constants
     foreach my $param ( @{ $plist->Array } )
     {
         if ( $param->Type eq 'Constant')
         {
-  		    push @default_values, $param->evaluate([], $plist); 
+              push @default_values, $param->evaluate([], $plist);
   		    push @constant_names, "'" . $param->Name . "'";
-        }    
+        }
     }
-    
+
     return ( join(', ', @constant_names), join(', ', @default_values), $err );
 }
 
@@ -1275,19 +1282,19 @@ sub getMatlabConstantNames
 sub getMatlabObservableNames
 {
     my $plist = shift;
-    
+
     my $err;
-    
-    my @observable_names = ();  
+
+    my @observable_names = ();
     # loop through params and find observables
     foreach my $param ( @{ $plist->Array } )
     {
         if    ( $param->Type eq 'Observable')
         {
 	        push @observable_names, "'" . $param->Name . "'";
-        }    
+        }
     }
-    
+
     return ( join(', ', @observable_names), $err );
 }
 
@@ -1298,13 +1305,13 @@ sub getMatlabObservableNames
 ###
 
 
- 
+
 # count the number of parameters with a type
 sub countType
 {
     my $plist = shift;
     my $type  = shift;
-    
+
     my $count = 0;
     foreach my $param ( @{$plist->Array} )
     {

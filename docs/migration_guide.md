@@ -8,9 +8,9 @@ For the complete, searchable family-by-family table of every user-visible change
 
 | Software | `v3.0.0a1` pre-release (`8482215c`) | Source `main` (`90832910`) |
 | --- | --- | --- |
-| **BNG2 (`RuleWorld/bionetgen`)** | `9601746f8884ed19ab2acea49fe87fc4660ace46` | `a2770c3af8d249fec2ba0b4c99012c2049e8646b` (BioNetGen 2.9.5 + #364–#381) |
-| **NFsim (`RuleWorld/NFsim`)** | `8c449bbccc4a0c54586ae562f46f4955e65fe876` | `a0a586be736afdeca8c47318066fe3125a68b586` (NFsim v2.0.1 + #160–#191) |
-| **PyBioNetGen (`RuleWorld/PyBioNetGen`)** | `28bf351a9bbfc197e19487c26dedda683716bb64` (v0.8.7 lineage) | `cbfa145819765a9eb758bc4086576951d9a2e16b` (v0.8.7 + #118–#120) |
+| **BNG2 (`RuleWorld/bionetgen`)** | `9601746f8884ed19ab2acea49fe87fc4660ace46` | `391732d6a2195b7b8a3ae2a343dae6eb4e639ef4` (BioNetGen 2.9.7) |
+| **NFsim (`RuleWorld/NFsim`)** | `8c449bbccc4a0c54586ae562f46f4955e65fe876` | `d6e5cf97fb6e1b730bd254fa51b294ee9d69aeaf` (NFsim v2.0.1 + #160–#189) |
+| **PyBioNetGen (`RuleWorld/PyBioNetGen`)** | `28bf351a9bbfc197e19487c26dedda683716bb64` (v0.8.7 lineage) | `ccb23ee06b08eb15a16fd11c60d5362e48a4faf9` (v0.8.9) |
 
 All pins are recorded in [`provenance/upstreams.lock.yml`](../provenance/upstreams.lock.yml), release scope in [CAPABILITY_UNION_INVENTORY.md](CAPABILITY_UNION_INVENTORY.md), policy in [DECISIONS.md](DECISIONS.md), and live qualification evidence in [CURRENT_PROGRESS.md](CURRENT_PROGRESS.md). Changes landed on `main` after `v3.0.0a1` are labeled **(post-`v3.0.0a1` `main`)**.
 
@@ -398,7 +398,7 @@ network.write_model("decay_copy.net")
 
 ## PyBioNetGen Compatibility Boundaries
 
-The migration reference is PyBioNetGen `cbfa145819765a9eb758bc4086576951d9a2e16b` ([`provenance/upstreams.lock.yml`](../provenance/upstreams.lock.yml)). For the complete symbol-by-symbol breakdown, see [Detailed BNG2 & PyBioNetGen Change Reference](bng2_migration_reference.md).
+The migration reference is PyBioNetGen `ccb23ee06b08eb15a16fd11c60d5362e48a4faf9` ([`provenance/upstreams.lock.yml`](../provenance/upstreams.lock.yml)). For the complete symbol-by-symbol breakdown, see [Detailed BNG2 & PyBioNetGen Change Reference](bng2_migration_reference.md).
 
 - **Retained compatibility modules:** `bionetgen.bngmodel`, `bionetgen.BNGResult`, `bionetgen.network.network.Network`, `bionetgen.sim_getter` (RoadRunner via optional `libroadrunner`), `bionetgen.simulator.csimulator`, `bionetgen.core.exc` (`BNGError`, `BNGFormatError`, `BNGSimError`), and lazy SymPy helpers (`SympyOdes`, `export_sympy_odes`, `extract_odes_from_mexfile`) remain importable.
 - **`modelapi.runner.run`:** Accepts `simulator`, `format`, `method`, `t_span`, `n_points`, and `timeout` (using the native worker for subprocess/timeout); retains PyBioNetGen's `n_points + 1` output row convention for single-simulation overrides.

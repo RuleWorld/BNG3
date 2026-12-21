@@ -60,8 +60,16 @@ class ModelBlock:
         self.name = "ModelBlock"
         self.comment = (None, None)
         self._changes = OrderedDict()
-        self._recompile = False
+        self._recompile_val = False
         self.items = OrderedDict()
+
+    @property
+    def _recompile(self) -> bool:
+        return bool(self._recompile_val or self._changes)
+
+    @_recompile.setter
+    def _recompile(self, value: bool) -> None:
+        self._recompile_val = bool(value)
 
     def __str__(self) -> str:
         return self.gen_string()
