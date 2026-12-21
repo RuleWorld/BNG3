@@ -304,6 +304,7 @@ namespace BNGcore
             virtual bool  operator== ( const State & state2 ) const;
             virtual bool  less ( const State & state2 ) const;
             virtual bool  is_wildcard ( ) const;
+            inline const std::string & raw_value ( ) const noexcept { return state; }
             inline bool   equals_same_type ( const LabelState & other ) const
             {
                 if ( is_wildcard_ || other.is_wildcard_ ) return true;
@@ -594,6 +595,8 @@ namespace BNGcore
 
             // compare nodes for canonical sorting (compares type, state, and index)
             static bool  less ( const Node * node1, const Node * node2 );
+            // compare nodes by type and state only (for find_canonical_order(false))
+            static bool  less_ignoring_index ( const Node * node1, const Node * node2 );
             // compare nodes for index sorting (compares index only)
             static bool  less_by_index ( const Node * node1, const Node * node2 );
             // validate typing of this node
@@ -641,6 +644,63 @@ namespace BNGcore
     //////////////////
     // PatternGraph //
     //////////////////
+
+    // Fast 3-way string comparison with 1-byte first-character early exit.
+    inline int compare_strings_fast ( const std::string & a, const std::string & b ) noexcept
+    {
+        const size_t na = a.size();
+        const size_t nb = b.size();
+        if ( na > 0 && nb > 0 )
+        {
+            const unsigned char ca = static_cast<unsigned char>(a[0]);
+            const unsigned char cb = static_cast<unsigned char>(b[0]);
+            if ( ca != cb ) return (ca < cb) ? -1 : 1;
+            if ( na == 1 && nb == 1 ) return 0;
+        }
+        return a.compare( b );
+    }
+
+    // Strict 3-way NodeType comparison (pointer identity + name + parent type).
+    inline int compare_node_types_strict ( const NodeType & a, const NodeType & b )
+    {
+        if ( &a == &b ) return 0;
+        const int nameCmp = compare_strings_fast( a.get_type_name(), b.get_type_name() );
+        if ( nameCmp != 0 ) return nameCmp;
+        const bool aHasParent = a.has_parent_type();
+        const bool bHasParent = b.has_parent_type();
+        if ( aHasParent != bHasParent ) return aHasParent ? 1 : -1;
+        if ( aHasParent )
+        {
+            const auto & aParent = a.get_parent_type();
+            const auto & bParent = b.get_parent_type();
+            if ( &aParent != &bParent )
+            {
+                const int pCmp = compare_strings_fast( aParent.get_type_name(), bParent.get_type_name() );
+                if ( pCmp != 0 ) return pCmp;
+            }
+        }
+        return 0;
+    }
+
+    // Strict 3-way State comparison (pointer identity + direct LabelState/BondState
+    // fast path without double virtual State::less() dispatch).
+    inline int compare_states_strict ( const State & a, const State & b )
+    {
+        if ( &a == &b ) return 0;
+        if ( const LabelState * la = a.asLabelState() )
+        {
+            if ( const LabelState * lb = b.asLabelState() )
+            {
+                if ( &la->get_type() == &lb->get_type() )
+                {
+                    return compare_strings_fast( la->raw_value(), lb->raw_value() );
+                }
+            }
+        }
+        if ( a.less( b ) ) return -1;
+        if ( b.less( a ) ) return 1;
+        return 0;
+    }
 
     // Lazy, thread-safe structural index for target PatternGraphs used by
     // UllmannSGIso and ReactionRule pre-filtering. Caches only immutable node
@@ -813,6 +873,8 @@ namespace BNGcore
             Map * copy_from_source ( const PatternGraph & source );		    
 		    // find canonical ordering of the graph nodes (this info stored internal to nodes)
 		    void  find_canonical_order ( bool preserve_prior_order ) const;
+            // build and cache canonical label directly into `label`
+            void  build_canonical_label ( bool preserve_prior_order ) const;
             void  invalidate_match_index ( ) noexcept
             {
                 PatternGraphMatchIndex * old = match_index_.exchange( nullptr, std::memory_order_acq_rel );

@@ -32,32 +32,6 @@ inline void appendInt(std::string& out, int value) {
 // threads when independent models run under py::gil_scoped_release.
 std::mutex g_nautyMutex;
 
-int compareNodeTypesStrict(const NodeType& a, const NodeType& b) {
-    if (&a == &b) return 0;
-    if (a.get_type_name() != b.get_type_name()) {
-        return a.get_type_name() < b.get_type_name() ? -1 : 1;
-    }
-    const bool aHasParent = a.has_parent_type();
-    const bool bHasParent = b.has_parent_type();
-    if (aHasParent != bHasParent) {
-        return aHasParent ? 1 : -1;
-    }
-    if (aHasParent && bHasParent) {
-        const auto& aParent = a.get_parent_type();
-        const auto& bParent = b.get_parent_type();
-        if (&aParent != &bParent && aParent.get_type_name() != bParent.get_type_name()) {
-            return aParent.get_type_name() < bParent.get_type_name() ? -1 : 1;
-        }
-    }
-    return 0;
-}
-
-int compareStatesStrict(const State& a, const State& b) {
-    if (a.less(b)) return -1;
-    if (b.less(a)) return 1;
-    return 0;
-}
-
 } // namespace
 
 
@@ -391,9 +365,9 @@ std::vector<CompSortEntry> buildSortedComponents(const Node* mol) {
     }
     std::sort(comps.begin(), comps.end(),
         [](const CompSortEntry& a, const CompSortEntry& b) -> bool {
-            const int typeCmp = compareNodeTypesStrict(a.node->get_type(), b.node->get_type());
+            const int typeCmp = compare_node_types_strict(a.node->get_type(), b.node->get_type());
             if (typeCmp != 0) return typeCmp < 0;
-            const int stateCmp = compareStatesStrict(a.node->get_state(), b.node->get_state());
+            const int stateCmp = compare_states_strict(a.node->get_state(), b.node->get_state());
             if (stateCmp != 0) return stateCmp < 0;
             if (a.bonds != b.bonds) return a.bonds > b.bonds;
             return a.node->get_index() < b.node->get_index();
@@ -468,7 +442,7 @@ std::string buildBNG2String(const node_container_t& nodes,
         if (!hasDupMolType) {
             std::sort(roots, roots + nRoots,
                 [](const Node* a, const Node* b) -> bool {
-                    const int molTypeCmp = compareNodeTypesStrict(a->get_type(), b->get_type());
+                    const int molTypeCmp = compare_node_types_strict(a->get_type(), b->get_type());
                     if (molTypeCmp != 0) return molTypeCmp < 0;
                     return a->get_index() < b->get_index();
                 });
@@ -495,15 +469,15 @@ std::string buildBNG2String(const node_container_t& nodes,
                 [&](std::size_t ia, std::size_t ib) -> bool {
                     const Node* a = roots[ia];
                     const Node* b = roots[ib];
-                    const int molTypeCmp = compareNodeTypesStrict(a->get_type(), b->get_type());
+                    const int molTypeCmp = compare_node_types_strict(a->get_type(), b->get_type());
                     if (molTypeCmp != 0) return molTypeCmp < 0;
                     const auto& ac = getComps(ia);
                     const auto& bc = getComps(ib);
                     if (ac.size() != bc.size()) return ac.size() < bc.size();
                     for (std::size_t i = 0; i < ac.size(); ++i) {
-                        const int compTypeCmp = compareNodeTypesStrict(ac[i].node->get_type(), bc[i].node->get_type());
+                        const int compTypeCmp = compare_node_types_strict(ac[i].node->get_type(), bc[i].node->get_type());
                         if (compTypeCmp != 0) return compTypeCmp < 0;
-                        const int compStateCmp = compareStatesStrict(ac[i].node->get_state(), bc[i].node->get_state());
+                        const int compStateCmp = compare_states_strict(ac[i].node->get_state(), bc[i].node->get_state());
                         if (compStateCmp != 0) return compStateCmp < 0;
                         if (ac[i].bonds != bc[i].bonds) return ac[i].bonds > bc[i].bonds;
                     }
@@ -589,7 +563,7 @@ PatternGraph::get_label_ref ( ) const
 {
     if ( !rawString_.empty() ) return rawString_;
     if ( canonical_flag ) return label;
-    get_label(false);
+    build_canonical_label( false );
     return label;
 }
 
@@ -604,8 +578,14 @@ PatternGraph::get_label ( bool preserve_prior_order ) const
 
     // return canonical label if it's available
     if ( canonical_flag ) return label;
-    
-    // else
+
+    build_canonical_label( preserve_prior_order );
+    return label;
+}
+
+void
+PatternGraph::build_canonical_label ( bool preserve_prior_order ) const
+{
     find_canonical_order( preserve_prior_order );
 
     // build canonical label directly in std::string (avoiding stringstream overhead)
@@ -615,7 +595,20 @@ PatternGraph::get_label ( bool preserve_prior_order ) const
 
     // Place nodes directly by canonical index [0..nv-1] when unique (O(N)),
     // falling back to stable_sort only if indices are out of range or duplicated.
-    std::vector<Node*> node_vec( nv, nullptr );
+    constexpr size_t kNodeStackMax = 128;
+    Node * node_stack[kNodeStackMax];
+    std::vector<Node*> node_heap;
+    Node ** node_vec = node_stack;
+    if ( nv > kNodeStackMax )
+    {
+        node_heap.assign( nv, nullptr );
+        node_vec = node_heap.data();
+    }
+    else if ( nv > 0 )
+    {
+        std::memset( node_stack, 0, nv * sizeof(Node*) );
+    }
+
     bool direct_placed = true;
     for ( Node * node : nodes )
     {
@@ -629,17 +622,19 @@ PatternGraph::get_label ( bool preserve_prior_order ) const
     }
     if ( !direct_placed )
     {
-        node_vec.assign( nodes.begin(), nodes.end() );
-        std::stable_sort( node_vec.begin(), node_vec.end(), Node::less_by_index );
+        for ( size_t i = 0; i < nv; ++i ) node_vec[i] = nodes[i];
+        std::stable_sort( node_vec, node_vec + nv, Node::less_by_index );
     }
 
-    std::vector<Node*> edge_vec;
-    edge_vec.reserve( 8 );
+    constexpr size_t kEdgeStackMax = 16;
+    Node * edge_stack[kEdgeStackMax];
+    std::vector<Node*> edge_heap;
 
     // write nodes
     bool first_node = true;
-    for ( Node * node : node_vec )
+    for ( size_t i = 0; i < nv; ++i )
     {
+        Node * node = node_vec[i];
         if ( !first_node )
             s += "; ";
         first_node = false;
@@ -657,32 +652,29 @@ PatternGraph::get_label ( bool preserve_prior_order ) const
         }
 
         // sort outbound edges
-        edge_vec.assign( node->edges_out_begin(), node->edges_out_end() );
-        std::sort( edge_vec.begin(), edge_vec.end(), Node::less_by_index );
+        Node ** edge_ptr = edge_stack;
+        if ( deg > kEdgeStackMax )
+        {
+            edge_heap.resize( deg );
+            edge_ptr = edge_heap.data();
+        }
+        size_t ei = 0;
+        for ( auto it = node->edges_out_begin(); it != node->edges_out_end(); ++it )
+            edge_ptr[ei++] = *it;
+        std::sort( edge_ptr, edge_ptr + deg, Node::less_by_index );
 
         // write edges
-        bool first_edge = true;
-        for ( Node * edge_target : edge_vec )
+        s += "->";
+        for ( size_t e = 0; e < deg; ++e )
         {
-            if ( first_edge )
-            {
-                s += "->";
-                first_edge = false;
-            }
-            else
-            {
-                s.push_back(',');
-            }
-            appendInt( s, edge_target->get_index() );
+            if ( e != 0 ) s.push_back(',');
+            appendInt( s, edge_ptr[e]->get_index() );
         }
     }
 
     // flag this graph as canonical (returns to false if anything modifies the graph)
     canonical_flag = true;
     label = std::move(s);
-
-    // return string
-    return label;
 }
 
 
@@ -694,10 +686,6 @@ PatternGraph::find_canonical_order ( bool preserve_prior_order ) const
     std::cout << "find_canonical_order.  preserve_prior_order=" << preserve_prior_order << std::endl;
     #endif
     
-    // reset any prior node indexing, unless preservation is desired
-    if ( !preserve_prior_order )
-        reset_index();
-
     // Empty species graphs are valid inputs.  They have no Nauty vertex or
     // partition array, so canonicalization is the empty label rather than an
     // attempt to write ptn[-1].
@@ -708,14 +696,32 @@ PatternGraph::find_canonical_order ( bool preserve_prior_order ) const
         return;
     }
 
+    if ( !preserve_prior_order )
+        canonical_flag = false;
+
     const int nv = static_cast<int>(size());
 
-    // nodes in a vector (element index is the preliminary order index)
-    std::vector<Node*> node_vec( begin(), end() );
-    // sort nodes
-    std::stable_sort( node_vec.begin(), node_vec.end(), Node::less );
-
+    // Copy nodes into a stack buffer for common graphs (<= 128 nodes) with vector fallback.
     constexpr int kStackMax = 128;
+    Node * node_stack[kStackMax];
+    std::vector<Node*> node_heap;
+    Node ** node_vec = node_stack;
+    if ( nv > kStackMax )
+    {
+        node_heap.resize( static_cast<size_t>(nv) );
+        node_vec = node_heap.data();
+    }
+    std::copy( nodes.begin(), nodes.end(), node_vec );
+
+    // When preserve_prior_order is false, all prior indices are ignored (equivalent
+    // to reset_index() before sorting), and Nauty canonicalization is independent of
+    // relative order within equal color cells — so std::sort avoids stable_sort's
+    // temporary heap merge buffer.
+    if ( preserve_prior_order )
+        std::stable_sort( node_vec, node_vec + nv, Node::less );
+    else
+        std::sort( node_vec, node_vec + nv, Node::less_ignoring_index );
+
     int lab_stack[kStackMax];
     int ptn_stack[kStackMax];
     std::vector<int> lab_heap;
@@ -739,7 +745,10 @@ PatternGraph::find_canonical_order ( bool preserve_prior_order ) const
         lab[v_index] = v_index;
         if ( v_index != 0 )
         {
-            if ( Node::less( prev_node, curr_node ) )
+            const bool strictly_less = preserve_prior_order
+                ? Node::less( prev_node, curr_node )
+                : Node::less_ignoring_index( prev_node, curr_node );
+            if ( strictly_less )
             {
                 ptn[v_index - 1] = 0;
             }
@@ -797,11 +806,43 @@ PatternGraph::find_canonical_order ( bool preserve_prior_order ) const
     // define m (see Nauty documentation)
     const int m = (nv + WORDSIZE - 1) / WORDSIZE;
 
-    // allocate data structures for Nauty
-    SG_DECL(sg);  SG_DECL(cg);
-    SG_ALLOC( sg, nv, nde, "malloc" );
-    sg.nv  = nv;   // Number of vertices
-    sg.nde = nde;  // Number of directed edges
+    // Stack-backed sparsegraph `sg` for common graphs (<= 128 nodes, <= 512 directed edges)
+    // to eliminate 3 malloc/free pairs per canonicalization.
+    constexpr int kEdgeBufStackMax = 512;
+    int sg_v_stack[kStackMax];
+    int sg_d_stack[kStackMax];
+    int sg_e_stack[kEdgeBufStackMax];
+    std::vector<int> sg_v_heap;
+    std::vector<int> sg_d_heap;
+    std::vector<int> sg_e_heap;
+    sparsegraph sg;
+    SG_INIT( sg );
+    if ( nv <= kStackMax )
+    {
+        sg.v = sg_v_stack;
+        sg.d = sg_d_stack;
+    }
+    else
+    {
+        sg_v_heap.resize( static_cast<size_t>(nv) );
+        sg_d_heap.resize( static_cast<size_t>(nv) );
+        sg.v = sg_v_heap.data();
+        sg.d = sg_d_heap.data();
+    }
+    if ( nde <= kEdgeBufStackMax )
+    {
+        sg.e = sg_e_stack;
+    }
+    else
+    {
+        sg_e_heap.resize( static_cast<size_t>(nde) );
+        sg.e = sg_e_heap.data();
+    }
+    sg.vlen = static_cast<size_t>(nv);
+    sg.dlen = static_cast<size_t>(nv);
+    sg.elen = static_cast<size_t>(nde);
+    sg.nv   = nv;   // Number of vertices
+    sg.nde  = nde;  // Number of directed edges
 
     int orbits_stack[kStackMax];
     std::vector<int> orbits_heap;
@@ -854,14 +895,13 @@ PatternGraph::find_canonical_order ( bool preserve_prior_order ) const
 
     {
         std::lock_guard<std::mutex> nautyLock( g_nautyMutex );
+        // Reuse persistent canonical-graph output buffer across calls (already
+        // serialized by g_nautyMutex), eliminating 3 malloc/free pairs per call.
+        static sparsegraph g_cg_buf = { 0, 0, nullptr, nullptr, nullptr, nullptr, 0, 0, 0, 0 };
         nauty_check( WORDSIZE, m, nv, NAUTYVERSIONID );
         nauty( (graph*)&sg, lab, ptn, NULL, orbits, &options, &stats,
-               workspace, work_len, m, nv, (graph*)&cg );
+               workspace, work_len, m, nv, (graph*)&g_cg_buf );
     }
-
-    // Free Nauty data
-    SG_FREE( sg );
-    SG_FREE( cg );
 
     // set canonical index for each node in graph
     for ( int v_index = 0; v_index < nv; ++v_index )
@@ -1028,7 +1068,7 @@ PatternGraph::has_nauty_complete_label ( ) const noexcept
         const NodeType & ut = u->get_type();
         for ( edge_const_iter_t it = u->edges_out_begin(); it != u->edges_out_end(); ++it )
         {
-            if ( compareNodeTypesStrict( ut, (*it)->get_type() ) == 0 )
+            if ( compare_node_types_strict( ut, (*it)->get_type() ) == 0 )
                 return false;
         }
     }
