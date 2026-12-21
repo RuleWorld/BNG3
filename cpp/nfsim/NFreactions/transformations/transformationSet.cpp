@@ -1126,7 +1126,7 @@ bool TransformationSet::deletedBondsMatchProducts( MappingSet ** mappingSets )
 	bool placed = !productPlacements.empty();
 	for ( unsigned int r = 0; r < n_reactants; ++r )
 	{
-		for ( unsigned int t = 0; t < getNumOfTransformations(r); ++t )
+		for ( int t = 0; t < getNumOfTransformations(r); ++t )
 		{
 			Transformation * transform = getTransformation(r, t);
 			if ( transform->getType() == TransformationFactory::BINDING )
@@ -1649,7 +1649,7 @@ Molecule * TransformationSet::getPopulationPointer( unsigned int r ) const
 }
 
 bool TransformationSet::getListOfAddedMolecules(MappingSet **mappingSets,
-		list <Molecule *> &products, int traversalLimit,
+		list <Molecule *> &products, int /*traversalLimit*/,
 		list <Molecule *> *recycledNodes)
 {
 	System *profileSystem = 0;

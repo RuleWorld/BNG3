@@ -113,11 +113,11 @@ struct NativeRateExpressionBindingSnapshot {
         : kind(NATIVE_RATE_EXPRESSION_CONSTANT), reactant(0), component(0),
           state_component(std::numeric_limits<std::uint32_t>::max()), state_value(-1),
           bond_component(std::numeric_limits<std::uint32_t>::max()), bond_state(-1),
-          molecule_type(std::numeric_limits<std::uint32_t>::max()), scope(-1),
+          molecule_type(std::numeric_limits<std::uint32_t>::max()),
           partner_molecule_type(std::numeric_limits<std::uint32_t>::max()),
           partner_component(std::numeric_limits<std::uint32_t>::max()),
           partner_state_component(std::numeric_limits<std::uint32_t>::max()),
-          partner_state_value(-1),
+          partner_state_value(-1), scope(-1),
           compartment(std::numeric_limits<std::uint32_t>::max()), compartment_ancestry(false),
           destination_compartment(std::numeric_limits<std::uint32_t>::max()), value(0.0) {}
     static NativeRateExpressionBindingSnapshot state(const std::string& name,

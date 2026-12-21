@@ -425,10 +425,6 @@ TEST_CASE("Expression: getDependencies completeness", "[Expression]") {
 
 TEST_CASE("Expression: time alias 't'", "[Expression]") {
     auto expr = Expression::identifier("t");
-    auto resolver = [](const std::string& name) -> double {
-        if (name == "time") return 99.0;
-        throw std::runtime_error("Unknown: " + name);
-    };
     // 't' should be recognized as time alias
     auto deps = expr.getDependencies();
     REQUIRE(deps.empty());

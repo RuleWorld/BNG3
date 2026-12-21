@@ -500,7 +500,7 @@ void Complex::generateCanonicalLabel ( )
         delete *node_iter;
 
     // set canonical label
-	canonical_label = labelstream.str();
+    canonical_label = labelstream.str();
 	is_canonical = true;
 	if (profile)
 		system->recordProfileCanonicalLabel(profileElapsedSeconds(profileStart),

@@ -1,4 +1,5 @@
 #include "BnglWriter.hpp"
+#include "engine/NetworkGenerator.hpp"
 
 #include <sstream>
 #include <iomanip>

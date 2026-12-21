@@ -1,9 +1,10 @@
 #pragma once
 
 #include <string>
-#include <vector>
 #include "ast/Model.hpp"
-#include "engine/NetworkGenerator.hpp"
+#include <vector>
+
+namespace bng::engine { struct GeneratedNetwork; }
 
 namespace bng::io {
 

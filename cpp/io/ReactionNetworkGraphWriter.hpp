@@ -4,7 +4,8 @@
 #include <string>
 #include <vector>
 
-#include "engine/NetworkGenerator.hpp"
+
+namespace bng::engine { struct GeneratedNetwork; }
 
 namespace bng::io {
 

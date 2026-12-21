@@ -43,12 +43,12 @@ StateChangeTransform::StateChangeTransform(int cIndex, int newValue, TemplateMol
 	this->newValue = newValue;
 	this->tm = tm;
 }
-void StateChangeTransform::apply(Mapping *m, MappingSet **ms)
+void StateChangeTransform::apply(Mapping *m, MappingSet** /*ms*/)
 {
 	m->getMolecule()->setComponentState(cIndex,newValue);
 }
 // AS2023 - alternative call sig to store a log of the transform
-void StateChangeTransform::apply(Mapping *m, MappingSet **ms, string &logstr)
+void StateChangeTransform::apply(Mapping *m, MappingSet** /*ms*/, string &logstr)
 {
 	m->getMolecule()->setComponentState(cIndex,newValue);
 	if (!logstr.empty()) {
@@ -75,13 +75,13 @@ IncrementStateTransform::IncrementStateTransform(unsigned int cIndex, TemplateMo
 	this->cIndex = cIndex;
 	this->tm = tm;
 }
-void IncrementStateTransform::apply(Mapping *m, MappingSet **ms)
+void IncrementStateTransform::apply(Mapping *m, MappingSet** /*ms*/)
 {
 	int oldValue = m->getMolecule()->getComponentState(cIndex);
 	m->getMolecule()->setComponentState(cIndex,oldValue+1);
 }
 // AS2023 - alternative call sig to store a log of the transform
-void IncrementStateTransform::apply(Mapping *m, MappingSet **ms, string &logstr)
+void IncrementStateTransform::apply(Mapping *m, MappingSet** /*ms*/, string &logstr)
 {
 	int oldValue = m->getMolecule()->getComponentState(cIndex);
 	m->getMolecule()->setComponentState(cIndex,oldValue+1);
@@ -109,13 +109,13 @@ DecrementStateTransform::DecrementStateTransform(unsigned int cIndex, TemplateMo
 	this->cIndex = cIndex;
 	this->tm = tm;
 }
-void DecrementStateTransform::apply(Mapping *m, MappingSet **ms)
+void DecrementStateTransform::apply(Mapping *m, MappingSet** /*ms*/)
 {
 	int oldValue = m->getMolecule()->getComponentState(cIndex);
 	m->getMolecule()->setComponentState(cIndex,oldValue-1);
 }
 // AS2023 - alternative call sig to store a log of the transform
-void DecrementStateTransform::apply(Mapping *m, MappingSet **ms, string &logstr)
+void DecrementStateTransform::apply(Mapping *m, MappingSet** /*ms*/, string &logstr)
 {
 	int oldValue = m->getMolecule()->getComponentState(cIndex);
 	m->getMolecule()->setComponentState(cIndex,oldValue-1);
@@ -142,7 +142,7 @@ NewMoleculeBindingTransform::NewMoleculeBindingTransform(int cIndex, int otherRe
 		BindingTransform(cIndex, otherReactantIndex, otherMappingIndex, tm)
 { }
 
-bool NewMoleculeBindingTransform::checkForNullCondition(Mapping *m, MappingSet **ms)
+bool NewMoleculeBindingTransform::checkForNullCondition(Mapping* /*m*/, MappingSet** /*ms*/)
 {
 	// binding to a new molecule cannot break a null condition (because null conditions are thus far
 	// dependent on molecularity, which must be correct if the molecule did not exist in the reactant pattern.
@@ -251,14 +251,12 @@ UnbindingTransform::UnbindingTransform(int cIndex, TemplateMolecule * tm) :
 	this->separatesProducts = false;
 	this->keepsProductsConnected = false;
 }
-void UnbindingTransform::apply(Mapping *m, MappingSet **ms)
+void UnbindingTransform::apply(Mapping *m, MappingSet** /*ms*/)
 {   
-	vector<int> tpl = Molecule::unbind(m->getMolecule(),m->getIndex());
-	int m2id = tpl[0];
-	int c2id = tpl[1];
+	(void)Molecule::unbind(m->getMolecule(),m->getIndex());
 }
 // AS2023 - alternative call sig to store a log of the transform
-void UnbindingTransform::apply(Mapping *m, MappingSet **ms, string &logstr)
+void UnbindingTransform::apply(Mapping *m, MappingSet** /*ms*/, string &logstr)
 {   //cout<<"unbinding.."<<endl;
 	vector<int> tpl = Molecule::unbind(m->getMolecule(),m->getIndex());
 	int m2id = tpl[0];
@@ -295,12 +293,12 @@ AddSpeciesTransform::~AddSpeciesTransform()
 	delete sc;
 }
 
-void AddSpeciesTransform::apply(Mapping *m, MappingSet **ms)
+void AddSpeciesTransform::apply(Mapping* /*m*/, MappingSet** /*ms*/)
 {
 	this->sc->create();
 }
 // AS2023 - alternative call sig to store a log of the transform
-void AddSpeciesTransform::apply(Mapping *m, MappingSet **ms, string &logstr)
+void AddSpeciesTransform::apply(Mapping* /*m*/, MappingSet** /*ms*/, string &logstr)
 {
 	this->sc->create(logstr);
 }
@@ -399,13 +397,13 @@ RemoveMoleculeTransform::RemoveMoleculeTransform(int removalType, TemplateMolecu
 	this->tm = tm;
 }
 
-void RemoveMoleculeTransform::apply(Mapping *m, MappingSet **ms)
+void RemoveMoleculeTransform::apply(Mapping* /*m*/, MappingSet** /*ms*/)
 {
 	cout << "!! Warning: calling apply from a RemoveMoleculeTransform!"
 	     << "!! This cannot be handled here! The TransformationSet object should handle this!" << endl;
 }
 // AS2023 - alternative call sig to store a log of the transform
-void RemoveMoleculeTransform::apply(Mapping *m, MappingSet **ms, string &logstr)
+void RemoveMoleculeTransform::apply(Mapping* /*m*/, MappingSet** /*ms*/, string& /*logstr*/)
 {
 	cout << "!! Warning: calling apply from a RemoveMoleculeTransform!"
 	     << "!! This cannot be handled here! The TransformationSet object should handle this!" << endl;
@@ -426,12 +424,12 @@ DecrementPopulationTransform::DecrementPopulationTransform(TemplateMolecule * tm
 	this->cIndex = -1;
 	this->tm = tm;
 }
-void DecrementPopulationTransform::apply(Mapping *m, MappingSet **ms)
+void DecrementPopulationTransform::apply(Mapping *m, MappingSet** /*ms*/)
 {
 	m->getMolecule()->decrementPopulation();
 }
 // AS2023 - alternative call sig to store a log of the transform
-void DecrementPopulationTransform::apply(Mapping *m, MappingSet **ms, string &logstr)
+void DecrementPopulationTransform::apply(Mapping *m, MappingSet** /*ms*/, string &logstr)
 {
 	m->getMolecule()->decrementPopulation();
 	if (!logstr.empty()) {

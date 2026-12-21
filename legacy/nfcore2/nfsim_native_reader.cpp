@@ -25,7 +25,7 @@ bool appendExactComplexObservableBinding(
     Observable* observable, const std::string& name, std::uint16_t reactant,
     int scope, NativeReactionHeader& header);
 bool observableHasInternalBond(Observable* observable);
-bool appendGlobalObservableCounter(System& system, Observable* observable,
+bool appendGlobalObservableCounter(System& /*system*/, Observable* observable,
                                    const std::string& name,
                                    NativeReactionHeader& header);
 bool appendExpressionFunction(NativeReactionHeader& header,
@@ -422,7 +422,7 @@ bool observableHasInternalBond(Observable* observable) {
         constraints.bonds.size() == 1 && constraints.bonds[0].partner != nullptr;
 }
 
-bool appendScopedObservableBinding(System& system, Observable* observable,
+bool appendScopedObservableBinding(System& /*system*/, Observable* observable,
                                   const std::string& name,
                                   std::uint16_t reactant, int scope,
                                   NativeReactionHeader& header) {
@@ -474,7 +474,7 @@ bool appendScopedObservableBinding(System& system, Observable* observable,
     return appendExpressionBinding(header, binding);
 }
 
-bool appendGlobalObservableCounter(System& system, Observable* observable,
+bool appendGlobalObservableCounter(System& /*system*/, Observable* observable,
                                    const std::string& name,
                                    NativeReactionHeader& header) {
     if (!observable || observable->getType() != Observable::MOLECULES) return false;
