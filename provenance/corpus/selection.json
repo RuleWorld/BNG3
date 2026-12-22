@@ -4,7 +4,7 @@
   "selection_status": "approved",
   "source_lock": {
     "path": "provenance/upstreams.lock.yml",
-    "sha256": "sha256:903de88fe61f0b0c544324c7d3efec810d1f500ac8984f9c59e530a9acf26cbc"
+    "sha256": "sha256:13e1add946a626a26caff24f5d9cab346726c5a9cff242ebff156282f91c195e"
   },
   "rulehub": {
     "repository": "https://github.com/RuleWorld/RuleHub.git",

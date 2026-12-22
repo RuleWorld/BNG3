@@ -57,12 +57,12 @@ Owner: **@akutuva21**. These decisions were made by the maintainer in the Phase 
 
 | Source | Revision |
 |---|---|
-| RuleWorld/bionetgen | `a2770c3af8d249fec2ba0b4c99012c2049e8646b` |
-| RuleWorld/NFsim | `a0a586be736afdeca8c47318066fe3125a68b586` |
-| RuleWorld/PyBioNetGen | `cbfa145819765a9eb758bc4086576951d9a2e16b` |
+| RuleWorld/bionetgen | `391732d6a2195b7b8a3ae2a343dae6eb4e639ef4` |
+| RuleWorld/NFsim | `d6e5cf97fb6e1b730bd254fa51b294ee9d69aeaf` |
+| RuleWorld/PyBioNetGen | `ccb23ee06b08eb15a16fd11c60d5362e48a4faf9` |
 
-The maintainer requested the combined upstream source and oracle refresh on 2026-12-14, advancing `RuleWorld/bionetgen` (`68afd078` → `a2770c3a`, 6 commits), `RuleWorld/NFsim` (`d45b7d99` → `a0a586be`, 26 commits), and `RuleWorld/PyBioNetGen` (`28bf351a` → `cbfa1458`, 5 commits), reconciling all commits in `provenance/reconciliation/`.
+The maintainer requested the combined upstream source and oracle refresh on 2026-12-21, advancing `RuleWorld/bionetgen` (`a2770c3a` → `391732d6`, 12 commits, BioNetGen 2.9.7), `RuleWorld/NFsim` (`a0a586be` → `d6e5cf97`, 2 commits through `#186`; remaining 23 v2.0.2–v2.0.3 commits deferred to a dedicated NFsim sync pass), and `RuleWorld/PyBioNetGen` (`cbfa1458` → `ccb23ee0`, 6 commits, PyBioNetGen 0.8.9), reconciling all commits in `provenance/reconciliation/`.
 
-Previously: on 2026-11-25 the NFsim pin was refreshed to `d45b7d99cf1905199911a3187edbba585fad56ba` (`v2.0.1` plus `#160`), and on 2026-12-10 the BioNetGen pin was refreshed from `740006ff3cfa0b6d5445e10367c9f2fcd0f75d67` to `68afd078d30585e5ea025a04c5f67bf0231dfbea`.
+Previously: on 2026-12-14 the combined upstream refresh advanced `RuleWorld/bionetgen` (`68afd078` → `a2770c3a`, 6 commits), `RuleWorld/NFsim` (`d45b7d99` → `a0a586be`, 26 commits), and `RuleWorld/PyBioNetGen` (`28bf351a` → `cbfa1458`, 5 commits); on 2026-11-25 the NFsim pin was refreshed to `d45b7d99cf1905199911a3187edbba585fad56ba` (`v2.0.1` plus `#160`); and on 2026-12-10 the BioNetGen pin was refreshed from `740006ff3cfa0b6d5445e10367c9f2fcd0f75d67` to `68afd078d30585e5ea025a04c5f67bf0231dfbea`.
 
 All other existing lock entries retain their recorded values and are accepted too. Acceptance of a provenance input is distinct from a claim that BNG3 has passed a comparison against it. This review audits BNG3 `918a5fb1`; it does not silently replace the lock's historical baseline with that commit.
