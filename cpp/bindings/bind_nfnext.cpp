@@ -79,7 +79,7 @@ void bind_nfnext(py::module_& m) {
     py::arg("sample_times"),
     py::arg("seed") = 0,
     py::arg("max_events") = 1000000,
-    py::arg("max_particles") = 1000000,
+    py::arg("max_particles") = 0,
     py::arg("t_start") = 0.0,
     py::arg("continuation") = py::none(),
     py::arg("retain_state") = false,
@@ -152,7 +152,7 @@ void bind_nfnext(py::module_& m) {
     py::arg("batch_size") = 1024,
     py::arg("backend") = "metal",
     py::arg("max_events") = 1000000,
-    py::arg("max_particles") = 1000000,
+    py::arg("max_particles") = 0,
     py::arg("mode") = "unary",
     "Run NFnext simulation on an explicit GPU ('unary' or 'graph' mode).");
 }

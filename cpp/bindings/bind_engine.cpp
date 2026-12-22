@@ -714,11 +714,23 @@ void bind_engine(py::module_& m) {
         .def_readwrite("batch_gpu_preferred", &OdeOptions::batchGpuPreferred,
             "Try GPU first when running batch SSA; silently fall back to CPU thread pool on failure");
 
-    m.def("generate_network", [](Model& model, size_t max_iter) {
+    m.def("generate_network", [](Model& model, size_t max_iter,
+                                 std::optional<double> max_agg,
+                                 std::optional<size_t> max_species,
+                                 std::optional<size_t> max_reactions) {
         py::gil_scoped_release release;
         NetworkGenerator gen(model);
-        return gen.generateNative(max_iter);
-    }, py::arg("model"), py::arg("max_iter") = 100,
+        NetworkGenerationOptions opts;
+        opts.maxIter = max_iter;
+        opts.maxAgg = max_agg;
+        opts.maxSpecies = max_species;
+        opts.maxReactions = max_reactions;
+        return gen.generateNative(opts);
+    }, py::arg("model"),
+       py::arg("max_iter") = 100,
+       py::arg("max_agg") = std::nullopt,
+       py::arg("max_species") = std::nullopt,
+       py::arg("max_reactions") = std::nullopt,
        "Generate the reaction network from a model");
 
     m.def("observable_species_weights", [](const Model& model, const GeneratedNetwork& network) {

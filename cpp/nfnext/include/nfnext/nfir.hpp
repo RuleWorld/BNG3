@@ -205,11 +205,24 @@ struct RuntimeArrheniusInfo {
     bool reverse{false};
 };
 
+enum class BuiltinRateKind : std::uint8_t {
+    None = 0,
+    MichaelisMenten = 1,
+    Saturation = 2,
+    Hill = 3
+};
+
+struct BuiltinTotalRateIR {
+    BuiltinRateKind kind{BuiltinRateKind::None};
+    std::vector<double> constants;
+};
+
 struct ExpandedRuleIR {
     RuleId id{0};
     std::string name;
     double rate{0.0};
     RateLawIR rate_law;
+    BuiltinTotalRateIR builtin_total_rate;
     std::vector<PredicateIR> predicates;
     std::vector<ActionIR> actions;
     PatternIR pattern;
