@@ -3043,6 +3043,204 @@ end model
     }
 }
 
+void executesCompiledSimpleEnergyPatternArrheniusParity() {
+    // Exercises compiled local 1-node + asymmetric 2-node + symmetric (aut=2) 2-node
+    // static energy-pattern ΔG evaluation and per-rule Arrhenius exp-rate caching.
+    // Exact Boltzmann weights for a single dimer M(b!1,sp).M(b!1,sp):
+    //   (dn,dn): G = 0
+    //   (dn,up) and (up,dn): G = Gf_up + Gf_mis = 1.1  (2 microstates)
+    //   (up,up): G = 2*Gf_up + Gf_pair = 2.0            (1 microstate, aut=2 divides 2 embeddings -> 1)
+    const auto ast = bng::parser::parseModel(R"BNGL(
+begin parameters
+  Gf_up   0.4
+  Gf_mis  0.7
+  Gf_pair 1.2
+  Ea      0.5
+  phi     0.5
+end parameters
+begin molecule types
+  M(b,sp~dn~up)
+end molecule types
+begin seed species
+  M(b!1,sp~dn).M(b!1,sp~dn) 1
+end seed species
+begin observables
+  Molecules M_up M(sp~up)
+  Molecules PairUp M(b!1,sp~up).M(b!1,sp~up)
+end observables
+begin energy patterns
+  M(sp~up)                   Gf_up
+  M(b!1,sp~dn).M(b!1,sp~up)  Gf_mis
+  M(b!1,sp~up).M(b!1,sp~up)  Gf_pair
+end energy patterns
+begin reaction rules
+  M(sp~dn) <-> M(sp~up) Arrhenius(phi, Ea)
+end reaction rules
+)BNGL");
+    assert(ast);
+    const bng::compile::CompiledModel semantic(*ast);
+    assert(semantic.valid());
+
+    const double w0 = 1.0;
+    const double w1 = 2.0 * std::exp(-1.1);
+    const double w2 = std::exp(-2.0);
+    const double Z = w0 + w1 + w2;
+    const double expectedMeanUp = (1.0 * w1 + 2.0 * w2) / Z;
+    const double expectedPairUp = (2.0 * w2) / Z; // Molecules observable counts aut=2 embeddings
+
+    constexpr std::size_t nRuns = 200;
+    double sumUp = 0.0;
+    double sumPairUp = 0.0;
+    nfnext::BngExecutionRequest req;
+    req.sample_times = {0.0, 40.0};
+    for (std::size_t i = 0; i < nRuns; ++i) {
+        req.seed = 900100 + i;
+        const auto res = nfnext::executeFromBioNetGen(semantic, req);
+        assert(res.rows.size() == 2);
+        sumUp += res.rows.back()[1];
+        sumPairUp += res.rows.back()[2];
+    }
+    const double meanUp = sumUp / static_cast<double>(nRuns);
+    const double meanPairUp = sumPairUp / static_cast<double>(nRuns);
+    assert(std::abs(meanUp - expectedMeanUp) < 0.15);
+    assert(std::abs(meanPairUp - expectedPairUp) < 0.15);
+
+    // Deterministic reproducibility for fixed seed.
+    req.seed = 900100;
+    const auto rA = nfnext::executeFromBioNetGen(semantic, req);
+    const auto rB = nfnext::executeFromBioNetGen(semantic, req);
+    assert(rA.event_count == rB.event_count && rA.rows == rB.rows);
+}
+
+void executesSingleNodePerMatchLocalFunctionCaches() {
+    // Mode 1: molecule-scoped radius-1 local function on a 2-node dimer.
+    // Flipping one node's state changes its bound partner's rate via neighborUp(x),
+    // verifying neighbor radius invalidation and tuple cache accuracy.
+    const auto molAst = bng::parser::parseModel(R"BNGL(
+begin parameters
+  k_base 0.2
+  k_boost 5.0
+end parameters
+begin molecule types
+  M(b,sp~dn~up)
+end molecule types
+begin seed species
+  M(b!1,sp~dn).M(b!1,sp~dn) 20
+end seed species
+begin observables
+  Molecules M_up M(sp~up)
+  Molecules nbUp M(b!1).M(b!1,sp~up)
+end observables
+begin functions
+  flipRate(z) = k_base + k_boost * nbUp(z)
+end functions
+begin reaction rules
+  flip: M%x(sp~dn) -> M%x(sp~up) flipRate(x)
+end reaction rules
+)BNGL");
+    assert(molAst);
+    const bng::compile::CompiledModel molSemantic(*molAst);
+    assert(molSemantic.valid());
+    // Exact survival probability of a dimer (dn,dn) -> (dn,up)/(up,dn) -> (up,up):
+    // First flip rate per dimer = 2*k_base = 0.4; second flip rate = k_base + k_boost = 5.2.
+    const double r1 = 0.4;
+    const double r2 = 5.2;
+    const double T = 1.5;
+    const double p0 = std::exp(-r1 * T);
+    const double p1 = (r1 / (r2 - r1)) * (std::exp(-r1 * T) - std::exp(-r2 * T));
+    const double p2 = 1.0 - p0 - p1;
+    const double expectedUp = 20.0 * (p1 + 2.0 * p2);
+    double sumMolUp = 0.0;
+    constexpr std::size_t nRuns = 80;
+    nfnext::BngExecutionRequest req;
+    req.sample_times = {0.0, T};
+    for (std::size_t i = 0; i < nRuns; ++i) {
+        req.seed = 910100 + i;
+        const auto res = nfnext::executeFromBioNetGen(molSemantic, req);
+        assert(res.rows.size() == 2);
+        sumMolUp += res.rows.back()[1];
+    }
+    const double meanMolUp = sumMolUp / static_cast<double>(nRuns);
+    assert(std::abs(meanMolUp - expectedUp) < 1.5);
+
+    // Mode 2: complex-scoped local function with dynamic binding/unbinding (complex epoch invalidation).
+    const auto compAst = bng::parser::parseModel(R"BNGL(
+begin molecule types
+  A(b,x~u~p)
+  B(a)
+end molecule types
+begin seed species
+  A(b,x~u) 10
+  A(b!1,x~u).B(a!1) 10
+end seed species
+begin observables
+  Molecules Ap A(x~p)
+  Molecules B_in_c B()
+end observables
+begin functions
+  phosRate(c) = 0.05 + 3.0 * B_in_c(c)
+end functions
+begin reaction rules
+  phos: %c:A(x~u) -> %c:A(x~p) phosRate(c)
+end reaction rules
+)BNGL");
+    assert(compAst);
+    const bng::compile::CompiledModel compSemantic(*compAst);
+    assert(compSemantic.valid());
+    // Free A converts at 0.05; bound A.B converts at 3.05.
+    const double expCompAp =
+        10.0 * (1.0 - std::exp(-0.05 * 1.0)) + 10.0 * (1.0 - std::exp(-3.05 * 1.0));
+    double sumCompAp = 0.0;
+    req.sample_times = {0.0, 1.0};
+    for (std::size_t i = 0; i < nRuns; ++i) {
+        req.seed = 920100 + i;
+        const auto res = nfnext::executeFromBioNetGen(compSemantic, req);
+        assert(res.rows.size() == 2);
+        sumCompAp += res.rows.back()[1];
+    }
+    const double meanCompAp = sumCompAp / static_cast<double>(nRuns);
+    assert(std::abs(meanCompAp - expCompAp) < 1.0);
+}
+
+void executesTwoCompIndepDisjointAndOverlappingTopology() {
+    // Exercises both closed-complex disjoint TwoCompIndep (O(1), skipped from topoSensitiveRules)
+    // and non-disjoint TwoCompIndep where a connected pattern and single-node pattern can share
+    // a complex (requiring exact DifferentComplex exclusion across topology changes).
+    const auto ast = bng::parser::parseModel(R"BNGL(
+begin molecule types
+  E(a,b)
+  G(s,t)
+  S(d)
+end molecule types
+begin seed species
+  E(a!1,b).G(s!1,t!2).S(d!2) 1
+  E(a!1,b).G(s!1,t) 1
+  G(s,t!1).S(d!1) 1
+end seed species
+begin observables
+  Molecules BoundES E(b!1).G(s!1,t!2).S(d!2)
+  Molecules BoundEE E(b!1).E(b!1)
+end observables
+begin reaction rules
+  # Disjoint closed-complex TwoCompIndep: G(s,t!1).S(d!1) is closed and has no E.
+  bind_closed: E(a!1,b).G(s!1,t) + G(s,t!2).S(d!2) -> E(a!1,b!3).G(s!1,t).G(s!3,t!2).S(d!2) 10.0
+  # Overlapping non-closed TwoCompIndep: E(a!+,b) and E(a!1,b).G(s!1,t!+) can be in the same complex.
+  bind_overlap: E(a!1,b).G(s!1,t!+) + E(a!+,b) -> E(a!1,b!2).G(s!1,t!+).E(a!+,b!2) 10.0
+end reaction rules
+)BNGL");
+    assert(ast);
+    const bng::compile::CompiledModel semantic(*ast);
+    assert(semantic.valid());
+    nfnext::BngExecutionRequest req;
+    req.sample_times = {0.0, 5.0};
+    req.seed = 930101;
+    const auto res = nfnext::executeFromBioNetGen(semantic, req);
+    assert(res.rows.size() == 2);
+    assert(res.event_count >= 1);
+    const auto res2 = nfnext::executeFromBioNetGen(semantic, req);
+    assert(res.event_count == res2.event_count && res.rows == res2.rows);
+}
+
 int main() {
     // Mirror the worked typed-semantic fixture in formal/lean/BNG/Examples.lean.
     // The production side deliberately starts from BNGL so this test crosses
@@ -3184,6 +3382,9 @@ end reaction rules
     executesPhysicalUnitsTimeBasisHigherOrderAndConcentrationSeeds();
     executesConnectedLocalFunctionAndCyclicSameComplexUnbind();
     executesMultiNodeSingleUnbindProductMolecularityFastPaths();
+    executesCompiledSimpleEnergyPatternArrheniusParity();
+    executesSingleNodePerMatchLocalFunctionCaches();
+    executesTwoCompIndepDisjointAndOverlappingTopology();
 
     std::cout << "BNG -> NFnext lowering bridge: PASS\n";
     return 0;
