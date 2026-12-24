@@ -1068,6 +1068,202 @@ int main() {
             assert(idx.complexPairSum(cpRR) == refRR);
         }
     }
+    // Verify GenericGraphState::reserve, total_bound_sites_ O(1) hasCycleInCurrentState,
+    // and sequential ensureComplexTracking across monomer-only, bound, cyclic, and reused slots.
+    {
+        ModelIR m;
+        MoleculeTypeIR mt;
+        mt.id = 0; mt.name = "A";
+        mt.sites = {{"a", {}}, {"b", {}}};
+        m.molecule_types.push_back(mt);
+
+        // Monomer-only fast path in ensureComplexTracking + hasCycleInCurrentState.
+        GenericGraphState st1(m);
+        st1.reserve(16);
+        st1.reserveType(0, 16);
+        std::vector<ParticleId> ps;
+        for (int i = 0; i < 8; ++i) ps.push_back(st1.create(0));
+        assert(!st1.hasCycleInCurrentState());
+        st1.ensureComplexTrackingReady();
+        for (int i = 0; i < 8; ++i) {
+            assert(st1.complexId(ps[i]) == static_cast<std::uint32_t>(i));
+            assert(st1.complexSize(st1.complexId(ps[i])) == 1);
+        }
+        // Destroy and reuse a slot after reserve: verify sites are cleanly zeroed.
+        st1.bind(ps[0], 0, ps[1], 0);
+        assert(!st1.hasCycleInCurrentState());
+        st1.bind(ps[0], 1, ps[1], 1);
+        assert(st1.hasCycleInCurrentState());
+        st1.destroy(ps[0]);
+        assert(!st1.hasCycleInCurrentState());
+        const auto reused = st1.create(0);
+        assert(reused.index == ps[0].index);
+        assert(!st1.bound(reused, 0) && !st1.bound(reused, 1));
+        assert(st1.siteState(reused, 0) == 0 && st1.siteState(reused, 1) == 0);
+
+        // Mixed bound + unbound state before ensureComplexTracking.
+        GenericGraphState st2(m);
+        st2.reserve(8);
+        const auto a = st2.create(0);
+        const auto b = st2.create(0);
+        const auto c = st2.create(0);
+        st2.bind(a, 0, b, 0);
+        assert(!st2.hasCycleInCurrentState());
+        st2.ensureComplexTrackingReady();
+        assert(st2.sameComplex(a, b));
+        assert(!st2.sameComplex(a, c));
+        assert(st2.complexSize(st2.complexId(a)) == 2);
+        assert(st2.complexSize(st2.complexId(c)) == 1);
+
+        // Verify per-complex bond_topology_epoch_ updates only for affected complexes.
+        st2.enableComplexEpochTracking(true);
+        const auto epAB0 = st2.complexTopoEpochAtSlot(a.index);
+        const auto epC0 = st2.complexTopoEpochAtSlot(c.index);
+        // Intra-complex ring closure bumps a/b complex epoch, leaves c untouched.
+        st2.bind(a, 1, b, 1);
+        const auto epAB1 = st2.complexTopoEpochAtSlot(a.index);
+        assert(epAB1 > epAB0);
+        assert(st2.complexTopoEpochAtSlot(b.index) == epAB1);
+        assert(st2.complexTopoEpochAtSlot(c.index) == epC0);
+        // Ring opening (still connected) bumps a/b complex epoch, leaves c untouched.
+        st2.unbind(a, 1);
+        const auto epAB2 = st2.complexTopoEpochAtSlot(a.index);
+        assert(epAB2 > epAB1);
+        assert(st2.complexTopoEpochAtSlot(c.index) == epC0);
+        // Leaf detach bumps both resulting singletons.
+        st2.unbind(a, 0);
+        assert(st2.complexTopoEpochAtSlot(a.index) > epAB2);
+        assert(st2.complexTopoEpochAtSlot(b.index) > epAB2);
+        assert(st2.complexTopoEpochAtSlot(c.index) == epC0);
+
+        // Verify per-complex state_mut_epoch_ and dirty complex ID tracking.
+        st2.clearDirtyComplexEpochs();
+        assert(st2.dirtyMutComplexIds().empty());
+        assert(st2.dirtyTopoComplexIds().empty());
+        const auto mutA0 = st2.complexMutEpochAtSlot(a.index);
+        const auto mutC0 = st2.complexMutEpochAtSlot(c.index);
+        st2.setSiteStateUnchecked(a, 0, 1);
+        assert(st2.complexMutEpochAtSlot(a.index) > mutA0);
+        assert(st2.complexMutEpochAtSlot(c.index) == mutC0);
+        assert(st2.dirtyMutComplexIds().size() == 1);
+        assert(st2.dirtyMutComplexIds().front() == st2.complexIdAtSlot(a.index));
+        assert(st2.dirtyTopoComplexIds().empty());
+        const auto mutA1 = st2.complexMutEpochAtSlot(a.index);
+        st2.setCompartment(a, 1);
+        assert(st2.complexMutEpochAtSlot(a.index) > mutA1);
+        assert(st2.complexMutEpochAtSlot(c.index) == mutC0);
+        assert(st2.dirtyMutComplexIds().size() == 1); // deduplicated within epoch
+        st2.clearDirtyComplexEpochs();
+        st2.bind(a, 0, b, 0);
+        assert(st2.dirtyTopoComplexIds().size() == 1);
+        assert(st2.dirtyTopoComplexIds().front() == st2.complexIdAtSlot(a.index));
+        assert(st2.dirtyMutComplexIds().size() == 1);
+        st2.clearDirtyComplexEpochs();
+        st2.unbind(a, 0);
+        assert(st2.dirtyTopoComplexIds().size() == 2); // both split components marked dirty
+        assert(st2.dirtyMutComplexIds().size() == 2);
+
+        // Verify GenericGraphState::createMonomerBatch matches sequential create() in both
+        // fresh-state fast path and fallback path (with complex tracking / reused slots).
+        ModelIR mbModel;
+        MoleculeTypeIR mbA;
+        mbA.id = 0; mbA.name = "M";
+        mbA.sites = {{"s0", {"u", "p"}}, {"s1", {"a", "b"}}};
+        mbModel.molecule_types.push_back(mbA);
+        GenericGraphState stBatch(mbModel);
+        stBatch.reserve(10);
+        stBatch.reserveType(0, 10);
+        stBatch.createMonomerBatch(0, 2, 6, {{0, 1}, {1, 0}});
+        assert(stBatch.liveCount() == 6);
+        assert(stBatch.hasNoBonds());
+        assert(stBatch.liveSlotsOfType(0).size() == 6);
+        for (std::uint32_t s = 0; s < 6; ++s) {
+            const auto pid = stBatch.particleAtSlot(s);
+            assert(stBatch.alive(pid));
+            assert(stBatch.compartment(pid) == 2);
+            assert(stBatch.siteState(pid, 0) == 1);
+            assert(stBatch.siteState(pid, 1) == 0);
+            assert(!stBatch.bound(pid, 0) && !stBatch.bound(pid, 1));
+        }
+        // Exercise fallback path after enabling complex tracking + destroying a slot.
+        stBatch.ensureComplexTrackingReady();
+        stBatch.destroy(stBatch.particleAtSlot(2));
+        stBatch.createMonomerBatch(0, 3, 2, {{1, 1}});
+        assert(stBatch.liveCount() == 7);
+        assert(stBatch.compartment(stBatch.particleAtSlot(2)) == 3);
+        assert(stBatch.siteState(stBatch.particleAtSlot(2), 0) == 0);
+        assert(stBatch.siteState(stBatch.particleAtSlot(2), 1) == 1);
+    }
+
+    // Verify IncrementalRuleIndex allSitesFree(), isClosedComplex(), and lazy noBonds
+    // initialization (skipping Bound-requiring lists at init, then populating on bind).
+    {
+        ModelIR m;
+        MoleculeTypeIR mtR{0, "R", {{"r", {}}, {"r", {}}}, false};
+        MoleculeTypeIR mtL{1, "L", {{"l", {}}, {"l", {}}}, false};
+        MoleculeTypeIR mtS{2, "S", {{"a", {}}, {"b", {}}}, false};
+        m.molecule_types = {mtR, mtL, mtS};
+
+        PatternIR pLFree;
+        pLFree.addNode(1);
+        pLFree.nodes[0].constraints.push_back({PatternIR::SiteConstraintKind::Free, 0, 0, {}});
+        pLFree.nodes[0].constraints.push_back({PatternIR::SiteConstraintKind::Free, 1, 0, {}});
+
+        PatternIR pLBound;
+        pLBound.addNode(1);
+        pLBound.nodes[0].constraints.push_back({PatternIR::SiteConstraintKind::Free, 0, 0, {}});
+        pLBound.nodes[0].constraints.push_back({PatternIR::SiteConstraintKind::Bound, 1, 0, {}});
+
+        PatternIR pRPartial;
+        pRPartial.addNode(0);
+        pRPartial.nodes[0].constraints.push_back({PatternIR::SiteConstraintKind::Free, 0, 0, {}});
+
+        PatternIR pClosedDimer;
+        pClosedDimer.addNode(1);
+        pClosedDimer.addNode(2);
+        pClosedDimer.nodes[0].constraints.push_back({PatternIR::SiteConstraintKind::Free, 0, 0, {}});
+        pClosedDimer.nodes[0].constraints.push_back({PatternIR::SiteConstraintKind::Bound, 1, 0, {}});
+        pClosedDimer.nodes[1].constraints.push_back({PatternIR::SiteConstraintKind::Bound, 0, 0, {}});
+        pClosedDimer.nodes[1].constraints.push_back({PatternIR::SiteConstraintKind::Free, 1, 0, {}});
+        pClosedDimer.bonds.push_back({0, 1, 1, 0});
+
+        PatternIR pOpenDimer;
+        pOpenDimer.addNode(1);
+        pOpenDimer.addNode(2);
+        pOpenDimer.nodes[0].constraints.push_back({PatternIR::SiteConstraintKind::Bound, 1, 0, {}});
+        pOpenDimer.nodes[1].constraints.push_back({PatternIR::SiteConstraintKind::Bound, 0, 0, {}});
+        pOpenDimer.bonds.push_back({0, 1, 1, 0});
+
+        IncrementalRuleIndex idx(m);
+        const auto idLFree = idx.registerSingleNode(pLFree, 0, nullptr);
+        const auto idLBound = idx.registerSingleNode(pLBound, 0, nullptr);
+        const auto idRPart = idx.registerSingleNode(pRPartial, 0, nullptr);
+        const auto idClosed = idx.registerConnectedPattern(pClosedDimer, nullptr, nullptr);
+        const auto idOpen = idx.registerConnectedPattern(pOpenDimer, nullptr, nullptr);
+
+        assert(idx.singleList(idLFree).allSitesFree());
+        assert(!idx.singleList(idLBound).allSitesFree());
+        assert(!idx.singleList(idRPart).allSitesFree());
+        assert(idx.connectedList(idClosed).isClosedComplex());
+        assert(!idx.connectedList(idOpen).isClosedComplex());
+
+        GenericGraphState st(m);
+        const auto r0 = st.create(0);
+        const auto l0 = st.create(1);
+        const auto s0 = st.create(2);
+        idx.initialize(st);
+        assert(idx.singleList(idLFree).size() == 2); // 2 permutations of (l0, l1)
+        assert(idx.singleList(idLBound).empty());
+        assert(idx.singleList(idRPart).size() == 2);
+
+        // Forming a bond lazily populates the skipped Bound-requiring list.
+        st.bind(r0, 0, l0, 0);
+        idx.sync(st);
+        assert(idx.singleList(idLFree).empty());
+        assert(idx.singleList(idLBound).size() == 1); // unique (free->1, bound->0) dup-site assignment
+        assert(idx.singleList(idRPart).size() == 1);
+        (void)s0;
+    }
     std::cout << "nfnext tests: PASS\n";
     return 0;
 }

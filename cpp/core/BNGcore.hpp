@@ -284,7 +284,7 @@ namespace BNGcore
             // constructors, etc
             NullState ( const NullStateType & _state_type );
             NullState ( const NullState & x );
-            virtual NullState * clone ( ) const { return new NullState(*this); };
+            virtual NullState * clone ( ) const override { return new NullState(*this); };
             virtual ~NullState ( ) {};
             bool isNullState() const noexcept override { return true; }
     };
@@ -295,21 +295,21 @@ namespace BNGcore
             // constructors, etc
             LabelState ( const LabelStateType & state_type, const std::string & _state );
             LabelState ( const LabelState & x );
-            virtual LabelState * clone ( ) const { return new LabelState(*this); };
+            virtual LabelState * clone ( ) const override { return new LabelState(*this); };
             virtual ~LabelState ( ) {};
             const LabelState* asLabelState() const noexcept override { return this; }
-            virtual bool isExactLabelState() const noexcept { return true; }
+            virtual bool isExactLabelState() const noexcept override { return true; }
             // set/modify state
-            virtual bool  set_state ( const std::string & _state );   
+            virtual bool  set_state ( const std::string & _state ) override;
             // get labels, BNG2 string
-            virtual std::string  get_label ( ) const;
-            virtual std::string  get_BNG2_string ( ) const;
-            virtual void         append_label ( std::string & out ) const;
-            virtual void         append_BNG2_string ( std::string & out ) const;
+            virtual std::string  get_label ( ) const override;
+            virtual std::string  get_BNG2_string ( ) const override;
+            virtual void         append_label ( std::string & out ) const override;
+            virtual void         append_BNG2_string ( std::string & out ) const override;
             // test equality, compare for sorting
-            virtual bool  operator== ( const State & state2 ) const;
-            virtual bool  less ( const State & state2 ) const;
-            virtual bool  is_wildcard ( ) const;
+            virtual bool  operator== ( const State & state2 ) const override;
+            virtual bool  less ( const State & state2 ) const override;
+            virtual bool  is_wildcard ( ) const override;
             inline const std::string & raw_value ( ) const noexcept { return state; }
             inline bool   equals_same_type ( const LabelState & other ) const
             {
@@ -560,6 +560,14 @@ namespace BNGcore
 		public:
             // structors
 			Node ( const NodeType & _type );
+			Node ( const NodeType & _type, const LabelState & _labelState )
+              : type( &_type ), index( -1 ), state_storage_( StateStorage::InlineLabel )
+            {
+                state = ::new (inline_label_buf_) LabelState( _labelState );
+            }
+			Node ( const NodeType & _type, const BondState & _bondState ) noexcept
+              : type( &_type ), state( const_cast<BondState*>(&_bondState) ),
+                index( -1 ), state_storage_( StateStorage::SharedStatic ) {}
 			Node ( const Node & orig );
 			Node * clone ( ) const { return new Node(*this); };
 			~Node ( );
@@ -840,6 +848,20 @@ namespace BNGcore
             // the same strict NodeType color class, as in all BioNetGen species graphs).
             bool has_nauty_complete_label ( ) const noexcept;
             
+            // add node and edge during bulk graph construction without per-call atomics;
+            // caller must invoke finish_bulk_build() once when mutating an existing graph
+            // (a freshly default-constructed PatternGraph already has canonical_flag=false,
+            // match_index_=nullptr, and a unique structure_version_).
+            void  add_node_bulk ( Node * node ) { nodes.push_back( node ); };
+            void  add_edge_bulk ( Node * node1, Node * node2 ) {
+                node1->add_edge_out( node2 );
+                node2->add_edge_in( node1 );
+            };
+            void  finish_bulk_build ( ) noexcept {
+                canonical_flag = false;
+                invalidate_match_index();
+            };
+
             // direct access to nodes (careful!!)
             node_iter_t        begin ( ) {  return nodes.begin();  };
             node_iter_t        end   ( ) {  return nodes.end();    };
@@ -890,8 +912,11 @@ namespace BNGcore
             void  invalidate_match_index ( ) noexcept
             {
                 structure_version_ = next_structure_version();
-                PatternGraphMatchIndex * old = match_index_.exchange( nullptr, std::memory_order_acq_rel );
-                delete old;
+                if ( match_index_.load( std::memory_order_relaxed ) != nullptr )
+                {
+                    PatternGraphMatchIndex * old = match_index_.exchange( nullptr, std::memory_order_acq_rel );
+                    delete old;
+                }
             }
 
 		    // members

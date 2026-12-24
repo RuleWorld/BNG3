@@ -2,6 +2,7 @@
 
 #include <cstdint>
 #include <filesystem>
+#include <memory>
 #include <optional>
 #include <random>
 #include <string>
@@ -12,8 +13,11 @@
 #include "ast/ModelFunctionEvaluator.hpp"
 #include "NetworkGenerator.hpp"
 #include "OdeIntegrator.hpp"
+#include "engine/SsaFunctionalVm.hpp"
 
 namespace bng::engine {
+
+class SsaSimulator;
 
 /**
  * PsaSimulator - Partial Scaling Algorithm (PSA) / Partial Scaling Approximation Simulation
@@ -41,6 +45,7 @@ class PsaSimulator {
 public:
     PsaSimulator(const ast::Model& model, const GeneratedNetwork& network,
                  std::filesystem::path sourceDir = {});
+    ~PsaSimulator();
 
     /**
      * Run PSA simulation.
@@ -56,18 +61,9 @@ public:
                        bool pScaleChecker = true);
 
 private:
-    class PropensityTree {
-    public:
-        void assign(const std::vector<double>& values);
-        void add(std::size_t index, double delta);
-        double total() const { return total_; }
-        std::size_t select(double target) const;
-
-    private:
-        std::vector<double> tree_;
-        double total_ = 0.0;
-        std::size_t highestBit_ = 0;
-    };
+    using PropensityTree = SsaPropensityTree;
+    using VmProgram = SsaFunctionalVm;
+    using FastRxn = SsaFastRxn;
 
     enum class PsaRateLawKind {
         Elementary,
@@ -99,8 +95,13 @@ private:
         std::vector<std::pair<std::size_t, double>> entries;  // (speciesIndex, weight)
     };
 
+    struct FastTyped;
     void compile();
     void compileGroups();
+    void compileFunctionalVms();
+    double evalFastTyped(const FastTyped& ft, const double* st, double effStatFactor,
+                         double a0, double a1, double a2, double a3,
+                         double poplevel, bool pScaleChecker, double& scaling) const;
 
     /**
      * Compute the scaled propensity for a reaction (ELEMENTARY rate law).
@@ -151,6 +152,9 @@ private:
      */
     std::size_t selectNextRxn(const PropensityTree& propensityTree,
                               std::mt19937_64& rng) const;
+    std::size_t selectNextRxn(const PropensityTree& propensityTree,
+                              std::mt19937_64& rng,
+                              std::uniform_real_distribution<double>& dist) const noexcept;
 
     /**
      * Build dependency lists: for each reaction, which other reactions
@@ -168,6 +172,7 @@ private:
     std::filesystem::path sourceDir_;
     ast::ModelFunctionEvaluator functionEvaluator_;
     std::vector<CompiledReaction> compiledRxns_;
+    std::vector<FastRxn> fastRxns_;
     std::vector<CompiledGroup> compiledGroups_;
     std::vector<std::uint8_t> fixedSpecies_;
     std::size_t nSpecies_ = 0;
@@ -178,6 +183,40 @@ private:
     // Dependency lists: rxnUpdateRxn_[i] = list of reaction indices whose
     // propensities must be recomputed when reaction i fires.
     std::vector<std::vector<std::size_t>> rxnUpdateRxn_;
+    std::vector<std::uint32_t> depOffsets_;
+    std::vector<std::uint32_t> depTargets_;
+    std::vector<std::uint32_t> depNoProdOffsets_;
+    std::vector<std::uint32_t> depNoProdTargets_;
+
+    struct FastTyped {
+        double statFactor = 1.0;
+        double a0 = 0.0, a1 = 0.0, a2 = 0.0, a3 = 0.0;
+        std::uint32_t r0 = 0, r1 = 0, p0 = 0, p1 = 0;
+        std::uint8_t nR = 0;
+        std::uint8_t nP = 0;
+        std::uint8_t fixedMask = 0;
+        std::uint8_t nArgs = 0;
+        // subKind: 0=Fallback, 1=Sat2_Distinct, 2=MM_1R, 3=MM_2R, 4=MM_3Arg, 5=MM_4Arg, 6=Hill_4Arg, 7=Hill_1R
+        std::uint8_t subKind = 0;
+        bool hasFuncPrefactor = false;
+        bool hasFuncArgs = false;
+    };
+
+    // Cold side-tables for functional rates & incremental observable updates
+    std::vector<VmProgram> funcVms_;
+    std::vector<std::uint32_t> rxnFuncVmIdx_;
+    std::vector<std::uint32_t> rxnArgVmOffset_;
+    std::vector<std::uint32_t> rxnArgVmCount_;
+    std::vector<VmProgram> argVms_;
+    std::vector<FastTyped> fastTyped_;
+    std::vector<std::uint32_t> rxnTypedIdx_;
+    std::vector<std::vector<std::uint32_t>> rxnUsedObs_;
+    std::vector<std::uint32_t> rxnObsOffsets_;
+    std::vector<std::uint32_t> rxnObsIndices_;
+    std::vector<double> rxnObsDeltas_;
+    bool hasAnyFunctional_ = false;
+    bool hasAnyDelays_ = false;
+    mutable std::unique_ptr<SsaSimulator> ssaDelegate_;
 };
 
 } // namespace bng::engine

@@ -646,7 +646,7 @@ FlatNodeMap cloneGraphIntoTarget(
         auto* clone = src->clone();
         clone->set_index(savedIndices.back());
         clone->reserve_edges(src->in_degree(), src->out_degree());
-        target.add_node(clone);
+        target.add_node_bulk(clone);
         clones.entries.emplace_back(src, clone);
     }
 
@@ -667,10 +667,11 @@ FlatNodeMap cloneGraphIntoTarget(
             const int dstIdx = (*edge)->get_index();
             if (dstIdx >= 0 && static_cast<std::size_t>(dstIdx) < n &&
                 srcNodes[static_cast<std::size_t>(dstIdx)] == *edge) {
-                target.add_edge(srcClone, clones.entries[static_cast<std::size_t>(dstIdx)].second);
+                target.add_edge_bulk(srcClone, clones.entries[static_cast<std::size_t>(dstIdx)].second);
             }
         }
     }
+    target.finish_bulk_build();
 
     clones.finalize();
     return clones;
@@ -763,7 +764,7 @@ std::vector<SpeciesGraph> splitIntoSpeciesGraphsByMove(
         for (const std::size_t idx : component) {
             BNGcore::Node* node = nodes[idx];
             node->set_index(savedIndices[idx]);
-            componentGraph.add_node(node);
+            componentGraph.add_node_bulk(node);
             nodes[idx] = nullptr;
             if (nodeToComponentIndex != nullptr) {
                 nodeToComponentIndex->entries.emplace_back(node, compIndex);
@@ -3387,7 +3388,7 @@ std::vector<ReactionRule::EmbeddingResult> ReactionRule::findEmbeddingsForSpecie
     const auto& reactantPattern = reactantPatterns_.at(patternIndex);
     const auto& pattern = reactantPattern.getGraph();
     const auto& plan = patternCache_->reactantMatchPlans.at(patternIndex);
-    const bool debug = std::getenv("BNG_DEBUG_EMBEDDINGS") != nullptr;
+    static const bool debug = std::getenv("BNG_DEBUG_EMBEDDINGS") != nullptr;
 
     // Reuse epoch-stamped searched-species array to avoid O(speciesList.size())
     // allocation and zero-fill on every findEmbeddingsForSpecies call.
@@ -4032,7 +4033,7 @@ std::size_t ReactionRule::expandRule(
     }
 
     // --- Collect new species (not processed by THIS RULE in current iteration) ---
-    const bool debug = std::getenv("BNG_DEBUG_RULES") != nullptr;
+    static const bool debug = std::getenv("BNG_DEBUG_RULES") != nullptr;
     const bool isBimolecular = reactantPatterns_.size() >= 2;
 
     std::vector<std::size_t> newSpecies;

@@ -5,13 +5,15 @@
 #include <ostream>
 #include <string>
 #include <unordered_map>
+#include <unordered_set>
 #include <vector>
 
 #include "ast/Expression.hpp"
-#include "ast/Function.hpp"
 #include "ast/Model.hpp"
-#include "ast/Rxn.hpp"
-#include "engine/NetworkGenerator.hpp"
+
+namespace bng::engine {
+struct GeneratedNetwork;
+} // namespace bng::engine
 
 namespace bng::io {
 
@@ -109,6 +111,22 @@ ParticleReactionSpec lowerParticleReaction(
     const engine::GeneratedNetwork& network,
     std::optional<double> unitFactor,
     const std::string& formatName);
+
+struct AffineTimeCounter {
+    ast::Expression slope;
+    ast::Expression offset;
+    bool hasTime = false;
+};
+
+std::optional<AffineTimeCounter> tryExtractAffineTimeCounter(
+    const ast::Expression& counterExpr,
+    const std::unordered_map<std::string, std::size_t>& paramIndex,
+    const std::unordered_map<std::string, std::size_t>& obsIndex,
+    const std::unordered_set<std::string>& timeDependentParams);
+
+std::vector<double> collectStepJumpKnots(
+    const std::vector<double>& xs,
+    const std::vector<double>& ys);
 
 } // namespace detail
 

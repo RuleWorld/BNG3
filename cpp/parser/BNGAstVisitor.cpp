@@ -92,6 +92,72 @@ std::string normalizedBlockHeader(std::string_view line) {
         comment == std::string_view::npos ? line : line.substr(0, comment))));
 }
 
+bool containsAsciiInsensitive(std::string_view haystack, std::string_view needleLower) {
+    if (needleLower.empty()) return true;
+    if (haystack.size() < needleLower.size()) return false;
+    const char firstLower = needleLower[0];
+    const char firstUpper = (firstLower >= 'a' && firstLower <= 'z')
+                                ? static_cast<char>(firstLower - 'a' + 'A')
+                                : firstLower;
+    const std::size_t limit = haystack.size() - needleLower.size();
+    for (std::size_t i = 0; i <= limit; ++i) {
+        const char ch = haystack[i];
+        if (ch != firstLower && ch != firstUpper) continue;
+        bool match = true;
+        for (std::size_t j = 1; j < needleLower.size(); ++j) {
+            unsigned char c = static_cast<unsigned char>(haystack[i + j]);
+            if (c >= 'A' && c <= 'Z') c = static_cast<unsigned char>(c - 'A' + 'a');
+            if (static_cast<char>(c) != needleLower[j]) {
+                match = false;
+                break;
+            }
+        }
+        if (match) return true;
+    }
+    return false;
+}
+
+std::string joinLines(const std::vector<std::string>& lines, bool hadTrailingNewline) {
+    std::size_t total = lines.empty() ? 0 : lines.size() - 1;
+    for (const auto& l : lines) total += l.size();
+    if (hadTrailingNewline) ++total;
+    std::string out;
+    out.reserve(total);
+    for (std::size_t index = 0; index < lines.size(); ++index) {
+        if (index != 0) out.push_back('\n');
+        out.append(lines[index]);
+    }
+    if (hadTrailingNewline) out.push_back('\n');
+    return out;
+}
+
+bool asciiEqualsLower(std::string_view text, std::string_view lowerTarget) {
+    if (text.size() != lowerTarget.size()) return false;
+    for (std::size_t i = 0; i < text.size(); ++i) {
+        unsigned char c = static_cast<unsigned char>(text[i]);
+        if (c >= 'A' && c <= 'Z') c = static_cast<unsigned char>(c - 'A' + 'a');
+        if (static_cast<char>(c) != lowerTarget[i]) return false;
+    }
+    return true;
+}
+
+void extractFirstTwoWords(std::string_view line, std::string_view& w1, std::string_view& w2) {
+    w1 = {};
+    w2 = {};
+    const auto isWs = [](char c) {
+        return c == ' ' || c == '\t' || c == '\r' || c == '\n' || c == '\f' || c == '\v';
+    };
+    std::size_t i = 0;
+    while (i < line.size() && isWs(line[i])) ++i;
+    const std::size_t s1 = i;
+    while (i < line.size() && !isWs(line[i])) ++i;
+    w1 = line.substr(s1, i - s1);
+    while (i < line.size() && isWs(line[i])) ++i;
+    const std::size_t s2 = i;
+    while (i < line.size() && !isWs(line[i])) ++i;
+    w2 = line.substr(s2, i - s2);
+}
+
 
 constexpr std::string_view kPopulationRateToken = "__bng3_poprate_";
 
@@ -130,6 +196,7 @@ std::string hexDecode(std::string_view value) {
 // parsing lossless by encoding the trailing expression as a synthetic RHS
 // population argument before ANTLR sees the source; the visitor decodes it.
 std::string normalizePopulationMapRates(const std::string& source) {
+    if (!containsAsciiInsensitive(source, "population")) return source;
     std::string result;
     bool inside = false;
     std::size_t lineStart = 0;
@@ -181,6 +248,7 @@ std::string normalizePopulationMapRates(const std::string& source) {
 // tag, so normalize the legacy block into the existing molecule-type syntax
 // before ANTLR parsing.
 std::string normalizePopulationTypesBlock(const std::string& source) {
+    if (!containsAsciiInsensitive(source, "population")) return source;
     constexpr std::string_view populationTag = "population";
     std::string result;
     bool inside = false;
@@ -224,6 +292,9 @@ std::string normalizePopulationTypesBlock(const std::string& source) {
 // prefix (for example, @cell:$A()). Normalize it to the parser's canonical
 // form ($@cell:A()) before the grammar sees the source.
 std::string normalizeFixedSeedCompartmentMarkers(const std::string& source) {
+    if (source.find('$') == std::string::npos || source.find('@') == std::string::npos) {
+        return source;
+    }
     std::string result;
     bool insideSeedSpecies = false;
     std::size_t lineStart = 0;
@@ -265,12 +336,12 @@ std::string normalizeFixedSeedCompartmentMarkers(const std::string& source) {
 
 std::string normalizeLegacyBlockHeaders(const std::string& source) {
     std::string result;
-    result.reserve(source.size());
+    bool changed = false;
 
     const auto isSpace = [](char value) {
         return value == ' ' || value == '\t' || value == '\r';
     };
-    const auto appendNormalizedLine = [&](const std::string& line) {
+    const auto processLine = [&](std::size_t lineStart, std::string_view line) {
         std::size_t position = 0;
         while (position < line.size() && isSpace(line[position])) {
             ++position;
@@ -294,7 +365,7 @@ std::string normalizeLegacyBlockHeaders(const std::string& source) {
         };
 
         const auto keywordStart = position;
-        std::string keyword;
+        std::string_view keyword;
         if (matchWord("begin") && position < line.size() && isSpace(line[position])) {
             keyword = "begin";
         } else {
@@ -307,11 +378,27 @@ std::string normalizeLegacyBlockHeaders(const std::string& source) {
             skipSpace();
             const auto blockStart = position;
             const auto emitNormalizedHeader = [&](std::string_view canonicalBlock) {
-                result.append(line, 0, keywordStart);
+                const std::size_t origHeaderLen = position - keywordStart;
+                const bool same =
+                    origHeaderLen == keyword.size() + 1 + canonicalBlock.size() &&
+                    line.compare(keywordStart, keyword.size(), keyword) == 0 &&
+                    line[keywordStart + keyword.size()] == ' ' &&
+                    line.compare(keywordStart + keyword.size() + 1,
+                                 canonicalBlock.size(), canonicalBlock) == 0;
+                if (same) {
+                    if (changed) result.append(line);
+                    return;
+                }
+                if (!changed) {
+                    changed = true;
+                    result.reserve(source.size());
+                    result.append(source, 0, lineStart);
+                }
+                result.append(line.substr(0, keywordStart));
                 result.append(keyword);
                 result.push_back(' ');
                 result.append(canonicalBlock);
-                result.append(line, position, std::string::npos);
+                result.append(line.substr(position));
             };
             static constexpr std::array<std::pair<std::string_view, std::string_view>, 15> singleWordBlocks{{
                 {"molecules", "molecule types"},
@@ -377,7 +464,7 @@ std::string normalizeLegacyBlockHeaders(const std::string& source) {
                 return;
             }
         }
-        result.append(line);
+        if (changed) result.append(line);
     };
 
     std::size_t lineStart = 0;
@@ -386,15 +473,16 @@ std::string normalizeLegacyBlockHeaders(const std::string& source) {
         const auto lineLength = lineEnd == std::string::npos
                                      ? source.size() - lineStart
                                      : lineEnd - lineStart;
-        appendNormalizedLine(source.substr(lineStart, lineLength));
+        processLine(lineStart, std::string_view(source.data() + lineStart, lineLength));
         if (lineEnd == std::string::npos) break;
-        result.push_back('\n');
+        if (changed) result.push_back('\n');
         lineStart = lineEnd + 1;
     }
-    return result;
+    return changed ? result : source;
 }
 
 std::string normalizeTopLevelProtocolBlocks(const std::string& source) {
+    if (!containsAsciiInsensitive(source, "protocol")) return source;
     std::vector<std::string> output;
     std::vector<std::string> protocolLines;
     bool insideModel = false;
@@ -445,16 +533,14 @@ std::string normalizeTopLevelProtocolBlocks(const std::string& source) {
         return source;
     }
 
-    std::ostringstream normalized;
-    for (std::size_t index = 0; index < output.size(); ++index) {
-        if (index != 0) normalized << '\n';
-        normalized << output[index];
-    }
-    if (hadTrailingNewline) normalized << '\n';
-    return normalized.str();
+    return joinLines(output, hadTrailingNewline);
 }
 
 std::string normalizeTrailingCommasInLists(const std::string& source) {
+    if (source.find(',') == std::string::npos ||
+        (source.find('[') == std::string::npos && source.find('{') == std::string::npos)) {
+        return source;
+    }
     std::string result;
     result.reserve(source.size());
     char quote = '\0';
@@ -565,25 +651,53 @@ std::string stripKeywordIdentPrefix(const std::string& text) {
 }
 
 bool isIdentChar(char ch) {
-    const auto uch = static_cast<unsigned char>(ch);
-    return std::isalnum(uch) != 0 || ch == '_';
+    return (ch >= 'a' && ch <= 'z') || (ch >= 'A' && ch <= 'Z') ||
+           (ch >= '0' && ch <= '9') || ch == '_';
 }
 
 bool isIdentStart(char ch) {
-    const auto uch = static_cast<unsigned char>(ch);
-    return std::isalpha(uch) != 0 || ch == '_';
+    return (ch >= 'a' && ch <= 'z') || (ch >= 'A' && ch <= 'Z') || ch == '_';
 }
 
-bool tokenizesAsPlainString(const std::string& ident) {
-    antlr4::ANTLRInputStream input(ident);
-    BNGLexer lexer(&input);
-    lexer.removeErrorListeners();
-    auto token = lexer.nextToken();
-    if (!token || token->getType() != BNGLexer::STRING) {
+bool tokenizesAsPlainString(std::string_view ident) {
+    if (ident.empty() || !isIdentStart(ident[0])) {
         return false;
     }
-    auto eofToken = lexer.nextToken();
-    return eofToken && eofToken->getType() == antlr4::Token::EOF;
+    for (std::size_t i = 1; i < ident.size(); ++i) {
+        if (!isIdentChar(ident[i])) {
+            return false;
+        }
+    }
+    // Sorted list of every BNGLexer.g4 keyword token matching [A-Za-z_][A-Za-z0-9_]*.
+    // Any other identifier tokenizes as a single BNGLexer::STRING followed by EOF.
+    static constexpr std::array<std::string_view, 198> kReservedLexerKeywords = {
+        "Arrhenius", "Counter", "DeleteMolecules", "FunctionProduct", "Hill", "LinearParameterSensitivity", "MM", "MatchOnce",
+        "Molecule", "Molecules", "MoveConnected", "NonConsuming", "Sat", "Species", "TFUN", "TextReaction",
+        "TextSpecies", "TotalRate", "_e", "_pi", "abs", "acos", "acosh", "actions",
+        "addConcentration", "argfile", "asin", "asinh", "atan", "atanh", "atol", "atomize",
+        "avg", "background", "bdf", "begin", "bifurcate", "binary_output", "blocks", "check_iso",
+        "collapse", "compartments", "complex", "continue", "cos", "cosh", "delay", "end",
+        "energy", "equil", "evaluate_expressions", "exclude_products", "exclude_reactants", "execute", "exp", "false",
+        "file", "format", "functions", "generate_hybrid_model", "generate_network", "get_final_state", "gml", "groups",
+        "if", "include_model", "include_network", "include_products", "include_reactants", "ln", "log10", "log2",
+        "log_scale", "maps", "max", "maxOrder", "max_agg", "max_conv_fails", "max_err_test_fails", "max_iter",
+        "max_num_steps", "max_sim_steps", "max_step", "max_stoich", "method", "min", "model", "mol_threshold",
+        "molecular", "molecule", "molecule_types", "molecules", "mratio", "n_output_steps", "n_scan_pts", "n_steps",
+        "netfile", "nf", "nfsim_exec", "nocslf", "notf", "observables", "ode", "opts",
+        "output_step_interval", "overwrite", "par_max", "par_min", "param", "parameter", "parameter_scan", "parameters",
+        "patterns", "pla", "pla_config", "pla_output", "poplevel", "population", "prefix", "pretty_formatting",
+        "print_CDAT", "print_end", "print_functions", "print_iter", "print_net", "print_on_stop", "priority", "protocol",
+        "quit", "reaction", "reaction_rules", "reactions", "readFile", "resetConcentrations", "resetParameters", "reset_conc",
+        "rint", "rtol", "rules", "safe", "sample_times", "saveConcentrations", "saveParameters", "save_progress",
+        "seed", "setConcentration", "setModelName", "setOption", "setParameter", "setVolume", "simulate", "simulate_nf",
+        "simulate_ode", "simulate_pla", "simulate_protocol", "simulate_psa", "simulate_rm", "simulate_ssa", "sin", "sinh",
+        "skip_actions", "sparse", "species", "sqrt", "ssa", "stats", "steady_state", "stiff",
+        "stop_if", "substanceUnits", "suffix", "sum", "t_end", "t_start", "tan", "tanh",
+        "time", "true", "type", "types", "utl", "verbose", "version", "visu" "alize",
+        "writeCPPfile", "writeCPYfile", "writeFile", "writeLatex", "writeMDL", "writeMexfile", "writeMfile", "writeModel",
+        "writeNetwork", "writeSBML", "writeSBMLMulti", "writeSSC", "writeSSCcfg", "writeXML",
+    };
+    return !std::binary_search(kReservedLexerKeywords.begin(), kReservedLexerKeywords.end(), ident);
 }
 
 bool isBuiltinFunctionCallKeyword(const std::string& lowerIdent) {
@@ -1549,6 +1663,7 @@ bool isEmptyReactantFunctionDeclaration(const std::string& line) {
 // rate.  Keep the generated ANTLR grammar strict for ordinary functions and
 // erase only these source-backed placeholders before parsing.
 std::string normalizeEmptyReactantFunctionDeclarations(const std::string& source) {
+    if (!containsAsciiInsensitive(source, "functions")) return source;
     std::string result;
     result.reserve(source.size());
     bool insideFunctions = false;
@@ -1581,6 +1696,10 @@ std::string normalizeEmptyReactantFunctionDeclarations(const std::string& source
 }
 
 std::string normalizeLegacyActionNames(const std::string& source) {
+    if (source.find("readNetwork") == std::string::npos &&
+        source.find("readModel") == std::string::npos) {
+        return source;
+    }
     std::string result;
     result.reserve(source.size());
 
@@ -1641,6 +1760,10 @@ std::string normalizeLegacyActionNames(const std::string& source) {
 // value to a quoted sentinel; ActionDispatch converts the sentinel back to an
 // empty vector. Quotes and comments are skipped so model text is preserved.
 std::string normalizeEmptyHybridActionList(const std::string& source) {
+    if (source.find("actions") == std::string::npos ||
+        source.find('[') == std::string::npos) {
+        return source;
+    }
     constexpr std::string_view key = "actions";
     constexpr std::string_view replacement =
         "actions=>[\"__BNG3_EMPTY_HYBRID_ACTION_LIST__\"]";
@@ -1762,12 +1885,52 @@ bool isLooseActionLine(const std::string& line) {
 }
 
 std::string normalizeLooseActionsInsideModel(const std::string& source) {
-    const auto hasTrailingContinuation = [](const std::string& rawLine) {
+    const auto hasTrailingContinuation = [](std::string_view rawLine) {
         const auto comment = rawLine.find('#');
-        const auto code = rawLine.substr(0, comment);
+        const auto code = comment == std::string_view::npos ? rawLine : rawLine.substr(0, comment);
         const auto last = code.find_last_not_of(" \t\r");
-        return last != std::string::npos && code[last] == '\\';
+        return last != std::string_view::npos && code[last] == '\\';
     };
+
+    // Fast zero-allocation scan: check whether any loose action line exists
+    // directly inside `begin model ... end model`.
+    {
+        bool insideModel = false;
+        int nestedBlockDepth = 0;
+        bool hasLoose = false;
+        std::size_t lineStart = 0;
+        while (lineStart <= source.size()) {
+            const auto lineEnd = source.find('\n', lineStart);
+            const auto lineLength = lineEnd == std::string::npos
+                                         ? source.size() - lineStart
+                                         : lineEnd - lineStart;
+            const std::string_view line(source.data() + lineStart, lineLength);
+            std::string_view command, block;
+            extractFirstTwoWords(line, command, block);
+            if (!insideModel) {
+                if (asciiEqualsLower(command, "begin") && asciiEqualsLower(block, "model")) {
+                    insideModel = true;
+                    nestedBlockDepth = 0;
+                }
+            } else if (asciiEqualsLower(command, "end") && asciiEqualsLower(block, "model")) {
+                insideModel = false;
+                nestedBlockDepth = 0;
+            } else if (nestedBlockDepth == 0 && line.find('(') != std::string_view::npos &&
+                       isLooseActionLine(std::string(line))) {
+                hasLoose = true;
+                break;
+            } else if (!block.empty() && isIdentStart(block.front())) {
+                if (asciiEqualsLower(command, "begin")) {
+                    ++nestedBlockDepth;
+                } else if (asciiEqualsLower(command, "end") && nestedBlockDepth > 0) {
+                    --nestedBlockDepth;
+                }
+            }
+            if (lineEnd == std::string::npos) break;
+            lineStart = lineEnd + 1;
+        }
+        if (!hasLoose) return source;
+    }
 
     std::vector<std::string> output;
     std::vector<std::string> deferredActions;
@@ -1782,44 +1945,35 @@ std::string normalizeLooseActionsInsideModel(const std::string& source) {
         const auto lineLength = lineEnd == std::string::npos
                                      ? source.size() - lineStart
                                      : lineEnd - lineStart;
-        const auto line = source.substr(lineStart, lineLength);
-        const auto trimmed = trimCopy(line);
-        std::istringstream words(trimmed);
-        std::string command;
-        std::string block;
-        words >> command >> block;
-        std::transform(command.begin(), command.end(), command.begin(), [](unsigned char value) {
-            return static_cast<char>(std::tolower(value));
-        });
-        std::transform(block.begin(), block.end(), block.begin(), [](unsigned char value) {
-            return static_cast<char>(std::tolower(value));
-        });
+        const std::string_view lineView(source.data() + lineStart, lineLength);
+        std::string_view command, block;
+        extractFirstTwoWords(lineView, command, block);
 
         if (!insideModel) {
-            output.push_back(line);
-            if (command == "begin" && block == "model") {
+            output.emplace_back(lineView);
+            if (asciiEqualsLower(command, "begin") && asciiEqualsLower(block, "model")) {
                 insideModel = true;
                 nestedBlockDepth = 0;
                 deferringContinuation = false;
             }
         } else if (deferringContinuation) {
-            deferredActions.push_back(line);
-            deferringContinuation = hasTrailingContinuation(line);
-        } else if (command == "end" && block == "model") {
-            output.push_back(line);
+            deferredActions.emplace_back(lineView);
+            deferringContinuation = hasTrailingContinuation(lineView);
+        } else if (asciiEqualsLower(command, "end") && asciiEqualsLower(block, "model")) {
+            output.emplace_back(lineView);
             output.insert(output.end(), deferredActions.begin(), deferredActions.end());
             deferredActions.clear();
             insideModel = false;
             nestedBlockDepth = 0;
-        } else if (nestedBlockDepth == 0 && isLooseActionLine(line)) {
-            deferredActions.push_back(line);
-            deferringContinuation = hasTrailingContinuation(line);
+        } else if (nestedBlockDepth == 0 && isLooseActionLine(std::string(lineView))) {
+            deferredActions.emplace_back(lineView);
+            deferringContinuation = hasTrailingContinuation(lineView);
         } else {
-            output.push_back(line);
+            output.emplace_back(lineView);
             if (!block.empty() && isIdentStart(block.front())) {
-                if (command == "begin") {
+                if (asciiEqualsLower(command, "begin")) {
                     ++nestedBlockDepth;
-                } else if (command == "end" && nestedBlockDepth > 0) {
+                } else if (asciiEqualsLower(command, "end") && nestedBlockDepth > 0) {
                     --nestedBlockDepth;
                 }
             }
@@ -1830,14 +1984,7 @@ std::string normalizeLooseActionsInsideModel(const std::string& source) {
     }
 
     output.insert(output.end(), deferredActions.begin(), deferredActions.end());
-
-    std::ostringstream normalized;
-    for (std::size_t index = 0; index < output.size(); ++index) {
-        if (index != 0) normalized << '\n';
-        normalized << output[index];
-    }
-    if (hadTrailingNewline) normalized << '\n';
-    return normalized.str();
+    return joinLines(output, hadTrailingNewline);
 }
 
 std::string normalizeMixedTopLevelActions(const std::string& source) {
@@ -2204,13 +2351,7 @@ std::string normalizeIntegerStateTransitions(const std::string& source) {
         lineStart = lineEnd + 1;
     }
 
-    std::ostringstream normalized;
-    for (std::size_t index = 0; index < output.size(); ++index) {
-        if (index != 0) normalized << '\n';
-        normalized << output[index];
-    }
-    if (hadTrailingNewline) normalized << '\n';
-    return normalized.str();
+    return joinLines(output, hadTrailingNewline);
 }
 
 std::string quoteSyntheticOption(std::string_view key, std::string_view value) {
@@ -2271,6 +2412,10 @@ std::string declarationName(const std::string& line, bool stripAssignment) {
 }
 
 std::string normalizeUnitSyntax(const std::string& source) {
+    const bool sourceHasBrackets = source.find('[') != std::string::npos;
+    if (!sourceHasBrackets && !containsAsciiInsensitive(source, "units")) {
+        return source;
+    }
     std::vector<std::string> definitions;
     std::vector<std::string> defaults;
     std::vector<std::string> annotations;
@@ -2280,7 +2425,6 @@ std::string normalizeUnitSyntax(const std::string& source) {
     bool insideCompartments = false;
     bool insideSeeds = false;
     std::size_t seedIndex = 0;
-    const bool sourceHasBrackets = source.find('[') != std::string::npos;
 
     std::size_t lineStart = 0;
     while (lineStart <= source.size()) {
@@ -2467,15 +2611,17 @@ std::string normalizeUnitSyntax(const std::string& source) {
         lineStart = lineEnd + 1;
     }
 
-    std::ostringstream normalized;
-    for (const auto& metadata : definitions) normalized << metadata << '\n';
-    for (const auto& metadata : defaults) normalized << metadata << '\n';
-    for (const auto& metadata : annotations) normalized << metadata << '\n';
+    std::string normalized;
+    normalized.reserve(source.size() + (definitions.size() + defaults.size() + annotations.size()) * 48);
+    for (const auto& metadata : definitions) { normalized.append(metadata); normalized.push_back('\n'); }
+    for (const auto& metadata : defaults) { normalized.append(metadata); normalized.push_back('\n'); }
+    for (const auto& metadata : annotations) { normalized.append(metadata); normalized.push_back('\n'); }
+    const bool hadTrailingNewline = !source.empty() && source.back() == '\n';
     for (std::size_t index = 0; index < output.size(); ++index) {
-        normalized << output[index];
-        if (index + 1 < output.size() || (!source.empty() && source.back() == '\n')) normalized << '\n';
+        normalized.append(output[index]);
+        if (index + 1 < output.size() || hadTrailingNewline) normalized.push_back('\n');
     }
-    return normalized.str();
+    return normalized;
 }
 
 std::string spaceModuloInExpressionText(std::string_view text) {
@@ -3196,6 +3342,10 @@ std::string normalizeTfunSyntaxImpl(const std::string& source, std::size_t depth
 }
 
 std::string normalizeTfunSyntax(const std::string& source) {
+    if (!containsAsciiInsensitive(source, "tfun") &&
+        !containsAsciiInsensitive(source, "functionproduct")) {
+        return source;
+    }
     return normalizeTfunSyntaxImpl(source, 0, declaresTfunMoleculeType(source));
 }
 
@@ -4430,25 +4580,99 @@ std::string getComponentName(BNGParser::Component_defContext* ctx) {
     return unmangleKeywordIdent(ctx->getText());
 }
 
-template <typename Context>
-void collectParseContexts(antlr4::tree::ParseTree* node, std::vector<Context*>& contexts) {
-    if (node == nullptr) {
+struct ProgPrescan {
+    std::vector<BNGParser::Function_defContext*> functions;
+    std::vector<BNGParser::Observable_defContext*> observables;
+    std::vector<BNGParser::Compartment_defContext*> compartments;
+    std::vector<BNGParser::Molecule_type_defContext*> explicitMoleculeTypes;
+    std::vector<BNGParser::Molecule_patternContext*> moleculePatterns;
+};
+
+void prescanProgTree(antlr4::tree::ParseTree* node, ProgPrescan& out) {
+    if (node == nullptr || node->getTreeType() != antlr4::tree::ParseTreeType::RULE) {
         return;
     }
-    if (auto* context = dynamic_cast<Context*>(node)) {
-        contexts.push_back(context);
+    auto* rule = static_cast<antlr4::ParserRuleContext*>(node);
+    switch (rule->getRuleIndex()) {
+        case BNGParser::RuleFunction_def:
+            out.functions.push_back(static_cast<BNGParser::Function_defContext*>(rule));
+            return;
+        case BNGParser::RuleObservable_def:
+            out.observables.push_back(static_cast<BNGParser::Observable_defContext*>(rule));
+            break;
+        case BNGParser::RuleCompartment_def:
+            out.compartments.push_back(static_cast<BNGParser::Compartment_defContext*>(rule));
+            return;
+        case BNGParser::RuleMolecule_type_def:
+            out.explicitMoleculeTypes.push_back(
+                static_cast<BNGParser::Molecule_type_defContext*>(rule));
+            return;
+        case BNGParser::RuleMolecule_pattern:
+            out.moleculePatterns.push_back(static_cast<BNGParser::Molecule_patternContext*>(rule));
+            return;
+        case BNGParser::RuleParameters_block:
+        case BNGParser::RuleActions_block:
+        case BNGParser::RuleWrapped_actions_block:
+        case BNGParser::RuleBegin_actions_block:
+        case BNGParser::RuleProtocol_block:
+        case BNGParser::RuleVersion_def:
+        case BNGParser::RuleSubstance_def:
+        case BNGParser::RuleSet_option:
+        case BNGParser::RuleSet_model_name:
+        case BNGParser::RuleBng3_events_block:
+        case BNGParser::RuleExpression:
+        case BNGParser::RuleRate_law:
+            return;
+        default:
+            break;
     }
     for (auto* child : node->children) {
-        collectParseContexts(child, contexts);
+        prescanProgTree(child, out);
     }
 }
 
-template <typename ContextT, typename ChildT>
+std::string getMoleculePatternName(BNGParser::Molecule_patternContext* ctx) {
+    if (ctx->STRING() != nullptr) {
+        return unmangleKeywordIdent(ctx->STRING()->getText());
+    }
+    if (ctx->keyword_as_mol_name() != nullptr) {
+        return unmangleKeywordIdent(ctx->keyword_as_mol_name()->getText());
+    }
+    return unmangleKeywordIdent(ctx->getText());
+}
+
+void collectDirectRuleChildren(const std::vector<antlr4::tree::ParseTree*>& rawChildren,
+                               std::size_t ruleIndex,
+                               std::vector<antlr4::ParserRuleContext*>& out) {
+    out.clear();
+    out.reserve((rawChildren.size() + 1) / 2);
+    for (auto* node : rawChildren) {
+        if (node != nullptr && node->getTreeType() == antlr4::tree::ParseTreeType::RULE) {
+            auto* rule = static_cast<antlr4::ParserRuleContext*>(node);
+            if (rule->getRuleIndex() == ruleIndex) {
+                out.push_back(rule);
+            }
+        }
+    }
+}
+
+template <std::size_t ChildRuleIndex, typename ContextT, typename ChildT>
 ast::Expression buildLeftAssociativeExpression(
     ContextT* ctx,
-    const std::function<ast::Expression(ChildT*)>& buildChild) {
+    ast::Expression (*buildChild)(ChildT*)) {
 
-    auto children = ctx->template getRuleContexts<ChildT>();
+    const auto& rawChildren = ctx->children;
+    if (rawChildren.size() == 1) {
+        auto* node = rawChildren[0];
+        if (node != nullptr && node->getTreeType() == antlr4::tree::ParseTreeType::RULE &&
+            static_cast<antlr4::ParserRuleContext*>(node)->getRuleIndex() == ChildRuleIndex) {
+            return buildChild(static_cast<ChildT*>(node));
+        }
+        throw std::runtime_error("Empty binary expression");
+    }
+
+    std::vector<antlr4::ParserRuleContext*> children;
+    collectDirectRuleChildren(rawChildren, ChildRuleIndex, children);
     if (children.empty()) {
         throw std::runtime_error("Empty binary expression");
     }
@@ -4469,10 +4693,10 @@ ast::Expression buildLeftAssociativeExpression(
         }
     } chainGuard(opCount);
 
-    ast::Expression expr = buildChild(children.front());
-    for (std::size_t childIndex = 1, opIndex = 1; childIndex < ctx->children.size(); childIndex += 2, ++opIndex) {
-        const std::string op = ctx->children[childIndex]->getText();
-        expr = ast::Expression::binary(op, std::move(expr), buildChild(children[opIndex]));
+    ast::Expression expr = buildChild(static_cast<ChildT*>(children.front()));
+    for (std::size_t childIndex = 1, opIndex = 1; childIndex < rawChildren.size(); childIndex += 2, ++opIndex) {
+        const std::string op = rawChildren[childIndex]->getText();
+        expr = ast::Expression::binary(op, std::move(expr), buildChild(static_cast<ChildT*>(children[opIndex])));
     }
     return expr;
 }
@@ -4481,12 +4705,23 @@ ast::Expression buildLeftAssociativeExpression(
 // operators in a single flat tier. Fold relational operators tighter than
 // equality operators here so expressions like `0 == 1 < 0` group as
 // `0 == (1 < 0)` without requiring ANTLR grammar regeneration.
-template <typename ContextT, typename ChildT>
+template <std::size_t ChildRuleIndex, typename ContextT, typename ChildT>
 ast::Expression buildEqualityWithRelationalPrecedence(
     ContextT* ctx,
-    const std::function<ast::Expression(ChildT*)>& buildChild) {
+    ast::Expression (*buildChild)(ChildT*)) {
 
-    auto children = ctx->template getRuleContexts<ChildT>();
+    const auto& rawChildren = ctx->children;
+    if (rawChildren.size() == 1) {
+        auto* node = rawChildren[0];
+        if (node != nullptr && node->getTreeType() == antlr4::tree::ParseTreeType::RULE &&
+            static_cast<antlr4::ParserRuleContext*>(node)->getRuleIndex() == ChildRuleIndex) {
+            return buildChild(static_cast<ChildT*>(node));
+        }
+        throw std::runtime_error("Empty binary expression");
+    }
+
+    std::vector<antlr4::ParserRuleContext*> children;
+    collectDirectRuleChildren(rawChildren, ChildRuleIndex, children);
     if (children.empty()) {
         throw std::runtime_error("Empty binary expression");
     }
@@ -4509,12 +4744,12 @@ ast::Expression buildEqualityWithRelationalPrecedence(
 
     std::vector<ast::Expression> eqOperands;
     std::vector<std::string> eqOps;
-    ast::Expression current = buildChild(children.front());
+    ast::Expression current = buildChild(static_cast<ChildT*>(children.front()));
     for (std::size_t childIndex = 1, opIndex = 1;
-         childIndex < ctx->children.size();
+         childIndex < rawChildren.size();
          childIndex += 2, ++opIndex) {
-        const std::string op = ctx->children[childIndex]->getText();
-        ast::Expression rhs = buildChild(children[opIndex]);
+        const std::string op = rawChildren[childIndex]->getText();
+        ast::Expression rhs = buildChild(static_cast<ChildT*>(children[opIndex]));
         if (op == "<" || op == "<=" || op == ">" || op == ">=") {
             current = ast::Expression::binary(op, std::move(current), std::move(rhs));
         } else {
@@ -4789,38 +5024,42 @@ ast::Expression buildUnary(BNGParser::Unary_exprContext* ctx) {
 }
 
 ast::Expression buildPower(BNGParser::Power_exprContext* ctx) {
-    return buildLeftAssociativeExpression<BNGParser::Power_exprContext, BNGParser::Unary_exprContext>(
-        ctx, [](auto* child) { return buildUnary(child); });
+    return buildLeftAssociativeExpression<BNGParser::RuleUnary_expr, BNGParser::Power_exprContext, BNGParser::Unary_exprContext>(
+        ctx, &buildUnary);
 }
 
 ast::Expression buildMultiplicative(BNGParser::Multiplicative_exprContext* ctx) {
-    return buildLeftAssociativeExpression<BNGParser::Multiplicative_exprContext, BNGParser::Power_exprContext>(
-        ctx, [](auto* child) { return buildPower(child); });
+    return buildLeftAssociativeExpression<BNGParser::RulePower_expr, BNGParser::Multiplicative_exprContext, BNGParser::Power_exprContext>(
+        ctx, &buildPower);
 }
 
 ast::Expression buildAdditive(BNGParser::Additive_exprContext* ctx) {
-    return buildLeftAssociativeExpression<BNGParser::Additive_exprContext, BNGParser::Multiplicative_exprContext>(
-        ctx, [](auto* child) { return buildMultiplicative(child); });
+    return buildLeftAssociativeExpression<BNGParser::RuleMultiplicative_expr, BNGParser::Additive_exprContext, BNGParser::Multiplicative_exprContext>(
+        ctx, &buildMultiplicative);
+}
+
+ast::Expression buildRelationalChild(BNGParser::Relational_exprContext* child) {
+    return buildAdditive(child->additive_expr());
 }
 
 ast::Expression buildEquality(BNGParser::Equality_exprContext* ctx) {
-    return buildEqualityWithRelationalPrecedence<BNGParser::Equality_exprContext, BNGParser::Relational_exprContext>(
-        ctx, [](auto* child) { return buildAdditive(child->additive_expr()); });
+    return buildEqualityWithRelationalPrecedence<BNGParser::RuleRelational_expr, BNGParser::Equality_exprContext, BNGParser::Relational_exprContext>(
+        ctx, &buildRelationalChild);
 }
 
 ast::Expression buildAnd(BNGParser::And_exprContext* ctx) {
-    return buildLeftAssociativeExpression<BNGParser::And_exprContext, BNGParser::Equality_exprContext>(
-        ctx, [](auto* child) { return buildEquality(child); });
+    return buildLeftAssociativeExpression<BNGParser::RuleEquality_expr, BNGParser::And_exprContext, BNGParser::Equality_exprContext>(
+        ctx, &buildEquality);
 }
 
 ast::Expression buildXor(BNGParser::Xor_exprContext* ctx) {
-    return buildLeftAssociativeExpression<BNGParser::Xor_exprContext, BNGParser::And_exprContext>(
-        ctx, [](auto* child) { return buildAnd(child); });
+    return buildLeftAssociativeExpression<BNGParser::RuleAnd_expr, BNGParser::Xor_exprContext, BNGParser::And_exprContext>(
+        ctx, &buildAnd);
 }
 
 ast::Expression buildOr(BNGParser::Or_exprContext* ctx) {
-    return buildLeftAssociativeExpression<BNGParser::Or_exprContext, BNGParser::Xor_exprContext>(
-        ctx, [](auto* child) { return buildXor(child); });
+    return buildLeftAssociativeExpression<BNGParser::RuleXor_expr, BNGParser::Or_exprContext, BNGParser::Xor_exprContext>(
+        ctx, &buildXor);
 }
 
 ast::Expression buildExpression(BNGParser::ExpressionContext* ctx) {
@@ -4860,38 +5099,38 @@ ast::Expression buildRateLawUnary(BNGParser::Rate_law_unary_exprContext* ctx) {
 }
 
 ast::Expression buildRateLawPower(BNGParser::Rate_law_pow_exprContext* ctx) {
-    return buildLeftAssociativeExpression<BNGParser::Rate_law_pow_exprContext, BNGParser::Rate_law_unary_exprContext>(
-        ctx, [](auto* child) { return buildRateLawUnary(child); });
+    return buildLeftAssociativeExpression<BNGParser::RuleRate_law_unary_expr, BNGParser::Rate_law_pow_exprContext, BNGParser::Rate_law_unary_exprContext>(
+        ctx, &buildRateLawUnary);
 }
 
 ast::Expression buildRateLawMul(BNGParser::Rate_law_mul_exprContext* ctx) {
-    return buildLeftAssociativeExpression<BNGParser::Rate_law_mul_exprContext, BNGParser::Rate_law_pow_exprContext>(
-        ctx, [](auto* child) { return buildRateLawPower(child); });
+    return buildLeftAssociativeExpression<BNGParser::RuleRate_law_pow_expr, BNGParser::Rate_law_mul_exprContext, BNGParser::Rate_law_pow_exprContext>(
+        ctx, &buildRateLawPower);
 }
 
 ast::Expression buildRateLawAdd(BNGParser::Rate_law_add_exprContext* ctx) {
-    return buildLeftAssociativeExpression<BNGParser::Rate_law_add_exprContext, BNGParser::Rate_law_mul_exprContext>(
-        ctx, [](auto* child) { return buildRateLawMul(child); });
+    return buildLeftAssociativeExpression<BNGParser::RuleRate_law_mul_expr, BNGParser::Rate_law_add_exprContext, BNGParser::Rate_law_mul_exprContext>(
+        ctx, &buildRateLawMul);
 }
 
 ast::Expression buildRateLawEq(BNGParser::Rate_law_eq_exprContext* ctx) {
-    return buildEqualityWithRelationalPrecedence<BNGParser::Rate_law_eq_exprContext, BNGParser::Rate_law_add_exprContext>(
-        ctx, [](auto* child) { return buildRateLawAdd(child); });
+    return buildEqualityWithRelationalPrecedence<BNGParser::RuleRate_law_add_expr, BNGParser::Rate_law_eq_exprContext, BNGParser::Rate_law_add_exprContext>(
+        ctx, &buildRateLawAdd);
 }
 
 ast::Expression buildRateLawAnd(BNGParser::Rate_law_and_exprContext* ctx) {
-    return buildLeftAssociativeExpression<BNGParser::Rate_law_and_exprContext, BNGParser::Rate_law_eq_exprContext>(
-        ctx, [](auto* child) { return buildRateLawEq(child); });
+    return buildLeftAssociativeExpression<BNGParser::RuleRate_law_eq_expr, BNGParser::Rate_law_and_exprContext, BNGParser::Rate_law_eq_exprContext>(
+        ctx, &buildRateLawEq);
 }
 
 ast::Expression buildRateLawXor(BNGParser::Rate_law_xor_exprContext* ctx) {
-    return buildLeftAssociativeExpression<BNGParser::Rate_law_xor_exprContext, BNGParser::Rate_law_and_exprContext>(
-        ctx, [](auto* child) { return buildRateLawAnd(child); });
+    return buildLeftAssociativeExpression<BNGParser::RuleRate_law_and_expr, BNGParser::Rate_law_xor_exprContext, BNGParser::Rate_law_and_exprContext>(
+        ctx, &buildRateLawAnd);
 }
 
 ast::Expression buildRateLawOr(BNGParser::Rate_law_or_exprContext* ctx) {
-    return buildLeftAssociativeExpression<BNGParser::Rate_law_or_exprContext, BNGParser::Rate_law_xor_exprContext>(
-        ctx, [](auto* child) { return buildRateLawXor(child); });
+    return buildLeftAssociativeExpression<BNGParser::RuleRate_law_xor_expr, BNGParser::Rate_law_or_exprContext, BNGParser::Rate_law_xor_exprContext>(
+        ctx, &buildRateLawXor);
 }
 
 ast::Expression buildRateLawExpression(BNGParser::Rate_law_exprContext* ctx) {
@@ -4969,7 +5208,30 @@ ast::Expression parseExpressionImpl(const std::string& exprText) {
     BNGParser parser(&tokens);
     parser.removeErrorListeners();
 
-    auto* exprCtx = parser.expression();
+    BNGParser::ExpressionContext* exprCtx = nullptr;
+    auto* interp = parser.getInterpreter<antlr4::atn::ParserATNSimulator>();
+    if (interp != nullptr) {
+        auto savedStrategy = parser.getErrorHandler();
+        parser.setErrorHandler(std::make_shared<antlr4::BailErrorStrategy>());
+        interp->setPredictionMode(antlr4::atn::PredictionMode::SLL);
+        try {
+            exprCtx = parser.expression();
+        } catch (const antlr4::ParseCancellationException&) {
+            exprCtx = nullptr;
+        }
+        const auto* sllCur = parser.getCurrentToken();
+        if (exprCtx == nullptr || lexerErrors.hadError() ||
+            parser.getNumberOfSyntaxErrors() != 0 ||
+            sllCur == nullptr || sllCur->getType() != antlr4::Token::EOF) {
+            tokens.reset();
+            parser.reset();
+            parser.setErrorHandler(std::move(savedStrategy));
+            interp->setPredictionMode(antlr4::atn::PredictionMode::LL);
+            exprCtx = parser.expression();
+        }
+    } else {
+        exprCtx = parser.expression();
+    }
     const auto* currentToken = parser.getCurrentToken();
     if (lexerErrors.hadError() || parser.getNumberOfSyntaxErrors() != 0 ||
         exprCtx == nullptr || currentToken == nullptr ||
@@ -4990,6 +5252,9 @@ namespace {
 // continued physical lines after this commented action. Leave later input to
 // the grammar so unrelated malformed source still fails.
 std::string normalizeCommentedSimulateContinuations(const std::string& source) {
+    if (source.find('#') == std::string::npos || source.find('\\') == std::string::npos) {
+        return source;
+    }
     std::string result;
     result.reserve(source.size());
     const auto lineEnd = [&source](std::size_t start) {
@@ -5050,6 +5315,9 @@ std::string normalizeCommentedSimulateContinuations(const std::string& source) {
 }
 
 std::string joinLineContinuations(const std::string& source) {
+    if (source.find('\\') == std::string::npos && source.find('\r') == std::string::npos) {
+        return source;
+    }
     std::string result;
     result.reserve(source.size());
     const bool hadTrailingNewline = !source.empty() && source.back() == '\n';
@@ -5400,41 +5668,118 @@ std::unique_ptr<ast::Model> BNGAstVisitor::takeModel() {
     return std::move(currentModel_);
 }
 
+void BNGAstVisitor::dispatchSubtree(antlr4::tree::ParseTree* node) {
+    if (node == nullptr || node->getTreeType() != antlr4::tree::ParseTreeType::RULE) {
+        return;
+    }
+    auto* rule = static_cast<antlr4::ParserRuleContext*>(node);
+    switch (rule->getRuleIndex()) {
+        case BNGParser::RuleVersion_def:
+            visitVersion_def(static_cast<BNGParser::Version_defContext*>(rule));
+            return;
+        case BNGParser::RuleSubstance_def:
+            visitSubstance_def(static_cast<BNGParser::Substance_defContext*>(rule));
+            return;
+        case BNGParser::RuleSet_option:
+            visitSet_option(static_cast<BNGParser::Set_optionContext*>(rule));
+            return;
+        case BNGParser::RuleSet_model_name:
+            visitSet_model_name(static_cast<BNGParser::Set_model_nameContext*>(rule));
+            return;
+        case BNGParser::RuleParameter_def:
+            visitParameter_def(static_cast<BNGParser::Parameter_defContext*>(rule));
+            return;
+        case BNGParser::RuleFunction_def:
+            visitFunction_def(static_cast<BNGParser::Function_defContext*>(rule));
+            return;
+        case BNGParser::RuleCompartment_def:
+            visitCompartment_def(static_cast<BNGParser::Compartment_defContext*>(rule));
+            return;
+        case BNGParser::RuleMolecule_type_def:
+            visitMolecule_type_def(static_cast<BNGParser::Molecule_type_defContext*>(rule));
+            return;
+        case BNGParser::RuleSeed_species_def:
+            visitSeed_species_def(static_cast<BNGParser::Seed_species_defContext*>(rule));
+            return;
+        case BNGParser::RuleEnergy_pattern_def:
+            visitEnergy_pattern_def(static_cast<BNGParser::Energy_pattern_defContext*>(rule));
+            return;
+        case BNGParser::RuleObservable_def:
+            visitObservable_def(static_cast<BNGParser::Observable_defContext*>(rule));
+            return;
+        case BNGParser::RuleReaction_rule_def:
+            visitReaction_rule_def(static_cast<BNGParser::Reaction_rule_defContext*>(rule));
+            return;
+        case BNGParser::RuleGenerate_network_cmd:
+            visitGenerate_network_cmd(static_cast<BNGParser::Generate_network_cmdContext*>(rule));
+            return;
+        case BNGParser::RuleSimulate_cmd:
+            visitSimulate_cmd(static_cast<BNGParser::Simulate_cmdContext*>(rule));
+            return;
+        case BNGParser::RuleWrite_cmd:
+            visitWrite_cmd(static_cast<BNGParser::Write_cmdContext*>(rule));
+            return;
+        case BNGParser::RuleSet_cmd:
+            visitSet_cmd(static_cast<BNGParser::Set_cmdContext*>(rule));
+            return;
+        case BNGParser::RuleOther_action_cmd:
+            visitOther_action_cmd(static_cast<BNGParser::Other_action_cmdContext*>(rule));
+            return;
+        case BNGParser::RuleSimulate_protocol_cmd:
+            visitSimulate_protocol_cmd(static_cast<BNGParser::Simulate_protocol_cmdContext*>(rule));
+            return;
+        case BNGParser::RuleProtocol_block:
+            visitProtocol_block(static_cast<BNGParser::Protocol_blockContext*>(rule));
+            return;
+        case BNGParser::RulePopulation_map_def:
+            visitPopulation_map_def(static_cast<BNGParser::Population_map_defContext*>(rule));
+            return;
+        case BNGParser::RuleBng3_events_block:
+            visitBng3_events_block(static_cast<BNGParser::Bng3_events_blockContext*>(rule));
+            return;
+        case BNGParser::RuleEvent_def:
+            visitEvent_def(static_cast<BNGParser::Event_defContext*>(rule));
+            return;
+        default:
+            for (auto* child : node->children) {
+                dispatchSubtree(child);
+            }
+            return;
+    }
+}
+
 std::any BNGAstVisitor::visitProg(BNGParser::ProgContext* ctx) {
     seedUnitIndex_ = 0;
+    ProgPrescan scan;
+    prescanProgTree(ctx, scan);
+
     std::unordered_set<std::string> declaredUserCallables;
-    {
-        std::vector<BNGParser::Function_defContext*> functions;
-        collectParseContexts(ctx, functions);
-        for (auto* fn : functions) {
-            if (fn != nullptr && fn->function_name() != nullptr) {
-                declaredUserCallables.insert(unmangleKeywordIdent(fn->function_name()->getText()));
-            }
-        }
-        std::vector<BNGParser::Observable_defContext*> observables;
-        collectParseContexts(ctx, observables);
-        for (auto* obs : observables) {
-            if (obs != nullptr && obs->observable_name() != nullptr) {
-                declaredUserCallables.insert(unmangleKeywordIdent(obs->observable_name()->getText()));
-            }
+    declaredUserCallables.reserve(scan.functions.size() + scan.observables.size());
+    for (auto* fn : scan.functions) {
+        if (fn != nullptr && fn->function_name() != nullptr) {
+            declaredUserCallables.insert(unmangleKeywordIdent(fn->function_name()->getText()));
         }
     }
+    for (auto* obs : scan.observables) {
+        if (obs != nullptr && obs->observable_name() != nullptr) {
+            declaredUserCallables.insert(unmangleKeywordIdent(obs->observable_name()->getText()));
+        }
+    }
+
     std::vector<ast::Compartment> predeclaredCompartments;
-    {
-        std::vector<BNGParser::Compartment_defContext*> compartmentDefs;
-        collectParseContexts(ctx, compartmentDefs);
-        predeclaredCompartments.reserve(compartmentDefs.size());
-        for (auto* compDef : compartmentDefs) {
-            if (const auto header = extractCompartmentHeader(compDef, false)) {
-                predeclaredCompartments.emplace_back(
-                    header->name, 1.0, header->dimension, header->parent);
-            }
+    predeclaredCompartments.reserve(scan.compartments.size());
+    for (auto* compDef : scan.compartments) {
+        if (const auto header = extractCompartmentHeader(compDef, false)) {
+            predeclaredCompartments.emplace_back(
+                header->name, 1.0, header->dimension, header->parent);
         }
     }
     DeclaredUserCallablesGuard callablesGuard(declaredUserCallables);
     PredeclaredCompartmentsGuard compartmentsGuard(predeclaredCompartments);
-    predeclareMoleculeTypes(ctx);
-    visitChildren(ctx);
+    predeclareMoleculeTypesFromScan(scan.explicitMoleculeTypes, scan.moleculePatterns);
+    for (auto* child : ctx->children) {
+        dispatchSubtree(child);
+    }
     // Reject invalid same-dimension 2D-inside-2D compartment nesting.
     // (3D inside 3D is intentionally allowed for SBML/BioModels hierarchies.)
     {
@@ -5495,7 +5840,10 @@ std::any BNGAstVisitor::visitBng3_events_block(BNGParser::Bng3_events_blockConte
         throw std::runtime_error("A model may contain only one bng3_events block");
     }
     currentModel_->setEventFormatVersion(static_cast<unsigned>(version));
-    return visitChildren(ctx);
+    for (auto* child : ctx->children) {
+        dispatchSubtree(child);
+    }
+    return {};
 }
 
 std::any BNGAstVisitor::visitEvent_def(BNGParser::Event_defContext* ctx) {
@@ -5547,9 +5895,16 @@ std::any BNGAstVisitor::visitEvent_def(BNGParser::Event_defContext* ctx) {
 }
 
 void BNGAstVisitor::predeclareMoleculeTypes(BNGParser::ProgContext* ctx) {
-    std::vector<BNGParser::Molecule_type_defContext*> explicitDefinitions;
-    collectParseContexts(ctx, explicitDefinitions);
+    ProgPrescan scan;
+    prescanProgTree(ctx, scan);
+    predeclareMoleculeTypesFromScan(scan.explicitMoleculeTypes, scan.moleculePatterns);
+}
+
+void BNGAstVisitor::predeclareMoleculeTypesFromScan(
+    const std::vector<BNGParser::Molecule_type_defContext*>& explicitDefinitions,
+    const std::vector<BNGParser::Molecule_patternContext*>& patterns) {
     std::unordered_set<std::string> explicitNames;
+    explicitNames.reserve(explicitDefinitions.size());
     for (auto* definition : explicitDefinitions) {
         if (definition == nullptr || definition->molecule_def() == nullptr) continue;
         const auto name = getMoleculeName(definition->molecule_def());
@@ -5560,10 +5915,11 @@ void BNGAstVisitor::predeclareMoleculeTypes(BNGParser::ProgContext* ctx) {
         predeclaredMoleculeTypes_.insert(definition);
     }
 
-    std::vector<BNGParser::Molecule_patternContext*> patterns;
-    collectParseContexts(ctx, patterns);
-
     for (auto* pattern : patterns) {
+        if (!explicitNames.empty() &&
+            explicitNames.find(getMoleculePatternName(pattern)) != explicitNames.end()) {
+            continue;
+        }
         auto fragment = inferMoleculeTypeFromPattern(pattern);
         if (explicitNames.find(fragment.getName()) != explicitNames.end()) {
             continue;
@@ -6180,7 +6536,7 @@ std::any BNGAstVisitor::visitSimulate_protocol_cmd(BNGParser::Simulate_protocol_
 
 std::any BNGAstVisitor::visitProtocol_block(BNGParser::Protocol_blockContext* ctx) {
     for (auto* actionCmd : ctx->action_command()) {
-        visit(actionCmd);
+        dispatchSubtree(actionCmd);
         // Move the last added action from actions_ to simulationProtocol_
         auto& actions = currentModel_->getActions();
         if (!actions.empty()) {
@@ -6306,44 +6662,54 @@ void BNGAstVisitor::finalizeThermodynamicMetadata() {
 namespace {
 
 void captureParameterComments(const std::string& source, ast::Model& model) {
+    if (source.find('#') == std::string::npos) return;
     bool inParameters = false;
-    std::istringstream lines(source);
-    std::string line;
-    while (std::getline(lines, line)) {
+    std::size_t lineStart = 0;
+    while (lineStart <= source.size()) {
+        const auto lineEnd = source.find('\n', lineStart);
+        const auto lineLen = lineEnd == std::string::npos ? source.size() - lineStart : lineEnd - lineStart;
+        const std::string_view line(source.data() + lineStart, lineLen);
         const auto commentStart = findUnquotedComment(line);
-        const std::string code = trimCopy(line.substr(0, commentStart));
-        const std::string header = toLower(code);
-        if (header == "begin parameters") {
-            inParameters = true;
-            continue;
+        const std::string_view rawCode = commentStart == std::string_view::npos ? line : line.substr(0, commentStart);
+        std::string_view w1, w2;
+        extractFirstTwoWords(rawCode, w1, w2);
+        if (asciiEqualsLower(w1, "begin") && asciiEqualsLower(w2, "parameters")) {
+            const auto afterW2 = static_cast<std::size_t>((w2.data() + w2.size()) - rawCode.data());
+            if (rawCode.find_first_not_of(" \t\r", afterW2) == std::string_view::npos) {
+                inParameters = true;
+                if (lineEnd == std::string::npos) break;
+                lineStart = lineEnd + 1;
+                continue;
+            }
+        } else if (asciiEqualsLower(w1, "end") && asciiEqualsLower(w2, "parameters")) {
+            const auto afterW2 = static_cast<std::size_t>((w2.data() + w2.size()) - rawCode.data());
+            if (rawCode.find_first_not_of(" \t\r", afterW2) == std::string_view::npos) {
+                inParameters = false;
+                if (lineEnd == std::string::npos) break;
+                lineStart = lineEnd + 1;
+                continue;
+            }
         }
-        if (header == "end parameters") {
-            inParameters = false;
-            continue;
+        if (inParameters && commentStart != std::string_view::npos && !w1.empty()) {
+            std::string_view nameView = w1;
+            const bool isLabelOrIndex =
+                w1.back() == ':' ||
+                std::all_of(w1.begin(), w1.end(), [](unsigned char c) {
+                    return std::isdigit(c) != 0;
+                });
+            if (isLabelOrIndex) {
+                nameView = w2;
+            }
+            if (!nameView.empty()) {
+                const std::string name(nameView);
+                if (model.getParameters().contains(name)) {
+                    const auto comment = trimCopy(std::string(line.substr(commentStart)));
+                    if (!comment.empty()) model.setParameterComment(name, comment);
+                }
+            }
         }
-        if (!inParameters || commentStart == std::string::npos) continue;
-
-        std::istringstream tokens(code);
-        std::vector<std::string> fields;
-        std::string field;
-        while (tokens >> field) fields.push_back(field);
-        if (fields.empty()) continue;
-
-        std::size_t nameIndex = 0;
-        const auto& first = fields.front();
-        if (!first.empty() && first.back() == ':') {
-            nameIndex = 1;
-        } else if (std::all_of(first.begin(), first.end(), [](unsigned char c) {
-                       return std::isdigit(c) != 0;
-                   })) {
-            nameIndex = 1;
-        }
-        if (nameIndex >= fields.size()) continue;
-        const auto& name = fields[nameIndex];
-        if (!model.getParameters().contains(name)) continue;
-
-        const auto comment = trimCopy(line.substr(commentStart));
-        if (!comment.empty()) model.setParameterComment(name, comment);
+        if (lineEnd == std::string::npos) break;
+        lineStart = lineEnd + 1;
     }
 }
 
@@ -6396,7 +6762,32 @@ std::unique_ptr<ast::Model> parseModelSource(const std::string& sourceText,
     if (timingEnabled()) tokens.fill();
     timer.lap("antlr_lex_only");
     BNGParser parser(&tokens);
-    auto* tree = parser.prog();
+    BNGParser::ProgContext* tree = nullptr;
+    auto* interp = parser.getInterpreter<antlr4::atn::ParserATNSimulator>();
+    if (interp != nullptr && !lexerErrors.hadError()) {
+        auto savedStrategy = parser.getErrorHandler();
+        parser.removeErrorListeners();
+        parser.setErrorHandler(std::make_shared<antlr4::BailErrorStrategy>());
+        interp->setPredictionMode(antlr4::atn::PredictionMode::SLL);
+        try {
+            tree = parser.prog();
+        } catch (const antlr4::ParseCancellationException&) {
+            tree = nullptr;
+        }
+        const auto* sllCur = parser.getCurrentToken();
+        if (tree == nullptr || lexerErrors.hadError() ||
+            parser.getNumberOfSyntaxErrors() != 0 ||
+            sllCur == nullptr || sllCur->getType() != antlr4::Token::EOF) {
+            tokens.reset();
+            parser.reset();
+            parser.addErrorListener(&antlr4::ConsoleErrorListener::INSTANCE);
+            parser.setErrorHandler(std::move(savedStrategy));
+            interp->setPredictionMode(antlr4::atn::PredictionMode::LL);
+            tree = parser.prog();
+        }
+    } else {
+        tree = parser.prog();
+    }
     timer.lap("antlr_parse_only");
     const std::size_t totalSyntaxErrors =
         lexerErrors.errorCount() + static_cast<std::size_t>(parser.getNumberOfSyntaxErrors());
@@ -6405,7 +6796,7 @@ std::unique_ptr<ast::Model> parseModelSource(const std::string& sourceText,
     }
 
     BNGAstVisitor visitor;
-    visitor.visit(tree);
+    visitor.visitProg(tree);
     timer.lap("visitor");
     // Post-visit lowering of the synthetic `begin barrier patterns` /
     // `driven_by()` metadata. Omitting it here is not a simplification: the
@@ -6417,7 +6808,7 @@ std::unique_ptr<ast::Model> parseModelSource(const std::string& sourceText,
         model->setSourcePath(sourceName);
     }
     timer.lap("finalize");
-    captureParameterComments(sourceText, *model);
+    captureParameterComments(normalizeToValidUtf8(sourceText), *model);
     timer.lap("param_comments");
     return model;
 }
@@ -6458,7 +6849,7 @@ std::string normalizeSpeciesPatternForParser(std::string_view patternText) {
             out.push_back('@');
             std::size_t j = i + 2;
             while (j < patternText.size() && isIdentChar(patternText[j])) ++j;
-            const std::string ident(patternText.substr(i + 1, j - (i + 1)));
+            const std::string_view ident = patternText.substr(i + 1, j - (i + 1));
             if (ident.rfind(kKeywordIdentPrefix, 0) != 0 && !tokenizesAsPlainString(ident)) {
                 out.append(kKeywordIdentPrefix);
             }
@@ -6471,7 +6862,7 @@ std::string normalizeSpeciesPatternForParser(std::string_view patternText) {
             const char prev = (i > 0) ? patternText[i - 1] : '\0';
             std::size_t j = i + 1;
             while (j < patternText.size() && isIdentChar(patternText[j])) ++j;
-            const std::string ident(patternText.substr(i, j - i));
+            const std::string_view ident = patternText.substr(i, j - i);
             const bool isLabel = (j < patternText.size() && patternText[j] == ':');
             if (!isLabel && prev != '@' && prev != '~' && prev != '!' && prev != '%' &&
                 ident.rfind(kKeywordIdentPrefix, 0) != 0 && !tokenizesAsPlainString(ident)) {

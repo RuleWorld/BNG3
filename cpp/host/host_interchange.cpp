@@ -64,17 +64,24 @@ namespace {
 
 static constexpr const char* kModuleName = "bng3_interchange";
 
+using bng::host::HandleMap;
 using bng::host::HostBuffer;
+using bng::host::HostResponse;
 using bng::host::JsonParser;
 using bng::host::JsonValue;
 using bng::host::JsonWriter;
+using bng::host::ResponseStore;
 using bng::host::getField;
 using bng::host::getOptionalBool;
 using bng::host::getOptionalFiniteNumber;
 using bng::host::getOptionalNumberArray;
 using bng::host::getOptionalString;
 using bng::host::getOptionalStringArray;
+using bng::host::getOptionalStringPtr;
+using bng::host::jsonDouble;
 using bng::host::jsonString;
+using bng::host::makeJsonResponse;
+using bng::host::makeStaticJsonResponse;
 
 std::map<std::string, double> parseNumericMap(const JsonValue* val) {
     std::map<std::string, double> out;
@@ -98,18 +105,14 @@ std::string lowercaseCopy(std::string s) {
 // Handle / Context bookkeeping
 // ---------------------------------------------------------------------------
 
-struct ResponseObject {
-    std::vector<HostBuffer> buffers;
-};
-
 struct HostContext {
     uint32_t nextHandle = 1;
-    std::unordered_map<uint32_t, std::unique_ptr<ResponseObject>> responses;
+    ResponseStore responses;
 };
 
 struct ContextRegistry {
     uint32_t nextCtx = 1;
-    std::unordered_map<uint32_t, std::unique_ptr<HostContext>> contexts;
+    HandleMap<HostContext> contexts;
 };
 
 ContextRegistry& registry() {
@@ -118,17 +121,17 @@ ContextRegistry& registry() {
 }
 
 HostContext* findContext(uint32_t ctx) {
-    auto it = registry().contexts.find(ctx);
-    return it == registry().contexts.end() ? nullptr : it->second.get();
+    if (ctx == 0) return nullptr;
+    return registry().contexts.find(ctx);
 }
 
-uint32_t storeResponse(HostContext& ctx, std::unique_ptr<ResponseObject> resp) {
+uint32_t storeResponse(HostContext& ctx, HostResponse resp) {
     uint32_t h = 0;
     do {
         h = ctx.nextHandle++;
         if (h == 0) h = ctx.nextHandle++;
-    } while (ctx.responses.find(h) != ctx.responses.end());
-    ctx.responses.emplace(h, std::move(resp));
+    } while (ctx.responses.contains(h));
+    ctx.responses.insert(h, std::move(resp));
     return h;
 }
 
@@ -197,19 +200,7 @@ std::string buildErrorJson(const std::string& op,
     oss << ",\"provenance\":";
     appendProvenanceJson(oss, prov);
     oss << "}";
-    return oss.str();
-}
-
-std::unique_ptr<ResponseObject> makeJsonResponse(std::string jsonStr) {
-    auto resp = std::make_unique<ResponseObject>();
-    resp->buffers.push_back(HostBuffer::fromString(std::move(jsonStr)));
-    return resp;
-}
-
-std::unique_ptr<ResponseObject> makeStaticJsonResponse(std::string_view jsonStr) {
-    auto resp = std::make_unique<ResponseObject>();
-    resp->buffers.push_back(HostBuffer::fromStatic(jsonStr));
-    return resp;
+    return oss.takeString();
 }
 
 // ---------------------------------------------------------------------------
@@ -236,14 +227,17 @@ PreparedModel parseAndApplyOverrides(const std::string& bnglSource,
     }
     pm.exec = std::make_unique<bng::actions::InMemoryActionExecutor>(*pm.model);
 
-    if (const auto pMap = parseNumericMap(getField(req, "parameter_overrides")); !pMap.empty()) {
-        pm.exec->applyParameterOverrides(pMap);
+    if (const JsonValue* pField = getField(req, "parameter_overrides");
+        pField && pField->isObject() && !pField->asObject().empty()) {
+        pm.exec->applyParameterOverrides(parseNumericMap(pField));
     }
-    if (const auto cMap = parseNumericMap(getField(req, "compartment_overrides")); !cMap.empty()) {
-        pm.exec->applyCompartmentOverrides(cMap);
+    if (const JsonValue* cField = getField(req, "compartment_overrides");
+        cField && cField->isObject() && !cField->asObject().empty()) {
+        pm.exec->applyCompartmentOverrides(parseNumericMap(cField));
     }
-    if (const auto sMap = parseNumericMap(getField(req, "species_overrides")); !sMap.empty()) {
-        pm.exec->applySpeciesOverrides(sMap);
+    if (const JsonValue* sField = getField(req, "species_overrides");
+        sField && sField->isObject() && !sField->asObject().empty()) {
+        pm.exec->applySpeciesOverrides(parseNumericMap(sField));
     }
     if (ensureNet) {
         pm.exec->ensureNetwork(execOpts);
@@ -379,7 +373,7 @@ std::string findFirstWarningMessage(const std::vector<bng::atomizer::SBMLImportW
 // Operation handlers
 // ---------------------------------------------------------------------------
 
-BNG_HOST_NOINLINE std::unique_ptr<ResponseObject> handleHello() {
+BNG_HOST_NOINLINE HostResponse handleHello() {
     static const std::string cachedHello = []() {
         Provenance prov;
         JsonWriter oss(512);
@@ -416,18 +410,21 @@ BNG_HOST_NOINLINE std::unique_ptr<ResponseObject> handleHello() {
     return makeStaticJsonResponse(cachedHello);
 }
 
-BNG_HOST_NOINLINE std::unique_ptr<ResponseObject> handleSbmlToBngl(const JsonValue& req) {
+BNG_HOST_NOINLINE HostResponse handleSbmlToBngl(const JsonValue& req) {
     Provenance prov;
-    std::string sbmlXml;
-    if (!getOptionalString(req, "sbml_xml", sbmlXml) || sbmlXml.empty()) {
+    const std::string* sbmlXmlPtr = getOptionalStringPtr(req, "sbml_xml");
+    if (!sbmlXmlPtr || sbmlXmlPtr->empty()) {
         return makeJsonResponse(buildErrorJson(
             "sbml_to_bngl", "failed", "transport", "MISSING_SBML_XML",
             "sbml_to_bngl requires non-empty string 'sbml_xml'", prov));
     }
+    const std::string& sbmlXml = *sbmlXmlPtr;
 
-    bng::atomizer::AtomizerOptions atomOpts = bng::atomizer::default_atomizer_options();
+    bng::atomizer::AtomizerOptions atomOpts;
+    atomOpts.shared_naming_conventions = &bng::atomizer::default_naming_conventions_ref();
     atomOpts.quiet_mode = true;
     atomOpts.source_path = std::nullopt;
+    atomOpts.populate_result_metadata = false;
     std::string sourceName = "model.sbml";
     if (const JsonValue* opts = getField(req, "options"); opts && opts->isObject()) {
         getOptionalBool(*opts, "atomize", atomOpts.atomize);
@@ -525,28 +522,27 @@ BNG_HOST_NOINLINE std::unique_ptr<ResponseObject> handleSbmlToBngl(const JsonVal
     appendProvenanceJson(oss, prov);
     oss << "}";
 
-    auto resp = std::make_unique<ResponseObject>();
-    resp->buffers.reserve(2);
-    resp->buffers.push_back(oss.takeHostBuffer());
-    resp->buffers.push_back(HostBuffer::fromString(std::move(bnglOut)));
+    HostResponse resp(oss.takeHostBuffer());
+    resp.pushBuffer(HostBuffer::fromString(std::move(bnglOut)));
     return resp;
 }
 
-BNG_HOST_NOINLINE std::unique_ptr<ResponseObject> handleBnglToExport(const JsonValue& req) {
+BNG_HOST_NOINLINE HostResponse handleBnglToExport(const JsonValue& req) {
     Provenance prov;
-    std::string bnglSource;
-    if (!getOptionalString(req, "bngl_source", bnglSource) || bnglSource.empty()) {
+    const std::string* bnglSourcePtr = getOptionalStringPtr(req, "bngl_source");
+    if (!bnglSourcePtr || bnglSourcePtr->empty()) {
         return makeJsonResponse(buildErrorJson(
             "bngl_to_export", "failed", "transport", "MISSING_BNGL_SOURCE",
             "bngl_to_export requires non-empty string 'bngl_source'", prov));
     }
-    std::string format;
-    if (!getOptionalString(req, "format", format) || format.empty()) {
+    const std::string& bnglSource = *bnglSourcePtr;
+    const std::string* formatPtr = getOptionalStringPtr(req, "format");
+    if (!formatPtr || formatPtr->empty()) {
         return makeJsonResponse(buildErrorJson(
             "bngl_to_export", "failed", "transport", "MISSING_FORMAT",
             "bngl_to_export requires string 'format'", prov));
     }
-    format = lowercaseCopy(format);
+    const std::string format = lowercaseCopy(*formatPtr);
 
     std::string sourceName = "model.bngl";
     getOptionalString(req, "source_name", sourceName);
@@ -741,10 +737,8 @@ BNG_HOST_NOINLINE std::unique_ptr<ResponseObject> handleBnglToExport(const JsonV
         appendProvenanceJson(oss, prov);
         oss << "}";
 
-        auto resp = std::make_unique<ResponseObject>();
-        resp->buffers.reserve(2);
-        resp->buffers.push_back(oss.takeHostBuffer());
-        resp->buffers.push_back(HostBuffer::fromString(std::move(text)));
+        HostResponse resp(oss.takeHostBuffer());
+        resp.pushBuffer(HostBuffer::fromString(std::move(text)));
         return resp;
     } catch (const std::exception& ex) {
         const std::string msg = ex.what();
@@ -757,18 +751,451 @@ BNG_HOST_NOINLINE std::unique_ptr<ResponseObject> handleBnglToExport(const JsonV
     }
 }
 
-BNG_HOST_NOINLINE std::unique_ptr<ResponseObject> handleAnalyze(const JsonValue& req) {
+BNG_HOST_NOINLINE std::string runAnalysisLna(PreparedModel& pm, const JsonValue* optsObj) {
+    bng::analysis::LnaOptions opts;
+    bool wantTimeCourse = false;
+    if (optsObj && optsObj->isObject()) {
+        getOptionalFiniteNumber(*optsObj, "volume", opts.volume);
+        getOptionalFiniteNumber(*optsObj, "jacobian_step", opts.jacobianStep);
+        getOptionalFiniteNumber(*optsObj, "conservation_tol", opts.conservationTol);
+        getOptionalFiniteNumber(*optsObj, "steady_state_end", opts.steadyStateEnd);
+        double d = 0.0;
+        if (getOptionalFiniteNumber(*optsObj, "steady_state_steps", d) && d >= 1.0) {
+            opts.steadyStateSteps = static_cast<std::size_t>(d);
+        }
+        if (!getOptionalBool(*optsObj, "time_course", wantTimeCourse)) {
+            wantTimeCourse = getField(*optsObj, "t_end") != nullptr ||
+                             getField(*optsObj, "n_steps") != nullptr ||
+                             getField(*optsObj, "time_points") != nullptr;
+        }
+    }
+    if (optsObj && optsObj->isObject() && getField(*optsObj, "state")) {
+        const auto state = getOptionalNumberArray(*optsObj, "state");
+        double t = 0.0;
+        getOptionalFiniteNumber(*optsObj, "time", t);
+        return bng::analysis::LnaAnalyzer::analyzeAtState(
+                   *pm.model, *pm.exec->state().network, state, t, opts)
+                   .toJSON();
+    }
+    if (wantTimeCourse) {
+        const auto& net = *pm.exec->state().network;
+        const auto odeOpts = parseOdeOptions(optsObj);
+        bng::engine::OdeIntegrator integ(*pm.model, net);
+        const auto odeRes = integ.integrate(odeOpts);
+        const auto tc = bng::analysis::LnaAnalyzer::analyzeTimeCourse(
+            *pm.model, net, odeRes, opts);
+
+        JsonWriter lnaOss(1024);
+        lnaOss << "{\"fullDim\": " << tc.fullDim
+               << ", \"reducedDim\": " << tc.reducedDim
+               << ", \"speciesNames\": [";
+        for (std::size_t i = 0; i < net.species.size(); ++i) {
+            if (i > 0) lnaOss << ", ";
+            lnaOss << jsonString(net.species.get(i).getSpeciesGraph().toString());
+        }
+        lnaOss << "], \"timePoints\": [";
+        for (std::size_t i = 0; i < tc.timePoints.size(); ++i) {
+            if (i > 0) lnaOss << ", ";
+            lnaOss << jsonDouble(tc.timePoints[i]);
+        }
+        const auto appendMat2D = [&](const char* key,
+                                     const std::vector<std::vector<double>>& mat) {
+            lnaOss << "], \"" << key << "\": [";
+            for (std::size_t r = 0; r < mat.size(); ++r) {
+                if (r > 0) lnaOss << ", ";
+                lnaOss << "[";
+                for (std::size_t c = 0; c < mat[r].size(); ++c) {
+                    if (c > 0) lnaOss << ", ";
+                    lnaOss << jsonDouble(mat[r][c]);
+                }
+                lnaOss << "]";
+            }
+        };
+        appendMat2D("means", tc.means);
+        appendMat2D("variances", tc.variances);
+        appendMat2D("fano", tc.fano);
+        lnaOss << "]}";
+        return lnaOss.takeString();
+    }
+    return bng::analysis::LnaAnalyzer::analyzeSteadyState(
+               *pm.model, *pm.exec->state().network, opts)
+               .toJSON();
+}
+
+BNG_HOST_NOINLINE std::string runAnalysisFitParameters(PreparedModel& pm, const JsonValue* optsObj) {
+    if (!optsObj || !optsObj->isObject()) {
+        throw std::runtime_error("MISSING_OPTION: fit_parameters requires 'options'");
+    }
+    const auto paramNames = getOptionalStringArray(*optsObj, "parameter_names");
+    const auto obsNames = getOptionalStringArray(*optsObj, "observable_names");
+    const auto timePoints = getOptionalNumberArray(*optsObj, "time_points");
+    const auto lb = getOptionalNumberArray(*optsObj, "lower_bounds");
+    const auto ub = getOptionalNumberArray(*optsObj, "upper_bounds");
+    if (paramNames.empty() || obsNames.empty() || timePoints.empty() ||
+        lb.size() != paramNames.size() || ub.size() != paramNames.size()) {
+        throw std::runtime_error(
+            "INVALID_OPTION: fit_parameters requires matching parameter_names, lower_bounds, upper_bounds, observable_names, time_points");
+    }
+    const auto obsMat = parseObservedValuesMatrix(*optsObj, timePoints.size(), obsNames.size());
+    const auto objFn = bng::analysis::ParameterEstimation::makeBnglSseObjective(
+        *pm.model, *pm.exec->state().network, paramNames, obsNames, timePoints, obsMat);
+
+    std::string method = "nelder_mead";
+    getOptionalString(*optsObj, "method", method);
+    method = lowercaseCopy(method);
+
+    if (method == "differential_evolution" || method == "de") {
+        bng::analysis::DifferentialEvolutionOptions deOpts;
+        double d = 0.0;
+        if (getOptionalFiniteNumber(*optsObj, "population_size", d) && d >= 4.0) {
+            deOpts.populationSize = static_cast<std::size_t>(d);
+        }
+        if (getOptionalFiniteNumber(*optsObj, "max_generations", d) && d >= 1.0) {
+            deOpts.maxGenerations = static_cast<std::size_t>(d);
+        }
+        getOptionalFiniteNumber(*optsObj, "mutation_factor", deOpts.mutationFactor);
+        getOptionalFiniteNumber(*optsObj, "crossover_prob", deOpts.crossoverProb);
+        getOptionalFiniteNumber(*optsObj, "cost_tol", deOpts.costTol);
+        if (getOptionalFiniteNumber(*optsObj, "seed", d) && d >= 0.0) {
+            deOpts.seed = static_cast<std::uint64_t>(d);
+        }
+        return bng::analysis::ParameterEstimation::differentialEvolution(
+                   objFn, lb, ub, deOpts)
+                   .toJSON();
+    }
+    auto x0 = getOptionalNumberArray(*optsObj, "initial_guess");
+    if (x0.empty()) {
+        x0.reserve(paramNames.size());
+        for (std::size_t i = 0; i < paramNames.size(); ++i) {
+            x0.push_back(0.5 * (lb[i] + ub[i]));
+        }
+    }
+    bng::analysis::NelderMeadOptions nmOpts;
+    double d = 0.0;
+    if (getOptionalFiniteNumber(*optsObj, "max_evaluations", d) && d >= 1.0) {
+        nmOpts.maxEvaluations = static_cast<std::size_t>(d);
+    }
+    getOptionalFiniteNumber(*optsObj, "param_tol", nmOpts.paramTol);
+    getOptionalFiniteNumber(*optsObj, "cost_tol", nmOpts.costTol);
+    getOptionalFiniteNumber(*optsObj, "initial_step_fraction", nmOpts.initialStepFraction);
+    return bng::analysis::ParameterEstimation::nelderMead(
+               objFn, x0, lb, ub, nmOpts)
+               .toJSON();
+}
+
+BNG_HOST_NOINLINE std::string runAnalysisProfileLikelihood(PreparedModel& pm, const JsonValue* optsObj) {
+    if (!optsObj || !optsObj->isObject()) {
+        throw std::runtime_error("MISSING_OPTION: profile_likelihood requires 'options'");
+    }
+    const auto paramNames = getOptionalStringArray(*optsObj, "parameter_names");
+    const auto obsNames = getOptionalStringArray(*optsObj, "observable_names");
+    const auto timePoints = getOptionalNumberArray(*optsObj, "time_points");
+    const auto lb = getOptionalNumberArray(*optsObj, "lower_bounds");
+    const auto ub = getOptionalNumberArray(*optsObj, "upper_bounds");
+    if (paramNames.empty() || obsNames.empty() || timePoints.empty() ||
+        lb.size() != paramNames.size() || ub.size() != paramNames.size()) {
+        throw std::runtime_error(
+            "INVALID_OPTION: profile_likelihood requires matching parameter_names, lower_bounds, upper_bounds, observable_names, time_points");
+    }
+    auto mle = getOptionalNumberArray(*optsObj, "mle_params");
+    if (mle.empty()) {
+        for (std::size_t i = 0; i < paramNames.size(); ++i) {
+            mle.push_back(pm.model->getParameters().evaluate(paramNames[i]));
+        }
+    }
+    const auto obsMat = parseObservedValuesMatrix(*optsObj, timePoints.size(), obsNames.size());
+    const auto objFn = bng::analysis::ParameterEstimation::makeBnglSseObjective(
+        *pm.model, *pm.exec->state().network, paramNames, obsNames, timePoints, obsMat);
+
+    bng::analysis::ProfileLikelihoodOptions plOpts;
+    double d = 0.0;
+    if (getOptionalFiniteNumber(*optsObj, "num_grid_points", d) && d >= 2.0) {
+        plOpts.numGridPoints = static_cast<std::size_t>(d);
+    }
+    getOptionalFiniteNumber(*optsObj, "confidence_level", plOpts.confidenceLevel);
+    if (getOptionalFiniteNumber(*optsObj, "max_evaluations", d) && d >= 1.0) {
+        plOpts.innerOptimizer.maxEvaluations = static_cast<std::size_t>(d);
+    }
+    return bng::analysis::ParameterEstimation::profileLikelihood(
+               objFn, mle, lb, ub, paramNames, plOpts)
+               .toJSON();
+}
+
+BNG_HOST_NOINLINE std::string runAnalysisAbcSmc(PreparedModel& pm, const JsonValue* optsObj) {
+    if (!optsObj || !optsObj->isObject()) {
+        throw std::runtime_error("MISSING_OPTION: abc_smc requires 'options'");
+    }
+    const auto paramNames = getOptionalStringArray(*optsObj, "parameter_names");
+    const auto obsNames = getOptionalStringArray(*optsObj, "observable_names");
+    const auto timePoints = getOptionalNumberArray(*optsObj, "time_points");
+    const auto lb = getOptionalNumberArray(*optsObj, "lower_bounds");
+    const auto ub = getOptionalNumberArray(*optsObj, "upper_bounds");
+    if (paramNames.empty() || obsNames.empty() || timePoints.empty() ||
+        lb.size() != paramNames.size() || ub.size() != paramNames.size()) {
+        throw std::runtime_error(
+            "INVALID_OPTION: abc_smc requires matching parameter_names, lower_bounds, upper_bounds, observable_names, time_points");
+    }
+    const auto obsMat = parseObservedValuesMatrix(*optsObj, timePoints.size(), obsNames.size());
+    const auto sseFn = bng::analysis::ParameterEstimation::makeBnglSseObjective(
+        *pm.model, *pm.exec->state().network, paramNames, obsNames, timePoints, obsMat);
+
+    std::string distMode = "rmse";
+    getOptionalString(*optsObj, "distance", distMode);
+    distMode = lowercaseCopy(distMode);
+    const double denom = static_cast<double>(std::max<std::size_t>(1, timePoints.size() * obsNames.size()));
+    const bng::analysis::ObjectiveFn distFn = (distMode == "sse")
+        ? sseFn
+        : bng::analysis::ObjectiveFn([sseFn, denom](const std::vector<double>& p) {
+              return std::sqrt(sseFn(p) / denom);
+          });
+
+    bng::analysis::AbcSmcOptions abcOpts;
+    double d = 0.0;
+    if (getOptionalFiniteNumber(*optsObj, "num_particles", d) && d >= 10.0) {
+        abcOpts.numParticles = static_cast<std::size_t>(d);
+    }
+    if (getOptionalFiniteNumber(*optsObj, "max_populations", d) && d >= 1.0) {
+        abcOpts.maxPopulations = static_cast<std::size_t>(d);
+    }
+    if (getOptionalFiniteNumber(*optsObj, "max_evaluations_per_pop", d) && d >= 10.0) {
+        abcOpts.maxEvaluationsPerPop = static_cast<std::size_t>(d);
+    }
+    getOptionalFiniteNumber(*optsObj, "target_epsilon", abcOpts.targetEpsilon);
+    getOptionalFiniteNumber(*optsObj, "quantile_decay", abcOpts.quantileDecay);
+    if (getOptionalFiniteNumber(*optsObj, "seed", d) && d >= 0.0) {
+        abcOpts.seed = static_cast<std::uint64_t>(d);
+    }
+    return bng::analysis::ParameterEstimation::abcSmc(distFn, lb, ub, abcOpts).toJSON();
+}
+
+BNG_HOST_NOINLINE std::string runAnalysisSobol(PreparedModel& pm, const JsonValue* optsObj) {
+    if (!optsObj || !optsObj->isObject()) {
+        throw std::runtime_error("MISSING_OPTION: sobol requires 'options'");
+    }
+    const auto paramNames = getOptionalStringArray(*optsObj, "parameter_names");
+    const auto lb = getOptionalNumberArray(*optsObj, "lower_bounds");
+    const auto ub = getOptionalNumberArray(*optsObj, "upper_bounds");
+    if (paramNames.empty() || lb.size() != paramNames.size() || ub.size() != paramNames.size()) {
+        throw std::runtime_error(
+            "INVALID_OPTION: sobol requires matching parameter_names, lower_bounds, upper_bounds");
+    }
+    std::string obsName;
+    getOptionalString(*optsObj, "observable", obsName);
+    const auto& observables = pm.model->getObservables();
+    if (observables.empty()) {
+        throw std::runtime_error("Model has no observables for Sobol analysis");
+    }
+    std::size_t obsCol = 0;
+    if (!obsName.empty()) {
+        bool found = false;
+        for (std::size_t i = 0; i < observables.size(); ++i) {
+            if (observables[i].getName() == obsName) {
+                obsCol = i;
+                found = true;
+                break;
+            }
+        }
+        if (!found) {
+            throw std::runtime_error("Unknown observable for Sobol: '" + obsName + "'");
+        }
+    }
+    std::string metric = "final";
+    getOptionalString(*optsObj, "metric", metric);
+    metric = lowercaseCopy(metric);
+    const auto odeOpts = parseOdeOptions(optsObj);
+
+    bng::analysis::SobolOptions sobOpts;
+    sobOpts.baseSamples = 64;
+    double d = 0.0;
+    if (getOptionalFiniteNumber(*optsObj, "base_samples", d) && d >= 4.0) {
+        sobOpts.baseSamples = static_cast<std::size_t>(d);
+    }
+    if (getOptionalFiniteNumber(*optsObj, "num_bootstrap", d) && d >= 10.0) {
+        sobOpts.numBootstrap = static_cast<std::size_t>(d);
+    }
+    getOptionalFiniteNumber(*optsObj, "confidence_level", sobOpts.confidenceLevel);
+    if (getOptionalFiniteNumber(*optsObj, "seed", d) && d >= 0.0) {
+        sobOpts.seed = static_cast<std::uint64_t>(d);
+    }
+
+    auto& modelRef = *pm.model;
+    const auto& netRef = *pm.exec->state().network;
+    std::vector<bng::ast::Parameter> origParams;
+    origParams.reserve(paramNames.size());
+    for (const auto& name : paramNames) {
+        origParams.push_back(modelRef.getParameters().get(name));
+    }
+
+    const auto scalarFn = [&](const std::vector<double>& theta) -> double {
+        for (std::size_t i = 0; i < paramNames.size(); ++i) {
+            bng::analysis::setTrialParameter(modelRef, paramNames[i], theta[i]);
+        }
+        modelRef.getParameters().evaluateAll();
+        modelRef.refreshParameterDependentCompartments();
+
+        const auto netCopy = bng::analysis::cloneNetworkWithRefreshedSeeds(modelRef, netRef);
+        bng::engine::OdeIntegrator integ(modelRef, netCopy);
+        const auto odeRes = integ.integrate(odeOpts);
+        if (odeRes.observables.empty()) return 0.0;
+        if (metric == "max") {
+            double mval = -std::numeric_limits<double>::infinity();
+            for (const auto& row : odeRes.observables) {
+                if (obsCol < row.size()) mval = std::max(mval, row[obsCol]);
+            }
+            return std::isfinite(mval) ? mval : 0.0;
+        }
+        if (metric == "auc") {
+            double auc = 0.0;
+            for (std::size_t i = 1; i < odeRes.timePoints.size() && i < odeRes.observables.size(); ++i) {
+                const double dt = odeRes.timePoints[i] - odeRes.timePoints[i - 1];
+                const double y0 = obsCol < odeRes.observables[i - 1].size() ? odeRes.observables[i - 1][obsCol] : 0.0;
+                const double y1 = obsCol < odeRes.observables[i].size() ? odeRes.observables[i][obsCol] : 0.0;
+                auc += 0.5 * (y0 + y1) * dt;
+            }
+            return auc;
+        }
+        const auto& last = odeRes.observables.back();
+        return obsCol < last.size() ? last[obsCol] : 0.0;
+    };
+
+    const auto sobRes = bng::analysis::ParameterEstimation::sobolAnalyze(
+        scalarFn, lb, ub, paramNames, sobOpts);
+    for (const auto& p : origParams) {
+        modelRef.getParameters().add(p);
+    }
+    modelRef.getParameters().evaluateAll();
+    modelRef.refreshParameterDependentCompartments();
+    return sobRes.toJSON();
+}
+
+BNG_HOST_NOINLINE std::string runAnalysisResiduals(const JsonValue* optsObj) {
+    if (!optsObj || !optsObj->isObject()) {
+        throw std::runtime_error("MISSING_OPTION: residuals requires 'options'");
+    }
+    const auto simTimes = getOptionalNumberArray(*optsObj, "sim_times");
+    const JsonValue* simObsVal = getField(*optsObj, "sim_observables");
+    const JsonValue* expVal = getField(*optsObj, "experimental_data");
+    if (simTimes.empty() || !simObsVal || !simObsVal->isObject() || !expVal || !expVal->isArray()) {
+        throw std::runtime_error(
+            "INVALID_OPTION: residuals requires options.sim_times, options.sim_observables, and options.experimental_data");
+    }
+    std::map<std::string, std::vector<double>> simObservables;
+    for (const auto& [obsName, arrVal] : simObsVal->asObject()) {
+        if (!arrVal.isArray()) {
+            throw std::runtime_error(
+                "INVALID_OPTION: sim_observables['" + obsName + "'] must be a number array");
+        }
+        const auto& numArr = arrVal.asArray();
+        std::vector<double> series;
+        series.reserve(numArr.size());
+        for (const auto& num : numArr) {
+            if (!num.isNumber() || !std::isfinite(num.asNumber())) {
+                throw std::runtime_error(
+                    "INVALID_OPTION: sim_observables entries must be finite numbers");
+            }
+            series.push_back(num.asNumber());
+        }
+        simObservables.emplace(obsName, std::move(series));
+    }
+    const auto& expArr = expVal->asArray();
+    std::vector<bng::analysis::ExperimentalTimePoint> expPoints;
+    expPoints.reserve(expArr.size());
+    for (const auto& ptVal : expArr) {
+        if (!ptVal.isObject()) {
+            throw std::runtime_error("INVALID_OPTION: experimental_data entries must be objects");
+        }
+        bng::analysis::ExperimentalTimePoint pt;
+        if (!getOptionalNumber(ptVal, "time", pt.time)) {
+            throw std::runtime_error("INVALID_OPTION: experimental_data entry missing numeric 'time'");
+        }
+        const JsonValue* ptObs = getField(ptVal, "observables");
+        if (!ptObs || !ptObs->isObject()) {
+            throw std::runtime_error(
+                "INVALID_OPTION: experimental_data entry missing object 'observables'");
+        }
+        for (const auto& [k, v] : ptObs->asObject()) {
+            if (!v.isNumber() || !std::isfinite(v.asNumber())) {
+                throw std::runtime_error(
+                    "INVALID_OPTION: experimental_data observable values must be finite numbers");
+            }
+            pt.observables[k] = v.asNumber();
+        }
+        expPoints.push_back(std::move(pt));
+    }
+    return bng::analysis::ResidualAnalyzer::analyze(simTimes, simObservables, expPoints).toJSON();
+}
+
+BNG_HOST_NOINLINE std::string runAnalysisPosteriorPredictive(PreparedModel& pm, const JsonValue* optsObj) {
+    if (!optsObj || !optsObj->isObject()) {
+        throw std::runtime_error("MISSING_OPTION: posterior_predictive requires 'options'");
+    }
+    const auto paramNames = getOptionalStringArray(*optsObj, "parameter_names");
+    const JsonValue* partVal = getField(*optsObj, "particles");
+    if (paramNames.empty() || !partVal || !partVal->isArray() || partVal->asArray().empty()) {
+        throw std::runtime_error(
+            "INVALID_OPTION: posterior_predictive requires non-empty parameter_names and particles");
+    }
+    const auto& partArr = partVal->asArray();
+    std::vector<std::vector<double>> particles;
+    particles.reserve(partArr.size());
+    for (const auto& row : partArr) {
+        if (!row.isArray() || row.asArray().size() != paramNames.size()) {
+            throw std::runtime_error(
+                "INVALID_OPTION: each particle row must match parameter_names length");
+        }
+        std::vector<double> vec;
+        vec.reserve(paramNames.size());
+        for (const auto& num : row.asArray()) {
+            if (!num.isNumber() || !std::isfinite(num.asNumber())) {
+                throw std::runtime_error(
+                    "INVALID_OPTION: particle entries must be finite numbers");
+            }
+            vec.push_back(num.asNumber());
+        }
+        particles.push_back(std::move(vec));
+    }
+    const auto weights = getOptionalNumberArray(*optsObj, "weights");
+    bng::analysis::PosteriorPredictiveOptions ppcOpts;
+    double d = 0.0;
+    if (getOptionalNumber(*optsObj, "n_samples", d) && d >= 1.0) {
+        ppcOpts.nSamples = static_cast<std::size_t>(d);
+    }
+    if (getOptionalNumber(*optsObj, "t_end", d) && d > 0.0) {
+        ppcOpts.tEnd = d;
+    }
+    if (getOptionalNumber(*optsObj, "n_steps", d) && d >= 1.0) {
+        ppcOpts.nSteps = static_cast<std::size_t>(d);
+    }
+    const auto levels = getOptionalNumberArray(*optsObj, "credible_levels");
+    if (!levels.empty()) {
+        ppcOpts.credibleLevels = levels;
+    }
+    getOptionalString(*optsObj, "method", ppcOpts.method);
+    if (getOptionalNumber(*optsObj, "ssa_replicates", d) && d >= 1.0) {
+        ppcOpts.ssaReplicates = static_cast<std::size_t>(d);
+    }
+    ppcOpts.observables = getOptionalStringArray(*optsObj, "observables");
+    if (getOptionalNumber(*optsObj, "seed", d) && d >= 0.0) {
+        ppcOpts.seed = static_cast<std::uint64_t>(d);
+    }
+    getOptionalBool(*optsObj, "keep_trajectories", ppcOpts.keepTrajectories);
+    return bng::analysis::ParameterEstimation::posteriorPredictive(
+               *pm.model, *pm.exec->state().network, paramNames, particles, weights, ppcOpts)
+               .toJSON();
+}
+
+BNG_HOST_NOINLINE HostResponse handleAnalyze(const JsonValue& req) {
     Provenance prov;
-    std::string analysis;
-    if (!getOptionalString(req, "analysis", analysis) || analysis.empty()) {
+    const std::string* analysisPtr = getOptionalStringPtr(req, "analysis");
+    if (!analysisPtr || analysisPtr->empty()) {
         return makeJsonResponse(buildErrorJson(
             "analyze", "failed", "transport", "MISSING_ANALYSIS",
             "analyze requires string 'analysis'", prov));
     }
-    analysis = lowercaseCopy(analysis);
+    const std::string analysis = lowercaseCopy(*analysisPtr);
 
-    std::string bnglSource;
-    const bool hasBngl = getOptionalString(req, "bngl_source", bnglSource) && !bnglSource.empty();
+    const std::string* bnglSourcePtr = getOptionalStringPtr(req, "bngl_source");
+    const bool hasBngl = bnglSourcePtr != nullptr && !bnglSourcePtr->empty();
     const JsonValue* optsObj = getField(req, "options");
     bng::actions::InMemoryExecutionOptions execOpts;
     execOpts.failClosedOnHostFs = true;
@@ -778,7 +1205,7 @@ BNG_HOST_NOINLINE std::unique_ptr<ResponseObject> handleAnalyze(const JsonValue&
             throw std::runtime_error(
                 "MISSING_BNGL_SOURCE: analysis '" + analysis + "' requires 'bngl_source'");
         }
-        return parseAndApplyOverrides(bnglSource, req, ensureNet, execOpts);
+        return parseAndApplyOverrides(*bnglSourcePtr, req, ensureNet, execOpts);
     };
 
     try {
@@ -992,74 +1419,7 @@ BNG_HOST_NOINLINE std::unique_ptr<ResponseObject> handleAnalyze(const JsonValue&
                              .toJSON();
         } else if (analysis == "lna") {
             auto pm = requireBngl(true);
-            bng::analysis::LnaOptions opts;
-            bool wantTimeCourse = false;
-            if (optsObj && optsObj->isObject()) {
-                getOptionalFiniteNumber(*optsObj, "volume", opts.volume);
-                getOptionalFiniteNumber(*optsObj, "jacobian_step", opts.jacobianStep);
-                getOptionalFiniteNumber(*optsObj, "conservation_tol", opts.conservationTol);
-                getOptionalFiniteNumber(*optsObj, "steady_state_end", opts.steadyStateEnd);
-                double d = 0.0;
-                if (getOptionalFiniteNumber(*optsObj, "steady_state_steps", d) && d >= 1.0) {
-                    opts.steadyStateSteps = static_cast<std::size_t>(d);
-                }
-                if (!getOptionalBool(*optsObj, "time_course", wantTimeCourse)) {
-                    wantTimeCourse = getField(*optsObj, "t_end") != nullptr ||
-                                     getField(*optsObj, "n_steps") != nullptr ||
-                                     getField(*optsObj, "time_points") != nullptr;
-                }
-            }
-            if (optsObj && optsObj->isObject() && getField(*optsObj, "state")) {
-                const auto state = getOptionalNumberArray(*optsObj, "state");
-                double t = 0.0;
-                getOptionalFiniteNumber(*optsObj, "time", t);
-                resultJson = bng::analysis::LnaAnalyzer::analyzeAtState(
-                                 *pm.model, *pm.exec->state().network, state, t, opts)
-                                 .toJSON();
-            } else if (wantTimeCourse) {
-                const auto& net = *pm.exec->state().network;
-                const auto odeOpts = parseOdeOptions(optsObj);
-                bng::engine::OdeIntegrator integ(*pm.model, net);
-                const auto odeRes = integ.integrate(odeOpts);
-                const auto tc = bng::analysis::LnaAnalyzer::analyzeTimeCourse(
-                    *pm.model, net, odeRes, opts);
-
-                JsonWriter lnaOss(1024);
-                lnaOss << "{\"fullDim\": " << tc.fullDim
-                       << ", \"reducedDim\": " << tc.reducedDim
-                       << ", \"speciesNames\": [";
-                for (std::size_t i = 0; i < net.species.size(); ++i) {
-                    if (i > 0) lnaOss << ", ";
-                    lnaOss << jsonString(net.species.get(i).getSpeciesGraph().toString());
-                }
-                lnaOss << "], \"timePoints\": [";
-                for (std::size_t i = 0; i < tc.timePoints.size(); ++i) {
-                    if (i > 0) lnaOss << ", ";
-                    lnaOss << bng::io::formatJsonDouble(tc.timePoints[i]);
-                }
-                const auto appendMat2D = [&](const char* key,
-                                             const std::vector<std::vector<double>>& mat) {
-                    lnaOss << "], \"" << key << "\": [";
-                    for (std::size_t r = 0; r < mat.size(); ++r) {
-                        if (r > 0) lnaOss << ", ";
-                        lnaOss << "[";
-                        for (std::size_t c = 0; c < mat[r].size(); ++c) {
-                            if (c > 0) lnaOss << ", ";
-                            lnaOss << bng::io::formatJsonDouble(mat[r][c]);
-                        }
-                        lnaOss << "]";
-                    }
-                };
-                appendMat2D("means", tc.means);
-                appendMat2D("variances", tc.variances);
-                appendMat2D("fano", tc.fano);
-                lnaOss << "]}";
-                resultJson = lnaOss.str();
-            } else {
-                resultJson = bng::analysis::LnaAnalyzer::analyzeSteadyState(
-                                 *pm.model, *pm.exec->state().network, opts)
-                                 .toJSON();
-            }
+            resultJson = runAnalysisLna(pm, optsObj);
         } else if (analysis == "first_passage_time") {
             auto pm = requireBngl(true);
             bng::analysis::FirstPassageTimeOptions opts;
@@ -1152,150 +1512,13 @@ BNG_HOST_NOINLINE std::unique_ptr<ResponseObject> handleAnalyze(const JsonValue&
             resultJson = bng::analysis::NcaAnalyzer::analyze(times, conc, opts).toJSON();
         } else if (analysis == "fit_parameters") {
             auto pm = requireBngl(true);
-            if (!optsObj || !optsObj->isObject()) {
-                throw std::runtime_error("MISSING_OPTION: fit_parameters requires 'options'");
-            }
-            const auto paramNames = getOptionalStringArray(*optsObj, "parameter_names");
-            const auto obsNames = getOptionalStringArray(*optsObj, "observable_names");
-            const auto timePoints = getOptionalNumberArray(*optsObj, "time_points");
-            const auto lb = getOptionalNumberArray(*optsObj, "lower_bounds");
-            const auto ub = getOptionalNumberArray(*optsObj, "upper_bounds");
-            if (paramNames.empty() || obsNames.empty() || timePoints.empty() ||
-                lb.size() != paramNames.size() || ub.size() != paramNames.size()) {
-                throw std::runtime_error(
-                    "INVALID_OPTION: fit_parameters requires matching parameter_names, lower_bounds, upper_bounds, observable_names, time_points");
-            }
-            const auto obsMat = parseObservedValuesMatrix(*optsObj, timePoints.size(), obsNames.size());
-            const auto objFn = bng::analysis::ParameterEstimation::makeBnglSseObjective(
-                *pm.model, *pm.exec->state().network, paramNames, obsNames, timePoints, obsMat);
-
-            std::string method = "nelder_mead";
-            getOptionalString(*optsObj, "method", method);
-            method = lowercaseCopy(method);
-
-            if (method == "differential_evolution" || method == "de") {
-                bng::analysis::DifferentialEvolutionOptions deOpts;
-                double d = 0.0;
-                if (getOptionalFiniteNumber(*optsObj, "population_size", d) && d >= 4.0) {
-                    deOpts.populationSize = static_cast<std::size_t>(d);
-                }
-                if (getOptionalFiniteNumber(*optsObj, "max_generations", d) && d >= 1.0) {
-                    deOpts.maxGenerations = static_cast<std::size_t>(d);
-                }
-                getOptionalFiniteNumber(*optsObj, "mutation_factor", deOpts.mutationFactor);
-                getOptionalFiniteNumber(*optsObj, "crossover_prob", deOpts.crossoverProb);
-                getOptionalFiniteNumber(*optsObj, "cost_tol", deOpts.costTol);
-                if (getOptionalFiniteNumber(*optsObj, "seed", d) && d >= 0.0) {
-                    deOpts.seed = static_cast<std::uint64_t>(d);
-                }
-                resultJson = bng::analysis::ParameterEstimation::differentialEvolution(
-                                 objFn, lb, ub, deOpts)
-                                 .toJSON();
-            } else {
-                auto x0 = getOptionalNumberArray(*optsObj, "initial_guess");
-                if (x0.empty()) {
-                    x0.reserve(paramNames.size());
-                    for (std::size_t i = 0; i < paramNames.size(); ++i) {
-                        x0.push_back(0.5 * (lb[i] + ub[i]));
-                    }
-                }
-                bng::analysis::NelderMeadOptions nmOpts;
-                double d = 0.0;
-                if (getOptionalFiniteNumber(*optsObj, "max_evaluations", d) && d >= 1.0) {
-                    nmOpts.maxEvaluations = static_cast<std::size_t>(d);
-                }
-                getOptionalFiniteNumber(*optsObj, "param_tol", nmOpts.paramTol);
-                getOptionalFiniteNumber(*optsObj, "cost_tol", nmOpts.costTol);
-                getOptionalFiniteNumber(*optsObj, "initial_step_fraction", nmOpts.initialStepFraction);
-                resultJson = bng::analysis::ParameterEstimation::nelderMead(
-                                 objFn, x0, lb, ub, nmOpts)
-                                 .toJSON();
-            }
+            resultJson = runAnalysisFitParameters(pm, optsObj);
         } else if (analysis == "profile_likelihood") {
             auto pm = requireBngl(true);
-            if (!optsObj || !optsObj->isObject()) {
-                throw std::runtime_error("MISSING_OPTION: profile_likelihood requires 'options'");
-            }
-            const auto paramNames = getOptionalStringArray(*optsObj, "parameter_names");
-            const auto obsNames = getOptionalStringArray(*optsObj, "observable_names");
-            const auto timePoints = getOptionalNumberArray(*optsObj, "time_points");
-            const auto lb = getOptionalNumberArray(*optsObj, "lower_bounds");
-            const auto ub = getOptionalNumberArray(*optsObj, "upper_bounds");
-            if (paramNames.empty() || obsNames.empty() || timePoints.empty() ||
-                lb.size() != paramNames.size() || ub.size() != paramNames.size()) {
-                throw std::runtime_error(
-                    "INVALID_OPTION: profile_likelihood requires matching parameter_names, lower_bounds, upper_bounds, observable_names, time_points");
-            }
-            auto mle = getOptionalNumberArray(*optsObj, "mle_params");
-            if (mle.empty()) {
-                for (std::size_t i = 0; i < paramNames.size(); ++i) {
-                    mle.push_back(pm.model->getParameters().evaluate(paramNames[i]));
-                }
-            }
-            const auto obsMat = parseObservedValuesMatrix(*optsObj, timePoints.size(), obsNames.size());
-            const auto objFn = bng::analysis::ParameterEstimation::makeBnglSseObjective(
-                *pm.model, *pm.exec->state().network, paramNames, obsNames, timePoints, obsMat);
-
-            bng::analysis::ProfileLikelihoodOptions plOpts;
-            double d = 0.0;
-            if (getOptionalFiniteNumber(*optsObj, "num_grid_points", d) && d >= 2.0) {
-                plOpts.numGridPoints = static_cast<std::size_t>(d);
-            }
-            getOptionalFiniteNumber(*optsObj, "confidence_level", plOpts.confidenceLevel);
-            if (getOptionalFiniteNumber(*optsObj, "max_evaluations", d) && d >= 1.0) {
-                plOpts.innerOptimizer.maxEvaluations = static_cast<std::size_t>(d);
-            }
-            resultJson = bng::analysis::ParameterEstimation::profileLikelihood(
-                             objFn, mle, lb, ub, paramNames, plOpts)
-                             .toJSON();
+            resultJson = runAnalysisProfileLikelihood(pm, optsObj);
         } else if (analysis == "abc_smc") {
             auto pm = requireBngl(true);
-            if (!optsObj || !optsObj->isObject()) {
-                throw std::runtime_error("MISSING_OPTION: abc_smc requires 'options'");
-            }
-            const auto paramNames = getOptionalStringArray(*optsObj, "parameter_names");
-            const auto obsNames = getOptionalStringArray(*optsObj, "observable_names");
-            const auto timePoints = getOptionalNumberArray(*optsObj, "time_points");
-            const auto lb = getOptionalNumberArray(*optsObj, "lower_bounds");
-            const auto ub = getOptionalNumberArray(*optsObj, "upper_bounds");
-            if (paramNames.empty() || obsNames.empty() || timePoints.empty() ||
-                lb.size() != paramNames.size() || ub.size() != paramNames.size()) {
-                throw std::runtime_error(
-                    "INVALID_OPTION: abc_smc requires matching parameter_names, lower_bounds, upper_bounds, observable_names, time_points");
-            }
-            const auto obsMat = parseObservedValuesMatrix(*optsObj, timePoints.size(), obsNames.size());
-            const auto sseFn = bng::analysis::ParameterEstimation::makeBnglSseObjective(
-                *pm.model, *pm.exec->state().network, paramNames, obsNames, timePoints, obsMat);
-
-            std::string distMode = "rmse";
-            getOptionalString(*optsObj, "distance", distMode);
-            distMode = lowercaseCopy(distMode);
-            const double denom = static_cast<double>(std::max<std::size_t>(1, timePoints.size() * obsNames.size()));
-            const bng::analysis::ObjectiveFn distFn = (distMode == "sse")
-                ? sseFn
-                : bng::analysis::ObjectiveFn([sseFn, denom](const std::vector<double>& p) {
-                      return std::sqrt(sseFn(p) / denom);
-                  });
-
-            bng::analysis::AbcSmcOptions abcOpts;
-            double d = 0.0;
-            if (getOptionalFiniteNumber(*optsObj, "num_particles", d) && d >= 10.0) {
-                abcOpts.numParticles = static_cast<std::size_t>(d);
-            }
-            if (getOptionalFiniteNumber(*optsObj, "max_populations", d) && d >= 1.0) {
-                abcOpts.maxPopulations = static_cast<std::size_t>(d);
-            }
-            if (getOptionalFiniteNumber(*optsObj, "max_evaluations_per_pop", d) && d >= 10.0) {
-                abcOpts.maxEvaluationsPerPop = static_cast<std::size_t>(d);
-            }
-            getOptionalFiniteNumber(*optsObj, "target_epsilon", abcOpts.targetEpsilon);
-            getOptionalFiniteNumber(*optsObj, "quantile_decay", abcOpts.quantileDecay);
-            if (getOptionalFiniteNumber(*optsObj, "seed", d) && d >= 0.0) {
-                abcOpts.seed = static_cast<std::uint64_t>(d);
-            }
-            resultJson = bng::analysis::ParameterEstimation::abcSmc(
-                             distFn, lb, ub, abcOpts)
-                             .toJSON();
+            resultJson = runAnalysisAbcSmc(pm, optsObj);
         } else if (analysis == "sobol_bngl") {
             auto pm = requireBngl(true);
             if (!optsObj || !optsObj->isObject()) {
@@ -1321,103 +1544,7 @@ BNG_HOST_NOINLINE std::unique_ptr<ResponseObject> handleAnalyze(const JsonValue&
                              .toJSON();
         } else if (analysis == "sobol") {
             auto pm = requireBngl(true);
-            if (!optsObj || !optsObj->isObject()) {
-                throw std::runtime_error("MISSING_OPTION: sobol requires 'options'");
-            }
-            const auto paramNames = getOptionalStringArray(*optsObj, "parameter_names");
-            const auto lb = getOptionalNumberArray(*optsObj, "lower_bounds");
-            const auto ub = getOptionalNumberArray(*optsObj, "upper_bounds");
-            if (paramNames.empty() || lb.size() != paramNames.size() || ub.size() != paramNames.size()) {
-                throw std::runtime_error(
-                    "INVALID_OPTION: sobol requires matching parameter_names, lower_bounds, upper_bounds");
-            }
-            std::string obsName;
-            getOptionalString(*optsObj, "observable", obsName);
-            const auto& observables = pm.model->getObservables();
-            if (observables.empty()) {
-                throw std::runtime_error("Model has no observables for Sobol analysis");
-            }
-            std::size_t obsCol = 0;
-            if (!obsName.empty()) {
-                bool found = false;
-                for (std::size_t i = 0; i < observables.size(); ++i) {
-                    if (observables[i].getName() == obsName) {
-                        obsCol = i;
-                        found = true;
-                        break;
-                    }
-                }
-                if (!found) {
-                    throw std::runtime_error("Unknown observable for Sobol: '" + obsName + "'");
-                }
-            }
-            std::string metric = "final";
-            getOptionalString(*optsObj, "metric", metric);
-            metric = lowercaseCopy(metric);
-            const auto odeOpts = parseOdeOptions(optsObj);
-
-            bng::analysis::SobolOptions sobOpts;
-            sobOpts.baseSamples = 64;
-            double d = 0.0;
-            if (getOptionalFiniteNumber(*optsObj, "base_samples", d) && d >= 4.0) {
-                sobOpts.baseSamples = static_cast<std::size_t>(d);
-            }
-            if (getOptionalFiniteNumber(*optsObj, "num_bootstrap", d) && d >= 10.0) {
-                sobOpts.numBootstrap = static_cast<std::size_t>(d);
-            }
-            getOptionalFiniteNumber(*optsObj, "confidence_level", sobOpts.confidenceLevel);
-            if (getOptionalFiniteNumber(*optsObj, "seed", d) && d >= 0.0) {
-                sobOpts.seed = static_cast<std::uint64_t>(d);
-            }
-
-            auto& modelRef = *pm.model;
-            const auto& netRef = *pm.exec->state().network;
-            std::vector<bng::ast::Parameter> origParams;
-            origParams.reserve(paramNames.size());
-            for (const auto& name : paramNames) {
-                origParams.push_back(modelRef.getParameters().get(name));
-            }
-
-            const auto scalarFn = [&](const std::vector<double>& theta) -> double {
-                for (std::size_t i = 0; i < paramNames.size(); ++i) {
-                    bng::analysis::setTrialParameter(modelRef, paramNames[i], theta[i]);
-                }
-                modelRef.getParameters().evaluateAll();
-                modelRef.refreshParameterDependentCompartments();
-
-                const auto netCopy = bng::analysis::cloneNetworkWithRefreshedSeeds(modelRef, netRef);
-                bng::engine::OdeIntegrator integ(modelRef, netCopy);
-                const auto odeRes = integ.integrate(odeOpts);
-                if (odeRes.observables.empty()) return 0.0;
-                if (metric == "max") {
-                    double mval = -std::numeric_limits<double>::infinity();
-                    for (const auto& row : odeRes.observables) {
-                        if (obsCol < row.size()) mval = std::max(mval, row[obsCol]);
-                    }
-                    return std::isfinite(mval) ? mval : 0.0;
-                }
-                if (metric == "auc") {
-                    double auc = 0.0;
-                    for (std::size_t i = 1; i < odeRes.timePoints.size() && i < odeRes.observables.size(); ++i) {
-                        const double dt = odeRes.timePoints[i] - odeRes.timePoints[i - 1];
-                        const double y0 = obsCol < odeRes.observables[i - 1].size() ? odeRes.observables[i - 1][obsCol] : 0.0;
-                        const double y1 = obsCol < odeRes.observables[i].size() ? odeRes.observables[i][obsCol] : 0.0;
-                        auc += 0.5 * (y0 + y1) * dt;
-                    }
-                    return auc;
-                }
-                const auto& last = odeRes.observables.back();
-                return obsCol < last.size() ? last[obsCol] : 0.0;
-            };
-
-            const auto sobRes = bng::analysis::ParameterEstimation::sobolAnalyze(
-                scalarFn, lb, ub, paramNames, sobOpts);
-            for (const auto& p : origParams) {
-                modelRef.getParameters().add(p);
-            }
-            modelRef.getParameters().evaluateAll();
-            modelRef.refreshParameterDependentCompartments();
-            resultJson = sobRes.toJSON();
+            resultJson = runAnalysisSobol(pm, optsObj);
         } else if (analysis == "temporal_it") {
             bng::analysis::TemporalInfoOptions tiOpts;
             if (optsObj && optsObj->isObject()) {
@@ -1506,120 +1633,10 @@ BNG_HOST_NOINLINE std::unique_ptr<ResponseObject> handleAnalyze(const JsonValue&
                     "MISSING_INPUT: temporal_it requires 'options.events', 'options.series', or 'bngl_source'");
             }
         } else if (analysis == "residuals") {
-            if (!optsObj || !optsObj->isObject()) {
-                throw std::runtime_error("MISSING_OPTION: residuals requires 'options'");
-            }
-            const auto simTimes = getOptionalNumberArray(*optsObj, "sim_times");
-            const JsonValue* simObsVal = getField(*optsObj, "sim_observables");
-            const JsonValue* expVal = getField(*optsObj, "experimental_data");
-            if (simTimes.empty() || !simObsVal || !simObsVal->isObject() || !expVal || !expVal->isArray()) {
-                throw std::runtime_error(
-                    "INVALID_OPTION: residuals requires options.sim_times, options.sim_observables, and options.experimental_data");
-            }
-            std::map<std::string, std::vector<double>> simObservables;
-            for (const auto& [obsName, arrVal] : simObsVal->asObject()) {
-                if (!arrVal.isArray()) {
-                    throw std::runtime_error(
-                        "INVALID_OPTION: sim_observables['" + obsName + "'] must be a number array");
-                }
-                const auto& numArr = arrVal.asArray();
-                std::vector<double> series;
-                series.reserve(numArr.size());
-                for (const auto& num : numArr) {
-                    if (!num.isNumber() || !std::isfinite(num.asNumber())) {
-                        throw std::runtime_error(
-                            "INVALID_OPTION: sim_observables entries must be finite numbers");
-                    }
-                    series.push_back(num.asNumber());
-                }
-                simObservables.emplace(obsName, std::move(series));
-            }
-            const auto& expArr = expVal->asArray();
-            std::vector<bng::analysis::ExperimentalTimePoint> expPoints;
-            expPoints.reserve(expArr.size());
-            for (const auto& ptVal : expArr) {
-                if (!ptVal.isObject()) {
-                    throw std::runtime_error("INVALID_OPTION: experimental_data entries must be objects");
-                }
-                bng::analysis::ExperimentalTimePoint pt;
-                if (!getOptionalNumber(ptVal, "time", pt.time)) {
-                    throw std::runtime_error("INVALID_OPTION: experimental_data entry missing numeric 'time'");
-                }
-                const JsonValue* ptObs = getField(ptVal, "observables");
-                if (!ptObs || !ptObs->isObject()) {
-                    throw std::runtime_error(
-                        "INVALID_OPTION: experimental_data entry missing object 'observables'");
-                }
-                for (const auto& [k, v] : ptObs->asObject()) {
-                    if (!v.isNumber() || !std::isfinite(v.asNumber())) {
-                        throw std::runtime_error(
-                            "INVALID_OPTION: experimental_data observable values must be finite numbers");
-                    }
-                    pt.observables[k] = v.asNumber();
-                }
-                expPoints.push_back(std::move(pt));
-            }
-            resultJson = bng::analysis::ResidualAnalyzer::analyze(
-                             simTimes, simObservables, expPoints)
-                             .toJSON();
+            resultJson = runAnalysisResiduals(optsObj);
         } else if (analysis == "posterior_predictive") {
             auto pm = requireBngl(true);
-            if (!optsObj || !optsObj->isObject()) {
-                throw std::runtime_error("MISSING_OPTION: posterior_predictive requires 'options'");
-            }
-            const auto paramNames = getOptionalStringArray(*optsObj, "parameter_names");
-            const JsonValue* partVal = getField(*optsObj, "particles");
-            if (paramNames.empty() || !partVal || !partVal->isArray() || partVal->asArray().empty()) {
-                throw std::runtime_error(
-                    "INVALID_OPTION: posterior_predictive requires non-empty parameter_names and particles");
-            }
-            const auto& partArr = partVal->asArray();
-            std::vector<std::vector<double>> particles;
-            particles.reserve(partArr.size());
-            for (const auto& row : partArr) {
-                if (!row.isArray() || row.asArray().size() != paramNames.size()) {
-                    throw std::runtime_error(
-                        "INVALID_OPTION: each particle row must match parameter_names length");
-                }
-                std::vector<double> vec;
-                vec.reserve(paramNames.size());
-                for (const auto& num : row.asArray()) {
-                    if (!num.isNumber() || !std::isfinite(num.asNumber())) {
-                        throw std::runtime_error(
-                            "INVALID_OPTION: particle entries must be finite numbers");
-                    }
-                    vec.push_back(num.asNumber());
-                }
-                particles.push_back(std::move(vec));
-            }
-            const auto weights = getOptionalNumberArray(*optsObj, "weights");
-            bng::analysis::PosteriorPredictiveOptions ppcOpts;
-            double d = 0.0;
-            if (getOptionalNumber(*optsObj, "n_samples", d) && d >= 1.0) {
-                ppcOpts.nSamples = static_cast<std::size_t>(d);
-            }
-            if (getOptionalNumber(*optsObj, "t_end", d) && d > 0.0) {
-                ppcOpts.tEnd = d;
-            }
-            if (getOptionalNumber(*optsObj, "n_steps", d) && d >= 1.0) {
-                ppcOpts.nSteps = static_cast<std::size_t>(d);
-            }
-            const auto levels = getOptionalNumberArray(*optsObj, "credible_levels");
-            if (!levels.empty()) {
-                ppcOpts.credibleLevels = levels;
-            }
-            getOptionalString(*optsObj, "method", ppcOpts.method);
-            if (getOptionalNumber(*optsObj, "ssa_replicates", d) && d >= 1.0) {
-                ppcOpts.ssaReplicates = static_cast<std::size_t>(d);
-            }
-            ppcOpts.observables = getOptionalStringArray(*optsObj, "observables");
-            if (getOptionalNumber(*optsObj, "seed", d) && d >= 0.0) {
-                ppcOpts.seed = static_cast<std::uint64_t>(d);
-            }
-            getOptionalBool(*optsObj, "keep_trajectories", ppcOpts.keepTrajectories);
-            resultJson = bng::analysis::ParameterEstimation::posteriorPredictive(
-                             *pm.model, *pm.exec->state().network, paramNames, particles, weights, ppcOpts)
-                             .toJSON();
+            resultJson = runAnalysisPosteriorPredictive(pm, optsObj);
         } else if (analysis == "mass_balance") {
             bool checkExpanded = false;
             if (optsObj && optsObj->isObject()) {
@@ -1653,7 +1670,7 @@ BNG_HOST_NOINLINE std::unique_ptr<ResponseObject> handleAnalyze(const JsonValue&
                 mbOss << "}}";
             }
             mbOss << "]}";
-            resultJson = mbOss.str();
+            resultJson = mbOss.takeString();
         } else {
             return makeJsonResponse(buildErrorJson(
                 "analyze", "unsupported", "capability", "UNSUPPORTED_ANALYSIS",
@@ -1678,10 +1695,8 @@ BNG_HOST_NOINLINE std::unique_ptr<ResponseObject> handleAnalyze(const JsonValue&
         appendProvenanceJson(oss, prov);
         oss << "}";
 
-        auto resp = std::make_unique<ResponseObject>();
-        resp->buffers.reserve(2);
-        resp->buffers.push_back(oss.takeHostBuffer());
-        resp->buffers.push_back(HostBuffer::fromString(std::move(resultJson)));
+        HostResponse resp(oss.takeHostBuffer());
+        resp.pushBuffer(HostBuffer::fromString(std::move(resultJson)));
         return resp;
     } catch (const std::exception& ex) {
         const std::string msg = ex.what();
@@ -1713,8 +1728,8 @@ BNG_HOST_EXPORT uint32_t bng_host_open(void) {
     do {
         id = reg.nextCtx++;
         if (id == 0) id = reg.nextCtx++;
-    } while (reg.contexts.find(id) != reg.contexts.end());
-    reg.contexts.emplace(id, std::move(ctx));
+    } while (reg.contexts.contains(id));
+    reg.contexts.insert(id, std::move(ctx));
     return id;
 }
 
@@ -1743,16 +1758,17 @@ BNG_HOST_EXPORT int32_t bng_host_call(uint32_t ctx,
             return BNG_HOST_OK;
         }
 
-        std::string op;
-        if (!getOptionalString(parsed, "op", op) || op.empty()) {
+        const std::string* opPtr = getOptionalStringPtr(parsed, "op");
+        if (!opPtr || opPtr->empty()) {
             auto resp = makeJsonResponse(buildErrorJson(
                 "", "failed", "transport", "MISSING_OP",
                 "Request JSON must include non-empty string 'op'", baseProv));
             *out_resp_handle = storeResponse(*context, std::move(resp));
             return BNG_HOST_OK;
         }
+        const std::string& op = *opPtr;
 
-        std::unique_ptr<ResponseObject> resp;
+        HostResponse resp;
         if (op == "hello") {
             resp = handleHello();
         } else if (op == "sbml_to_bngl") {
@@ -1787,14 +1803,14 @@ BNG_HOST_EXPORT int32_t bng_host_buffer_size(uint32_t ctx,
     *out_bytes = 0;
     HostContext* context = findContext(ctx);
     if (!context) return BNG_HOST_ERR_INVALID_CTX;
-    auto it = context->responses.find(resp_handle);
-    if (it == context->responses.end()) return BNG_HOST_ERR_INVALID_HANDLE;
-    const auto& bufs = it->second->buffers;
-    if (buf_idx >= bufs.size()) return BNG_HOST_ERR_INVALID_BUFFER;
-    if (bufs[buf_idx].size() > std::numeric_limits<uint32_t>::max()) {
+    const HostResponse* resp = context->responses.find(resp_handle);
+    if (!resp) return BNG_HOST_ERR_INVALID_HANDLE;
+    if (buf_idx >= resp->bufferCount()) return BNG_HOST_ERR_INVALID_BUFFER;
+    const std::size_t sz = resp->bufferAt(buf_idx).size();
+    if (sz > std::numeric_limits<uint32_t>::max()) {
         return BNG_HOST_ERR_OUT_OF_RANGE;
     }
-    *out_bytes = static_cast<uint32_t>(bufs[buf_idx].size());
+    *out_bytes = static_cast<uint32_t>(sz);
     return BNG_HOST_OK;
 }
 
@@ -1806,11 +1822,10 @@ BNG_HOST_EXPORT int32_t bng_host_copy(uint32_t ctx,
                                       uint32_t n) {
     HostContext* context = findContext(ctx);
     if (!context) return BNG_HOST_ERR_INVALID_CTX;
-    auto it = context->responses.find(resp_handle);
-    if (it == context->responses.end()) return BNG_HOST_ERR_INVALID_HANDLE;
-    const auto& bufs = it->second->buffers;
-    if (buf_idx >= bufs.size()) return BNG_HOST_ERR_INVALID_BUFFER;
-    const auto& src = bufs[buf_idx];
+    const HostResponse* resp = context->responses.find(resp_handle);
+    if (!resp) return BNG_HOST_ERR_INVALID_HANDLE;
+    if (buf_idx >= resp->bufferCount()) return BNG_HOST_ERR_INVALID_BUFFER;
+    const auto& src = resp->bufferAt(buf_idx);
     const uint64_t end = static_cast<uint64_t>(offset) + static_cast<uint64_t>(n);
     if (end > src.size()) return BNG_HOST_ERR_OUT_OF_RANGE;
     if (n > 0) {
@@ -1823,7 +1838,7 @@ BNG_HOST_EXPORT int32_t bng_host_copy(uint32_t ctx,
 BNG_HOST_EXPORT int32_t bng_host_release(uint32_t ctx, uint32_t handle) {
     HostContext* context = findContext(ctx);
     if (!context) return BNG_HOST_ERR_INVALID_CTX;
-    if (context->responses.erase(handle) > 0) return BNG_HOST_OK;
+    if (context->responses.erase(handle)) return BNG_HOST_OK;
     return BNG_HOST_ERR_INVALID_HANDLE;
 }
 
