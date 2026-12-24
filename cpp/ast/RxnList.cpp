@@ -119,50 +119,6 @@ inline std::uint64_t hashFastRxn(
     return h;
 }
 
-std::string buildCompiledRxnLabel(
-    std::string_view ruleLabel,
-    const std::array<std::size_t, 2>& sortedR,
-    std::uint8_t nR,
-    const std::array<std::size_t, 2>& products,
-    std::uint8_t nP) {
-    char stackLabel[128];
-    if (ruleLabel.size() + 64 <= sizeof(stackLabel)) {
-        char* out = stackLabel;
-        if (!ruleLabel.empty()) {
-            std::memcpy(out, ruleLabel.data(), ruleLabel.size());
-            out += ruleLabel.size();
-        }
-        *out++ = '|';
-        for (std::uint8_t i = 0; i < nR; ++i) {
-            if (i != 0) *out++ = ',';
-            auto [ptr, ec] = std::to_chars(out, stackLabel + sizeof(stackLabel), sortedR[i]);
-            if (ec == std::errc()) out = ptr;
-        }
-        *out++ = '-';
-        *out++ = '>';
-        for (std::uint8_t i = 0; i < nP; ++i) {
-            if (i != 0) *out++ = ',';
-            auto [ptr, ec] = std::to_chars(out, stackLabel + sizeof(stackLabel), products[i]);
-            if (ec == std::errc()) out = ptr;
-        }
-        return std::string(stackLabel, static_cast<std::size_t>(out - stackLabel));
-    }
-    std::string rxnLabel;
-    rxnLabel.reserve(ruleLabel.size() + 24);
-    rxnLabel.append(ruleLabel.data(), ruleLabel.size());
-    rxnLabel.push_back('|');
-    for (std::uint8_t i = 0; i < nR; ++i) {
-        if (i != 0) rxnLabel.push_back(',');
-        appendSizeT(rxnLabel, sortedR[i]);
-    }
-    rxnLabel += "->";
-    for (std::uint8_t i = 0; i < nP; ++i) {
-        if (i != 0) rxnLabel.push_back(',');
-        appendSizeT(rxnLabel, products[i]);
-    }
-    return rxnLabel;
-}
-
 } // namespace
 
 std::uint64_t RxnList::hashRateLaw(std::string_view rateLaw) noexcept {
@@ -264,25 +220,34 @@ bool RxnList::add(Rxn reaction) {
         return false;
     }
 
-    // Fast path: <=2 reactants, <=2 products, 32-bit indices, no delay expression, and no
-    // origin-rule boundary (strictly disjoint from the general string-signature table).
+    // Fast path: <=2 reactants, <=2 products, 32-bit indices, and no delay expression
+    // (strictly disjoint from the general string-signature table). Bit 2 of `flags`
+    // encodes keepOriginRuleInSignature with non-empty originRuleName so local-rate,
+    // Arrhenius, and FunctionProduct reactions also use the compact open-addressed table.
     constexpr std::size_t kMaxU32 = std::numeric_limits<std::uint32_t>::max();
     if (nR <= 2 && nP <= 2 && !reaction.getDelayExpression().has_value() &&
-        !keepOriginRuleInSignature(reaction) && reactions_.size() <= kMaxU32) {
+        reactions_.size() <= kMaxU32) {
         const std::size_t r0 = (nR >= 1) ? rPtr[0] : 0;
         const std::size_t r1 = (nR == 2) ? rPtr[1] : 0;
         const std::size_t p0 = (nP >= 1) ? pPtr[0] : 0;
         const std::size_t p1 = (nP == 2) ? pPtr[1] : 0;
         if (r0 <= kMaxU32 && r1 <= kMaxU32 && p0 <= kMaxU32 && p1 <= kMaxU32) {
+            const std::string& originName = reaction.getOriginRuleName();
+            const bool keepOrigin = !originName.empty() && keepOriginRuleInSignature(reaction);
             const std::uint8_t flags =
                 (reaction.isTotalRate() ? 1u : 0u) |
-                (reaction.isAbsoluteFlux() ? 2u : 0u);
+                (reaction.isAbsoluteFlux() ? 2u : 0u) |
+                (keepOrigin ? 4u : 0u);
             const std::string& rateLaw = reaction.getRateLaw();
+            std::uint64_t keyRateHash = hashRateLaw(rateLaw);
+            if (keepOrigin) {
+                keyRateHash ^= hashRateLaw(originName) * 0x9e3779b97f4a7c15ULL;
+            }
             const std::uint64_t h = hashFastRxn(
                 r0, r1, p0, p1,
                 static_cast<std::uint8_t>(nR),
                 static_cast<std::uint8_t>(nP),
-                flags, hashRateLaw(rateLaw));
+                flags, keyRateHash);
 
             if (fastTable_.empty() || (fastCount_ + 1) * 10 >= fastTable_.size() * 7) {
                 growFastTable();
@@ -299,9 +264,10 @@ bool RxnList::add(Rxn reaction) {
                     slot.nR == nR && slot.nP == nP && slot.flags == flags &&
                     slot.r0 == ur0 && slot.r1 == ur1 &&
                     slot.p0 == up0 && slot.p1 == up1 &&
-                    reactions_[slot.rxnIdx].getRateLaw() == rateLaw) {
+                    reactions_[slot.rxnIdx].getRateLaw() == rateLaw &&
+                    (!keepOrigin || reactions_[slot.rxnIdx].getOriginRuleName() == originName)) {
                     reactions_[slot.rxnIdx].addFactor(reaction.getFactor());
-                    reactions_[slot.rxnIdx].addOriginRuleName(reaction.getOriginRuleName());
+                    reactions_[slot.rxnIdx].addOriginRuleName(originName);
                     return false;
                 }
                 pos = (pos + 1) & mask;
@@ -354,7 +320,8 @@ bool RxnList::addCompiled(
     double factor,
     const std::string& originRuleName,
     const std::shared_ptr<const std::optional<Expression>>& sharedRateExpression,
-    bool totalRate) {
+    bool totalRate,
+    bool keepOriginRule) {
     std::array<std::size_t, 2> sortedR = reactants;
     if (nR == 2 && sortedR[0] > sortedR[1]) {
         std::swap(sortedR[0], sortedR[1]);
@@ -374,8 +341,13 @@ bool RxnList::addCompiled(
     constexpr std::size_t kMaxU32 = std::numeric_limits<std::uint32_t>::max();
     if (nR <= 2 && nP <= 2 && reactions_.size() <= kMaxU32 &&
         r0 <= kMaxU32 && r1 <= kMaxU32 && p0 <= kMaxU32 && p1 <= kMaxU32) {
-        const std::uint8_t flags = totalRate ? 1u : 0u;
-        const std::uint64_t h = hashFastRxn(r0, r1, p0, p1, nR, nP, flags, rateLawHash);
+        const bool keepOrigin = keepOriginRule && !originRuleName.empty();
+        const std::uint8_t flags = (totalRate ? 1u : 0u) | (keepOrigin ? 4u : 0u);
+        std::uint64_t keyRateHash = rateLawHash;
+        if (keepOrigin) {
+            keyRateHash ^= hashRateLaw(originRuleName) * 0x9e3779b97f4a7c15ULL;
+        }
+        const std::uint64_t h = hashFastRxn(r0, r1, p0, p1, nR, nP, flags, keyRateHash);
         if (fastTable_.empty() || (fastCount_ + 1) * 10 >= fastTable_.size() * 7) {
             growFastTable();
         }
@@ -391,7 +363,8 @@ bool RxnList::addCompiled(
                 slot.nR == nR && slot.nP == nP && slot.flags == flags &&
                 slot.r0 == ur0 && slot.r1 == ur1 &&
                 slot.p0 == up0 && slot.p1 == up1 &&
-                reactions_[slot.rxnIdx].getRateLaw() == rateLaw) {
+                reactions_[slot.rxnIdx].getRateLaw() == rateLaw &&
+                (!keepOrigin || reactions_[slot.rxnIdx].getOriginRuleName() == originRuleName)) {
                 reactions_[slot.rxnIdx].addFactor(factor);
                 reactions_[slot.rxnIdx].addOriginRuleName(originRuleName);
                 return false;
@@ -412,37 +385,197 @@ bool RxnList::addCompiled(
         dst.occupied = 1;
         ++fastCount_;
 
-        std::vector<std::size_t> rVec(reactants.begin(), reactants.begin() + nR);
-        std::vector<std::size_t> pVec(products.begin(), products.begin() + nP);
         reactions_.emplace_back(
-            buildCompiledRxnLabel(ruleLabel, sortedR, nR, products, nP),
-            std::move(rVec),
-            std::move(pVec),
+            Rxn::CompiledLazyLabelTag{},
+            ruleLabel,
+            reactants.data(),
+            nR,
+            products.data(),
+            nP,
             rateLaw,
             factor,
             originRuleName,
             sharedRateExpression,
-            std::nullopt,
-            false,
-            false,
             totalRate);
         return true;
     }
 
-    std::vector<std::size_t> rVec(reactants.begin(), reactants.begin() + nR);
-    std::vector<std::size_t> pVec(products.begin(), products.begin() + nP);
     return add(Rxn(
-        buildCompiledRxnLabel(ruleLabel, sortedR, nR, products, nP),
-        std::move(rVec),
-        std::move(pVec),
+        Rxn::CompiledLazyLabelTag{},
+        ruleLabel,
+        reactants.data(),
+        nR,
+        products.data(),
+        nP,
         rateLaw,
         factor,
         originRuleName,
         sharedRateExpression,
-        std::nullopt,
-        false,
-        false,
         totalRate));
+}
+
+std::size_t RxnList::addCompiledBatch(
+    const CompiledRxnSpec* specs,
+    std::size_t count,
+    std::string_view ruleLabel,
+    const std::string& rateLaw,
+    std::uint64_t rateLawHash,
+    const std::string& originRuleName,
+    const std::shared_ptr<const std::optional<Expression>>& sharedRateExpression,
+    bool totalRate,
+    bool keepOriginRule) {
+    if (count == 0) return 0;
+
+    constexpr std::size_t kMaxU32 = std::numeric_limits<std::uint32_t>::max();
+    if (reactions_.size() + count > kMaxU32) {
+        std::size_t created = 0;
+        for (std::size_t i = 0; i < count; ++i) {
+            if (addCompiled(specs[i].r, specs[i].nR, specs[i].p, specs[i].nP,
+                            ruleLabel, rateLaw, rateLawHash, specs[i].factor,
+                            originRuleName, sharedRateExpression, totalRate, keepOriginRule)) {
+                ++created;
+            }
+        }
+        return created;
+    }
+
+    reserve(reactions_.size() + count);
+    if (fastTable_.empty() || (fastCount_ + count) * 10 >= fastTable_.size() * 7) {
+        const std::size_t neededSlots = ((fastCount_ + count) * 10) / 7 + 2;
+        growFastTable(neededSlots);
+    }
+
+    const bool keepOrigin = keepOriginRule && !originRuleName.empty();
+    const std::uint8_t flags = (totalRate ? 1u : 0u) | (keepOrigin ? 4u : 0u);
+    std::uint64_t keyRateHash = rateLawHash;
+    if (keepOrigin) {
+        keyRateHash ^= hashRateLaw(originRuleName) * 0x9e3779b97f4a7c15ULL;
+    }
+    const std::size_t mask = fastTable_.size() - 1;
+    FastSlot* __restrict slots = fastTable_.data();
+
+    struct Prep {
+        std::uint64_t h;
+        std::uint32_t r0, r1, p0, p1;
+        std::uint8_t nR, nP;
+        bool skip;
+        bool fallback;
+    };
+
+    constexpr std::size_t kPrefetchDist = 8;
+    constexpr std::size_t kRingSize = 16;
+    constexpr std::size_t kRingMask = kRingSize - 1;
+    Prep ring[kRingSize];
+
+    auto prepareOne = [&](std::size_t idx) -> Prep {
+        const auto& sp = specs[idx];
+        const std::uint8_t nR = sp.nR;
+        const std::uint8_t nP = sp.nP;
+        std::size_t r0 = (nR >= 1) ? sp.r[0] : 0;
+        std::size_t r1 = (nR == 2) ? sp.r[1] : 0;
+        if (nR == 2 && r0 > r1) std::swap(r0, r1);
+        std::size_t p0 = (nP >= 1) ? sp.p[0] : 0;
+        std::size_t p1 = (nP == 2) ? sp.p[1] : 0;
+        if (nP == 2 && p0 > p1) std::swap(p0, p1);
+        if (nR > 0 && nR == nP && r0 == p0 && (nR == 1 || r1 == p1)) {
+            return Prep{0, 0, 0, 0, 0, nR, nP, true, false};
+        }
+        if (nR > 2 || nP > 2 || r0 > kMaxU32 || r1 > kMaxU32 || p0 > kMaxU32 || p1 > kMaxU32) {
+            return Prep{0, 0, 0, 0, 0, nR, nP, false, true};
+        }
+        const std::uint64_t h = hashFastRxn(r0, r1, p0, p1, nR, nP, flags, keyRateHash);
+        return Prep{
+            h,
+            static_cast<std::uint32_t>(r0),
+            static_cast<std::uint32_t>(r1),
+            static_cast<std::uint32_t>(p0),
+            static_cast<std::uint32_t>(p1),
+            nR,
+            nP,
+            false,
+            false,
+        };
+    };
+
+    const std::size_t prefill = std::min(count, kPrefetchDist);
+    for (std::size_t i = 0; i < prefill; ++i) {
+        ring[i & kRingMask] = prepareOne(i);
+#if defined(__GNUC__) || defined(__clang__)
+        if (!ring[i & kRingMask].skip && !ring[i & kRingMask].fallback) {
+            __builtin_prefetch(&slots[static_cast<std::size_t>(ring[i & kRingMask].h) & mask], 1, 1);
+        }
+#endif
+    }
+
+    std::size_t created = 0;
+    for (std::size_t i = 0; i < count; ++i) {
+        if (i + kPrefetchDist < count) {
+            const std::size_t ahead = i + kPrefetchDist;
+            Prep pAhead = prepareOne(ahead);
+            ring[ahead & kRingMask] = pAhead;
+#if defined(__GNUC__) || defined(__clang__)
+            if (!pAhead.skip && !pAhead.fallback) {
+                __builtin_prefetch(&slots[static_cast<std::size_t>(pAhead.h) & mask], 1, 1);
+            }
+#endif
+        }
+        const Prep& cur = ring[i & kRingMask];
+        if (cur.skip) continue;
+        const auto& sp = specs[i];
+        if (cur.fallback) {
+            if (addCompiled(sp.r, sp.nR, sp.p, sp.nP, ruleLabel, rateLaw, rateLawHash,
+                            sp.factor, originRuleName, sharedRateExpression, totalRate, keepOriginRule)) {
+                ++created;
+            }
+            continue;
+        }
+        std::size_t pos = static_cast<std::size_t>(cur.h) & mask;
+        bool merged = false;
+        while (slots[pos].occupied) {
+            const auto& slot = slots[pos];
+            if (slot.hash == cur.h &&
+                slot.nR == cur.nR && slot.nP == cur.nP && slot.flags == flags &&
+                slot.r0 == cur.r0 && slot.r1 == cur.r1 &&
+                slot.p0 == cur.p0 && slot.p1 == cur.p1 &&
+                reactions_[slot.rxnIdx].getRateLaw() == rateLaw &&
+                (!keepOrigin || reactions_[slot.rxnIdx].getOriginRuleName() == originRuleName)) {
+                reactions_[slot.rxnIdx].addFactor(sp.factor);
+                reactions_[slot.rxnIdx].addOriginRuleName(originRuleName);
+                merged = true;
+                break;
+            }
+            pos = (pos + 1) & mask;
+        }
+        if (merged) continue;
+
+        auto& dst = slots[pos];
+        dst.hash = cur.h;
+        dst.r0 = cur.r0;
+        dst.r1 = cur.r1;
+        dst.p0 = cur.p0;
+        dst.p1 = cur.p1;
+        dst.rxnIdx = static_cast<std::uint32_t>(reactions_.size());
+        dst.nR = cur.nR;
+        dst.nP = cur.nP;
+        dst.flags = flags;
+        dst.occupied = 1;
+        ++fastCount_;
+
+        reactions_.emplace_back(
+            Rxn::CompiledLazyLabelTag{},
+            ruleLabel,
+            sp.r.data(),
+            cur.nR,
+            sp.p.data(),
+            cur.nP,
+            rateLaw,
+            sp.factor,
+            originRuleName,
+            sharedRateExpression,
+            totalRate);
+        ++created;
+    }
+    return created;
 }
 
 bool RxnList::containsLabel(const std::string& label) const {
