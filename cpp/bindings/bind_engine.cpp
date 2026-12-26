@@ -640,6 +640,27 @@ void bind_engine(py::module_& m) {
             }
             return amounts;
         }, "Initial amount for each generated species")
+        .def("get_species_amounts", [](const GeneratedNetwork& gn) {
+            std::vector<double> amounts;
+            amounts.reserve(gn.species.size());
+            for (const auto& sp : gn.species.all()) {
+                amounts.push_back(sp.getAmount());
+            }
+            return amounts;
+        }, "Current amount for each generated species")
+        .def("set_species_amounts", [](GeneratedNetwork& gn, const std::vector<double>& amounts) {
+            if (amounts.size() != gn.species.size()) {
+                throw std::invalid_argument(
+                    "species amounts length must match generated network species count");
+            }
+            for (std::size_t i = 0; i < gn.species.size(); ++i) {
+                if (!std::isfinite(amounts[i])) {
+                    throw std::invalid_argument("species amount must be finite");
+                }
+                gn.species.get(i).setAmount(amounts[i]);
+            }
+            gn.resetSimulationSession();
+        }, py::arg("amounts"), "Set current amounts for all generated species")
         .def_property_readonly("species_molecule_stoichiometry", [](const GeneratedNetwork& gn) {
             std::vector<std::map<std::string, std::size_t>> stoich;
             stoich.reserve(gn.species.size());
@@ -919,6 +940,25 @@ void bind_engine(py::module_& m) {
        py::arg("algebraic_rules") = std::vector<std::pair<std::string, std::string>>{},
        py::arg("source_path") = std::string(),
        "Export the native compiled ODE reaction data used by the optional JAX ODE backend");
+
+    m.def("ode_rhs", [](Model& model,
+                        GeneratedNetwork& network,
+                        double time,
+                        const std::vector<double>& state,
+                        const std::string& source_path) {
+        if (state.size() != network.species.size()) {
+            throw std::invalid_argument(
+                "RHS state length must match generated network species count");
+        }
+        std::vector<double> derivative(state.size(), 0.0);
+        py::gil_scoped_release release;
+        OdeIntegrator integrator(model, network);
+        loadModelTfunFiles(integrator, model, source_path);
+        integrator.derivs(time, state.data(), derivative.data());
+        return derivative;
+    }, py::arg("model"), py::arg("network"), py::arg("time"), py::arg("state"),
+       py::arg("source_path") = std::string(),
+       "Evaluate instantaneous ODE derivatives dy/dt at the given species state");
 
     // Private validation hook: parity tests need the engine's instantaneous
     // derivative at arbitrary documented states, without inferring it from a
