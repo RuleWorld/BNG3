@@ -12,8 +12,7 @@ Checks: >
   -modernize-avoid-c-arrays,
   readability-function-cognitive-complexity
 WarningsAsErrors: ''
-HeaderFilterRegex: '^(.*/)?cpp/(actions|analysis|ast|atomizer|bindings|cli|compile|core|engine|host|io|nfnext|parser)/.*\.(hpp|hh|h)$'
-ExcludeHeaderFilterRegex: '^(.*/)?(third_party|cpp/parser/generated|cpp/nfsim)/.*'
+HeaderFilterRegex: '^(.*/)?cpp/(actions|analysis|ast|atomizer|bindings|cli|compile|core|engine|host|io|nfnext)/.*\.(hpp|hh|h)$|^(.*/)?cpp/parser/[^/]+\.(hpp|hh|h)$'
 CheckOptions:
   - key: readability-function-cognitive-complexity.Threshold
     value: '35'
