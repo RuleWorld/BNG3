@@ -56,7 +56,7 @@ CASES = [
     {
         "name": "ring_open_mutation_unequal",
         "left": "A(a!1,b!2).A(a!2,b!3).A(a!3,b!1)",
-        "right": "A(a,b!2).A(a!2,b!3).A(a!3,b!1)",
+        "right": "A(a,b!2).A(a!2,b!3).A(a!3,b)",
         "expect_iso": False,
     },
     {
@@ -131,6 +131,31 @@ def oracle_partition(seeds: list[str]) -> list[str]:
     return reps
 
 
+_NATIVE_MOLECULE_DEFAULTS = {
+    "A": (("x", "x~u"), ("a", "a"), ("b", "b")),
+    "B": (("y", "y"), ("x", "x~u")),
+}
+
+
+def _complete_native_seed(pattern: str) -> str:
+    """Populate omitted unbound/default-state sites for valid BNGL seed species."""
+    completed: list[str] = []
+    for raw_mol in pattern.split("."):
+        mol = raw_mol.strip()
+        if "(" not in mol or not mol.endswith(")"):
+            completed.append(mol)
+            continue
+        name, rest = mol.split("(", 1)
+        inner = rest[:-1]
+        tokens = [t.strip() for t in inner.split(",") if t.strip()]
+        present = {t.split("~", 1)[0].split("!", 1)[0] for t in tokens}
+        for comp_name, default_tok in _NATIVE_MOLECULE_DEFAULTS.get(name, ()):
+            if comp_name not in present:
+                tokens.append(default_tok)
+        completed.append(f"{name}({','.join(tokens)})")
+    return ".".join(completed)
+
+
 def try_native(case: dict, expect_iso: bool) -> tuple[str, str | None]:
     """Best-effort validation against native BNG3 stable NET artifacts.
 
@@ -151,11 +176,13 @@ def try_native(case: dict, expect_iso: bool) -> tuple[str, str | None]:
 
         with tempfile.TemporaryDirectory() as td:
             model_path = Path(td) / "m.bngl"
+            left_seed = _complete_native_seed(case["left"])
+            right_seed = _complete_native_seed(case["right"])
             model_path.write_text(
                 "begin model\n"
                 "begin molecule types\nA(x~u~p,a,b)\nB(y,x~u~p)\nend molecule types\n"
                 "begin seed species\n"
-                f"{case['left']} 1\n{case['right']} 1\n"
+                f"{left_seed} 1\n{right_seed} 1\n"
                 "end seed species\n"
                 "end model\n",
                 encoding="utf-8",
