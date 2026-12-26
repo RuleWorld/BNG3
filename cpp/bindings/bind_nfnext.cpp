@@ -23,13 +23,14 @@ void bind_nfnext(py::module_& m) {
                                 double t_start,
                                 const py::object& continuation,
                                 bool retain_state,
-                                std::uint64_t population_threshold) -> py::dict {
+                                std::uint64_t population_threshold,
+                                bool include_final_species) -> py::dict {
         bng::compile::CompiledModel compiled(model);
         nfnext::BngExecutionRequest req;
         req.sample_times = sample_times;
         req.seed = seed;
         req.start_time = t_start;
-        req.retain_state = retain_state;
+        req.retain_state = retain_state || include_final_species;
         req.population_threshold = population_threshold;
         if (!continuation.is_none()) {
             auto* pointer = PyCapsule_GetPointer(continuation.ptr(), kStageState);
@@ -65,7 +66,10 @@ void bind_nfnext(py::module_& m) {
         out["observables"] = obs_dict;
         out["event_count"] = result.event_count;
         out["engine"] = "nfnext";
-        if (result.final_state) {
+        if (include_final_species && result.final_state) {
+            out["final_species_text"] = nfnext::formatFinalSpecies(*result.final_state);
+        }
+        if (retain_state && result.final_state) {
             auto state = std::make_unique<StageState>(std::move(result.final_state));
             auto capsule = py::capsule(state.get(), kStageState, [](void* pointer) {
                 delete static_cast<StageState*>(pointer);
@@ -84,6 +88,7 @@ void bind_nfnext(py::module_& m) {
     py::arg("continuation") = py::none(),
     py::arg("retain_state") = false,
     py::arg("population_threshold") = 0,
+    py::arg("include_final_species") = false,
     "Run NFnext simulation directly from CompiledModel.");
 
     m.def("simulate_nfnext_gpu", [](bng::ast::Model& model,

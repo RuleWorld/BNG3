@@ -486,11 +486,71 @@ GeneratedNetwork NetworkGenerator::generateNative(
 
     network.species.setCheckIso(checkIso);
     network.seedSpeciesIndices.reserve(compiled.seeds().size());
+    std::unordered_map<std::string, const ast::MoleculeType*> declaredMolTypes;
+    if (sourceModel_ != nullptr) {
+        for (const auto& mt : sourceModel_->getMoleculeTypes()) {
+            declaredMolTypes[mt.getName()] = &mt;
+        }
+    }
     for (const auto& seed : compiled.seeds()) {
         if (!seed.evaluatedAmount.has_value()) {
             throw std::runtime_error(
                 "network seed amount is not compile-time evaluable for pattern '" +
                 seed.sourcePattern + "'");
+        }
+        for (const auto& mol : seed.pattern.molecules()) {
+            for (const auto& site : mol.sites) {
+                bool hasWildcard =
+                    site.bondKind == compile::BondConstraintKind::Bound ||
+                    site.bondKind == compile::BondConstraintKind::Any;
+                if (!hasWildcard) {
+                    for (const auto& bc : site.bondConstraints) {
+                        if (bc.kind == compile::BondConstraintKind::Bound ||
+                            bc.kind == compile::BondConstraintKind::Any) {
+                            hasWildcard = true;
+                            break;
+                        }
+                    }
+                }
+                if (hasWildcard) {
+                    throw std::runtime_error(
+                        "illegal bond wildcard on component '" + site.componentName +
+                        "' of molecule '" + mol.moleculeType +
+                        "' in seed species '" + seed.sourcePattern + "'");
+                }
+            }
+            const auto mtIt = declaredMolTypes.find(mol.moleculeType);
+            if (mtIt != declaredMolTypes.end() && !mtIt->second->isPopulation()) {
+                const auto& mt = *mtIt->second;
+                std::unordered_map<std::string, std::size_t> expectedCounts;
+                std::unordered_map<std::string, bool> requiresState;
+                for (const auto& comp : mt.getComponents()) {
+                    expectedCounts[comp.name] += 1;
+                    if (!comp.allowedStates.empty()) {
+                        requiresState[comp.name] = true;
+                    }
+                }
+                std::unordered_map<std::string, std::size_t> actualCounts;
+                for (const auto& site : mol.sites) {
+                    actualCounts[site.componentName] += 1;
+                    if (requiresState[site.componentName] &&
+                        (site.stateConstraint.empty() || site.stateConstraint == "?" ||
+                         site.stateConstraintResolved.kind != compile::StateConstraintKind::Exact)) {
+                        throw std::runtime_error(
+                            "state of component '" + site.componentName +
+                            "' in molecule '" + mol.moleculeType +
+                            "' must be set in seed species '" + seed.sourcePattern + "'");
+                    }
+                }
+                for (const auto& [compName, needed] : expectedCounts) {
+                    if (actualCounts[compName] < needed) {
+                        throw std::runtime_error(
+                            "component '" + compName + "' missing from molecule '" +
+                            mol.moleculeType + "' in seed species '" +
+                            seed.sourcePattern + "'");
+                    }
+                }
+            }
         }
 
         auto seedGraph = compile::lowerPatternToSpeciesGraph(seed.pattern, loweringContext);

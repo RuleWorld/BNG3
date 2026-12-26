@@ -224,7 +224,8 @@ void bind_nfsim(py::module_& m) {
                             const std::vector<double>& sample_times,
                             int traversal_limit, double t_start,
                             bool require_direct, const py::object& continuation,
-                            bool retain_state) -> py::dict {
+                            bool retain_state,
+                            bool include_final_species) -> py::dict {
         if (model.getEventFormatVersion().has_value()) {
             throw std::runtime_error(bng::ast::kUnsupportedEventExecutionMessage);
         }
@@ -524,6 +525,11 @@ void bind_nfsim(py::module_& m) {
         // Empty on the direct path; set whenever a compatibility path was used
         // so validation harnesses can assert *why* rather than just *that*.
         result["direct_unavailable_reason"] = direct_unavailable_reason;
+        if (include_final_species && system != nullptr) {
+            std::lock_guard<std::recursive_mutex> lock(
+                bng::actions::nfsimGlobalMutex());
+            result["final_species_text"] = system->formatSpecies();
+        }
         if (retain_state) {
             auto stage = std::make_unique<StageSystem>(StageSystem{
                 std::move(owner), construction_path, direct_unavailable_reason,
@@ -550,6 +556,7 @@ void bind_nfsim(py::module_& m) {
         py::arg("require_direct") = false,
         py::arg("continuation") = py::none(),
         py::arg("retain_state") = false,
+        py::arg("include_final_species") = false,
         "Run network-free (NFSim) simulation on a model.\n\n"
         "Returns a dict with 'time' (numpy array of time points) and\n"
         "'observables' (dict of name -> numpy array of values at each time point).");

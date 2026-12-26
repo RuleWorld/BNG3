@@ -3236,20 +3236,9 @@ void System::printAllComplexes()
 */
 
 
-bool System::saveSpecies(string filename)
+std::string System::formatSpecies()
 {
 	bool debugOut = false;
-
-	//open the output filestream
-	ofstream speciesFile;
-	speciesFile.open(filename.c_str());
-	if(!speciesFile.is_open()) {
-		cerr<<"Error in System when calling System::saveSpecies(string)!  Cannot open output stream to file "<<filename<<". "<<endl;
-		cerr<<"quitting."<<endl;
-		throw std::runtime_error("NFsim System error at line 2722");
-	}
-
-	cout<<"\n\nsaving list of final molecular species..."<<endl;
 
 	// create a couple data structures to store results as we go
 	list <Molecule *> molecules;
@@ -3364,10 +3353,27 @@ bool System::saveSpecies(string filename)
 		}
 	}
 
-	speciesFile<<"# nfsim generated species list for system: '"<< this->name <<"'\n";
-	speciesFile<<"# warning! this feature is not yet fully tested! \n";
+	std::ostringstream out;
+	out<<"# nfsim generated species list for system: '"<< this->name <<"'\n";
+	out<<"# warning! this feature is not yet fully tested! \n";
 	for ( map<string,int>::iterator  it=reportedSpecies.begin() ; it != reportedSpecies.end(); it++ )
-		speciesFile << (*it).first << "  " << (*it).second << "\n";
+		out << (*it).first << "  " << (*it).second << "\n";
+	return out.str();
+}
+
+bool System::saveSpecies(string filename)
+{
+	//open the output filestream
+	ofstream speciesFile;
+	speciesFile.open(filename.c_str());
+	if(!speciesFile.is_open()) {
+		cerr<<"Error in System when calling System::saveSpecies(string)!  Cannot open output stream to file "<<filename<<". "<<endl;
+		cerr<<"quitting."<<endl;
+		throw std::runtime_error("NFsim System error at line 2722");
+	}
+
+	cout<<"\n\nsaving list of final molecular species..."<<endl;
+	speciesFile << formatSpecies();
 	speciesFile.flush();
 	speciesFile.close();
 	return true;
