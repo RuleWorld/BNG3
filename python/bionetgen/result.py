@@ -2,10 +2,28 @@
 
 from __future__ import annotations
 
+from pathlib import Path
 from typing import TYPE_CHECKING, Dict, Optional
 
 if TYPE_CHECKING:
     import numpy as np
+
+
+def _parse_species_text(text: str) -> dict[str, int]:
+    """Parse NFsim/NFnext ``.species`` text into ``{species_string: count}``."""
+    species: dict[str, int] = {}
+    for line in text.splitlines():
+        stripped = line.strip()
+        if not stripped or stripped.startswith("#"):
+            continue
+        parts = stripped.rsplit(None, 1)
+        if len(parts) != 2:
+            continue
+        pattern, raw_count = parts
+        count = int(round(float(raw_count)))
+        if count > 0:
+            species[pattern] = species.get(pattern, 0) + count
+    return species
 
 
 class SimResult:
@@ -56,6 +74,27 @@ class SimResult:
         )
         self.batch_size: int = int(raw.get("batch_size", 0))
         self.batch_std_devs: Dict[str, np.ndarray] = raw.get("batch_std_devs", {})
+        raw_final_species = raw.get("final_species")
+        if isinstance(raw_final_species, dict):
+            self.final_species: dict[str, int] | None = {
+                str(k): int(v) for k, v in raw_final_species.items()
+            }
+        elif isinstance(raw.get("final_species_text"), str):
+            self.final_species = _parse_species_text(raw["final_species_text"])
+        else:
+            self.final_species = None
+
+    def save_species(self, path: str | Path) -> Path:
+        """Write ``final_species`` to a standard BNG/NFsim ``.species`` file."""
+        if self.final_species is None:
+            raise ValueError(
+                "SimResult has no final_species; pass include_final_species=True "
+                "to simulate() for network-free runs"
+            )
+        target = Path(path)
+        lines = [f"{pattern}  {count}" for pattern, count in self.final_species.items()]
+        target.write_text("\n".join(lines) + ("\n" if lines else ""), encoding="utf-8")
+        return target
 
     @property
     def n_steps(self) -> int:

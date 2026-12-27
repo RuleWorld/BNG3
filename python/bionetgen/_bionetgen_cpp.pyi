@@ -560,6 +560,7 @@ def simulate_nf(
     traversal_limit: int = -1,
     t_start: float = 0.0,
     require_direct: bool = False,
+    include_final_species: bool = False,
 ) -> Dict[str, object]:
     """Run network-free (NFSim) simulation on a model.
 
@@ -607,6 +608,7 @@ def simulate_nfnext(
     seed: int = 0,
     max_events: int = 1000000,
     max_particles: int = 1000000,
+    include_final_species: bool = False,
 ) -> Dict[str, object]:
     """Run the bounded NFnext GPU simulation."""
     ...

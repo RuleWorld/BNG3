@@ -743,6 +743,7 @@ namespace NFcore
 
 			void printAllFunctions();
 
+			std::string formatSpecies();
 			bool saveSpecies() { return saveSpecies(string(name+"_nf.species")); };
 			bool saveSpecies(string filename);
 

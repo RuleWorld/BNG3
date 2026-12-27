@@ -2263,6 +2263,7 @@ class BioNetGenModel:
         batch_gpu_preferred: bool = True,
         batch_gpu_backend: str = "auto",
         max_num_steps: int = 0,
+        include_final_species: bool = False,
     ) -> SimResult:
         """Run a simulation using the specified method.
 
@@ -2505,12 +2506,16 @@ class BioNetGenModel:
                 "max_sim_steps and output_step_interval are supported only "
                 "for method='ssa'"
             )
-        if method not in {"ode", "ssa"} and (
-            stop_if or max_sim_steps or output_step_interval
-        ):
+        if method not in {"ode", "ssa"} and (stop_if or output_step_interval):
+            raise ValueError(
+                "stop_if and output_step_interval are supported "
+                "only for method='ode' or method='ssa'"
+            )
+        if max_sim_steps and method not in {"ssa", "nf", "nfnext"}:
             raise ValueError(
                 "stop_if, max_sim_steps, and output_step_interval are supported "
-                "only for method='ode' or method='ssa'"
+                "only for method='ode' or method='ssa' (and max_sim_steps for "
+                "method='nf' or method='nfnext')"
             )
 
         nf_state = None
@@ -2591,6 +2596,7 @@ class BioNetGenModel:
                     continuation=nf_state,
                     retain_state=retain_nf_state,
                     population_threshold=population_threshold,
+                    include_final_species=bool(include_final_species),
                 )
                 if time_offset != 0.0:
                     import numpy as np
@@ -2638,6 +2644,7 @@ class BioNetGenModel:
                     require_direct=getattr(self, "_native_bngir_v02_only", False),
                     continuation=nf_state,
                     retain_state=retain_nf_state,
+                    include_final_species=bool(include_final_species),
                 )
                 # NFsim path remains independent; annotate backend for diagnostics.
                 if isinstance(raw, dict) and "backend" not in raw:
