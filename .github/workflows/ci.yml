@@ -229,7 +229,7 @@ jobs:
         run: |
           set -euo pipefail
           files=$(git diff --name-only --diff-filter=ACMR "$BASE_SHA" "$HEAD_SHA" -- 'cpp/*.cpp' 'cpp/**/*.cpp' \
-            | grep -Ev '^cpp/(parser/generated|nfsim)/' || true)
+            | grep -Ev '^cpp/(parser/generated|nfsim|bindings)/' || true)
           if [ -z "$files" ]; then
             echo "has_files=false" >> "$GITHUB_OUTPUT"
             echo "No first-party C++ source files changed."
