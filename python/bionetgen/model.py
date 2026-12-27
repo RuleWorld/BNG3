@@ -134,6 +134,8 @@ class BioNetGenModel:
         self._network_from_continuation = False
         self._simulation_has_run = False
         self._nf_continuation = None
+        self._state_override: Optional[list[float]] = None
+        self._last_state: Optional[list[float]] = None
         # Parameter values set through set_parameter, in the order they were
         # set, so a topology edit can rebuild the model and keep them.
         self._parameter_overrides: dict = {}
@@ -141,6 +143,39 @@ class BioNetGenModel:
     @property
     def parameters(self) -> list:
         return self._model.parameters
+
+    @property
+    def primary_parameter_names(self) -> list[str]:
+        """Names of independent parameters defined as numeric literals."""
+        names = []
+        for param in self._model.parameters:
+            expr = str(param.expression).strip()
+            try:
+                float(expr)
+                names.append(param.name)
+            except ValueError:
+                pass
+        return names
+
+    @property
+    def species_names(self) -> list[str]:
+        """Names of species in the generated reaction network."""
+        return list(self._get_crn_network().species_names)
+
+    @property
+    def observable_names(self) -> list[str]:
+        """Names of declared observables."""
+        return [obs.name for obs in self._model.observables]
+
+    @property
+    def n_species(self) -> int:
+        """Number of species in the generated reaction network."""
+        return int(self._get_crn_network().num_species)
+
+    @property
+    def n_reactions(self) -> int:
+        """Number of reactions in the generated reaction network."""
+        return int(self._get_crn_network().num_reactions)
 
     @property
     def molecule_types(self) -> list:
@@ -998,6 +1033,81 @@ class BioNetGenModel:
             self._network_from_continuation = False
             self._simulation_has_run = can_continue
 
+    def set_parameters(self, values: dict[str, float]) -> None:
+        """Set multiple parameter values at once."""
+        for name, value in values.items():
+            self.set_parameter(name, value)
+
+    def get_state(self):
+        """Return the current species concentration vector as a 1D NumPy array."""
+        import numpy as np
+
+        if self._state_override is not None:
+            return np.asarray(self._state_override, dtype=float).copy()
+        if self._last_state is not None:
+            return np.asarray(self._last_state, dtype=float).copy()
+        network = self._get_crn_network()
+        return np.asarray(network.get_species_amounts(), dtype=float)
+
+    def set_state(self, state) -> None:
+        """Set the initial species concentration vector for subsequent runs."""
+        network = self._get_crn_network()
+        values = [float(v) for v in state]
+        if len(values) != network.num_species:
+            raise ValueError(
+                f"state length ({len(values)}) must match n_species ({network.num_species})"
+            )
+        network.set_species_amounts(values)
+        self._state_override = list(values)
+        self._last_state = list(values)
+        self._simulation_has_run = False
+
+    def set_concentration(self, species_name: str, value: float) -> None:
+        """Set the concentration of a generated species by name for subsequent runs."""
+        network = self._get_crn_network()
+        names = list(network.species_names)
+        if species_name not in names:
+            raise KeyError(f"Species '{species_name}' not found in generated network")
+        idx = names.index(species_name)
+        current = (
+            list(self._state_override)
+            if self._state_override is not None
+            else list(network.get_species_amounts())
+        )
+        current[idx] = float(value)
+        self.set_state(current)
+
+    @property
+    def conservation_laws(self) -> dict:
+        """Moiety conservation laws of the generated reaction network."""
+        from bionetgen.dynamics import conservation_laws as _conservation_laws
+
+        return _conservation_laws(self)
+
+    def ode_rhs(self, state, time: float = 0.0):
+        """Evaluate instantaneous ODE derivatives ``dy/dt`` at ``state``."""
+        from bionetgen.dynamics import ode_rhs as _ode_rhs
+
+        return _ode_rhs(self, state, time=time)
+
+    def jacobian(self, state, time: float = 0.0, eps: float = 1e-7):
+        """Compute the ODE state Jacobian ``df/dy`` at ``state``."""
+        from bionetgen.dynamics import jacobian as _jacobian
+
+        return _jacobian(self, state, time=time, eps=eps)
+
+    def steady_state(self, *args, **kwargs):
+        """Compute steady state, reduced-Jacobian eigenvalues, and optional sensitivities."""
+        from bionetgen.dynamics import steady_state as _steady_state
+
+        return _steady_state(self, *args, **kwargs)
+
+    def bifurcate(self, *args, **kwargs):
+        """Run a 1D continuation scan (bifurcation sweep) along a parameter."""
+        from bionetgen.dynamics import bifurcate as _bifurcate
+
+        return _bifurcate(self, *args, **kwargs)
+
     def reset_simulation(self) -> None:
         """Discard the current native trajectory and regenerate from model seeds."""
         if self._network is not None and _cpp is not None:
@@ -1008,6 +1118,8 @@ class BioNetGenModel:
         self._network_from_continuation = False
         self._simulation_has_run = False
         self._nf_continuation = None
+        self._state_override = None
+        self._last_state = None
 
     def parameter_scan(self, *args, **kwargs):
         from bionetgen.scan import parameter_scan as _parameter_scan
@@ -2577,6 +2689,12 @@ class BioNetGenModel:
                     restore_failed_fresh_run()
                     raise
 
+            effective_fresh_run = native_fresh_run
+            if not continue_simulation and self._state_override is not None:
+                if len(self._state_override) == self._network.num_species:
+                    self._network.set_species_amounts(self._state_override)
+                    effective_fresh_run = False
+
             # Native BNG3 is the permanent default (ADR 0003); explicit bngsim
             # fails closed on unavailability or unsupported constructs.
             use_bngsim = eb == "bngsim"
@@ -2702,7 +2820,7 @@ class BioNetGenModel:
                             max_sim_steps=max_sim_steps,
                             output_step_interval=output_step_interval,
                             continue_simulation=continue_simulation,
-                            fresh_from_initial_state=native_fresh_run,
+                            fresh_from_initial_state=effective_fresh_run,
                             sparse=sparse,
                             check_product_scale=ode_check_product_scale,
                             algebraic_rules=self._algebraic_rules,
@@ -2769,7 +2887,7 @@ class BioNetGenModel:
                             batch_gpu_preferred=batch_gpu_preferred,
                             batch_gpu_backend=batch_gpu_backend,
                             continue_simulation=continue_simulation,
-                            fresh_from_initial_state=native_fresh_run,
+                            fresh_from_initial_state=effective_fresh_run,
                         )
                     except Exception:
                         restore_failed_fresh_run()
@@ -2883,6 +3001,8 @@ class BioNetGenModel:
         if method in {"ode", "ssa"} and not use_bngsim:
             self._simulation_has_run = True
         result = SimResult(raw)
+        if result.concentrations is not None and len(result.concentrations) > 0:
+            self._last_state = [float(v) for v in result.concentrations[-1]]
         state = raw.pop("_continuation", None)
         self._nf_continuation = (nf_method, t_end, state) if state is not None else None
         return result

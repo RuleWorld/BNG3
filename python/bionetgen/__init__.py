@@ -23,6 +23,14 @@ else:
         load,
         run as _modern_run,
     )
+    from bionetgen.dynamics import (
+        SteadyStateResult,
+        bifurcate,
+        conservation_laws,
+        jacobian,
+        ode_rhs,
+        steady_state,
+    )
     from bionetgen.crnt import (
         CRNComplexProvenance,
         CRNObservableLink,
@@ -412,5 +420,11 @@ if not _USE_LEGACY:
             "default_gpu_backend",
             "gpu_backend_capabilities",
             "gpu_backends",
+            "SteadyStateResult",
+            "bifurcate",
+            "conservation_laws",
+            "jacobian",
+            "ode_rhs",
+            "steady_state",
         ]
     )

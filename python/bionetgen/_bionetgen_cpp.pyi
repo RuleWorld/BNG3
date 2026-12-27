@@ -222,6 +222,8 @@ class GeneratedNetwork:
     def species_is_constant(self) -> List[bool]: ...
     @property
     def species_initial_amounts(self) -> List[float]: ...
+    def get_species_amounts(self) -> List[float]: ...
+    def set_species_amounts(self, amounts: List[float]) -> None: ...
     @property
     def species_molecule_stoichiometry(self) -> List[Dict[str, int]]: ...
     @property
@@ -534,6 +536,16 @@ def simulate_psa(
         Keys: "time" (ndarray), "observables" (dict[str, ndarray]),
         "concentrations" (ndarray).
     """
+    ...
+
+def ode_rhs(
+    model: Model,
+    network: GeneratedNetwork,
+    time: float,
+    state: List[float],
+    source_path: str = "",
+) -> List[float]:
+    """Evaluate instantaneous ODE derivatives dy/dt at the given species state."""
     ...
 
 def simulate_nf(
